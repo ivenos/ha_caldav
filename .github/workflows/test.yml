@@ -1,13 +1,17 @@
-name: Validate
+name: Test
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+  workflow_call:
   workflow_dispatch:
   schedule:
     - cron: "0 5 * * *"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,15 +22,14 @@ env:
   # Home Assistant 2026.3.1; no harness pins the 2026.3.0 hacs.json sets, and pytest-homeassistant starts at 2026.11.
   OLDEST_HARNESS: "0.13.317"
 
-permissions:
-  contents: read
-
 jobs:
   hassfest:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # Upstream publishes no tags; @master is the documented usage.
       - uses: home-assistant/actions/hassfest@master
 
@@ -43,6 +46,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # No moving major tag upstream.
       - uses: astral-sh/ruff-action@v4.1.0
@@ -63,6 +68,8 @@ jobs:
         homeassistant: [oldest, pinned]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Pin the oldest supported Home Assistant and the minimum requirements
         if: matrix.homeassistant == 'oldest'

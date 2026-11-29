@@ -5,13 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please fill in as much detail as possible. Debug logging can be turned on in the menu of CalDAV Complete under Settings > Devices & services.
+        Debug logging can be turned on in the menu of CalDAV Complete under Settings > Devices & services.
+
+        Check anything an AI tool wrote against your own setup before you post it.
 
   - type: textarea
     id: description
     attributes:
       label: What happened?
-      description: A clear description of the bug.
     validations:
       required: true
 

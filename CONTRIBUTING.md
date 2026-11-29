@@ -1,6 +1,40 @@
 # Contributing
 
-## Build
+Everyone here follows the [Code of Conduct](.github/CODE_OF_CONDUCT.md).
+
+## How to contribute
+
+### Issues
+
+- Ask questions with the Question form.
+- Report security issues privately, as [SECURITY.md](.github/SECURITY.md) describes.
+- Read the [decisions](docs/decisions/README.md) before you propose a change.
+- Bigger changes, new features and anything that touches a decision start as an issue. Wait for the maintainer's go-ahead there before you open a pull request.
+- A declined request is closed as not planned and gets a row in the decisions.
+
+### Pull requests
+
+- Small fixes go straight to a pull request.
+- One concern per pull request, with tests and a changelog entry for behavior changes.
+- At most five open pull requests per person. Drafts don't count.
+- Only the author of a pull request and the maintainer commit to it.
+- `pytest`, `ruff check` and `ruff format --check` must pass.
+- Fill in the pull request template. The test plan names the CalDAV server and what you exercised: the calendar, the to-do list or which actions.
+- Pull requests are squash-merged. The title becomes the commit subject, so it follows [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
+- Tick the [Contributor License Agreement](.github/CLA.md) box in the pull request description.
+
+### AI tools
+
+- AI tools are fine.
+- You understand the problem, what your change does and why it's built that way.
+- Read and correct everything a tool wrote before you submit it.
+- No autonomous agents. Every issue, pull request and comment is posted by a person, or by a tool that person told to post it.
+- Fill in "AI assistance" in the pull request template, with "None" if you used no AI.
+- Commits name no co-authors besides the author of the pull request and the maintainer.
+
+## Development
+
+### Build
 
 Python 3.14 in a virtual environment:
 
@@ -11,7 +45,7 @@ python3.14 -m venv .venv
 
 - There is nothing to compile. Home Assistant loads `custom_components/ha_caldav/` from its own `custom_components` folder.
 
-## Tests
+### Tests
 
 ```bash
 .venv/bin/pytest
@@ -28,32 +62,50 @@ tests/live-test.sh nextcloud 31 -- -v    # an image tag, then pytest arguments
 ```
 
 - CI runs the live tests against the current and previous Nextcloud major, Radicale, Xandikos, Baikal and SOGo, on changes and weekly.
+- No hosted test accounts, iCloud included.
 - `.github/scripts/screenshots.sh` rebuilds the README screenshots from a throwaway Home Assistant and Radicale with sample calendars. Run it when a change alters what the calendar or the to-do list shows.
 
-## Code style
+### Code style
 
 - Python 3.14, formatted with ruff, line length 88.
+- Formatters run with their defaults and `.editorconfig`, and CI checks the formatting.
+- Shell scripts pass `shellcheck -S warning $(git ls-files '*.sh')` and `shfmt -d $(git ls-files '*.sh')`.
 - Docstrings on public functions. Private helpers only get one when the behavior is not obvious.
-- A comment only earns its place when it records something the code cannot, such as an RFC 5545 rule or a library pitfall. One or two lines.
+- American English in code, comments, tests and docs.
+- A comment records only what the code can't show, in one or two lines.
+- Scripts that a workflow or the maintainer runs live in `.github/scripts/`.
 
-## Adding an option
+### Docs
+
+- Write for someone who uses the project. Every sentence helps them install, use or configure it.
+- The README covers what the project does, how to install it and how to use it. The full reference, such as every option or the API, lives in `docs/<topic>.md`, and the README links it. A reference that is short and is the usage itself stays in the README.
+- The reference describes what each option does, without recommendations or claims like "better". The feature list may name what the project can do.
+- Short bullets in plain words, one fact each. No subordinate clauses and no comparisons with other software.
+- A rule is stated once, without its reasons.
+- A pull request changes only the docs its change makes wrong or incomplete. Rewording and new sections go in pull requests of their own.
+- One line per paragraph or list item, no hard wraps.
+- Links to files in this repository and image paths are relative.
+- Link a project or tool at its first mention on each page.
+- In the README, which HACS shows, HTML links and images are absolute and the logo is a plain `<img>` without `<picture>`.
+
+### Adding an option
 
 - The default in `const.py`, the field in the options flow in `config_flow.py`, and where it is read, usually `options.py`.
 - The label and description in `strings.json` and in every file under `translations/`.
 - A row in the README table.
 - An option that is not in the README does not exist.
 
-## Config entries
+### Config entries
 
 - A change to the shape of the account key or an entity `unique_id` raises `MINOR_VERSION` in `config_flow.py` and gets a migration in `async_migrate_entry`.
 
-## Translations
+### Translations
 
 - `strings.json` is the source. Every key in it exists in all five files under `translations/`, `en.json` included, with the same `{placeholders}`.
 
-## Commits
+### Commits
 
-- Conventional Commits (https://www.conventionalcommits.org/en/v1.0.0/) with a short imperative subject.
+- Conventional Commits with a short imperative subject.
 - A commit that does more than one thing lists its changes in the body, under the changelog section names as plain words. Changes to CI and tests are listed there too:
 
 ```
@@ -67,34 +119,55 @@ Fixed
 - A time with a UTC offset was stored with a broken time zone
 ```
 
-## Changelog
+### Changelog
 
-- `CHANGELOG.md` follows Keep a Changelog (https://keepachangelog.com/en/1.1.0/), with `Breaking changes` as the first section and `Dependencies` as the last.
+- `CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), with the sections in the order Security, Removed, Changed, Deprecated, Fixed, Added.
 - Every commit that changes something for users adds its entry under `Unreleased`. CI, tests and refactoring stay out.
 - An entry is one short sentence in plain words that anyone understands. Details belong in the README.
-- What users have to act on after an update goes under `Breaking changes`.
-- An entry that goes back to an issue or a pull request ends with its number: `(#12)`.
+- What users have to act on after an update starts with `**Breaking:**` and goes under `Changed` or `Removed`.
+- An entry that goes back to an issue or a pull request ends with its number: `(#12)`. The release turns the numbers into links.
+- No emojis or arrow characters. Versions are joined with `->`.
+- `sh .github/scripts/changelog.sh check` checks the format.
 
-## Releases
+### Coding agents
 
-- Run the Release workflow with the new version, such as `1.5.0`. It turns `Unreleased` into that version, tags the commit and builds a draft release with `ha_caldav.zip` and the notes from `CHANGELOG.md`.
+- AGENTS.md is this file. Don't add CLAUDE.md, GEMINI.md or agent skills to the repository.
+- Read the [decisions](docs/decisions/README.md) first, and the linked file of each decision your change touches.
+- If your task goes against a decision, tell the user which one and check whether you bring a case or finding it doesn't cover. Name that case in the pull request.
+- Run the commands under Tests. Report what failed or didn't run.
+- Fill in "AI assistance" with the tool, the model and what you wrote. The user checks it before submitting.
+- Leave the boxes under Checklist and Contributor License Agreement to the user.
+- Open a pull request only when the user asks, and as a draft.
+
+## Maintenance
+
+### Decisions
+
+- Every decision is a row in [docs/decisions/README.md](docs/decisions/README.md). IDs count up from ADR-0001. The status is `proposed`, `accepted`, `rejected`, `deprecated` or `superseded by ADR-NNNN`, and the date is written as `2026-01-31`.
+- A decision with weighed options or consequences for the design also gets a file `NNNN-title-with-dashes.md` in the [MADR 4.0.0 minimal format](https://github.com/adr/madr/blob/4.0.0/template/adr-template-minimal.md), with `status` and `date` in the front matter. Its row links the file, with the file's title as link text.
+- A row that gets a file keeps its ID.
+- Decisions aren't rewritten. A change of course gets a new ID, and the old row becomes `superseded by ADR-NNNN`.
+- A decision is discussed in its issue and lands with the pull request that implements it.
+- Source links the issue or pull request with its full URL.
+- `sh .github/scripts/decisions.sh` checks the table against the files.
+
+### Releases
+
+- Run the Release workflow with the new version, such as `1.5.0`. It runs the tests, turns `Unreleased` into that version, tags the commit and builds a draft release with `ha_caldav.zip` and the notes from `CHANGELOG.md`.
+- A prerelease such as `2.0.0-beta.1` or `2.0.0-rc.1` tags the commit without a section of its own. Its notes come from `Unreleased`, which the next release turns into its version.
 - A tag pushed by hand builds the draft too, from the section of its version.
+- A published release is final. Its tag and files can't change.
 - The release notes also link the roadmap to Home Assistant Core on ivenos.de.
 - The workflow sets the version in `manifest.json`. The one in the repository is a placeholder.
 - HACS and the Marketplace show the README of the latest release, the Marketplace without the parts between the `ha-marketplace:exclude` comments.
 - Rebuild the README screenshots before every release.
 
-## Dependencies
+### Dependencies
 
-- GitHub Actions stay on version tags, never commit SHAs. hassfest has no tagged release and runs from `master`.
-- Renovate opens the bumps and adds those that reach users to the changelog, not GitHub Actions or test tools. The release adds the numbers of their pull requests. Other PRs leave dependencies alone.
-- `caldav`, `icalendar` and `vobject` follow Home Assistant core. `manifest.json` lists them as minimum versions, the ones the oldest supported Home Assistant pins. `requirements_test.txt` pins the versions the newest Home Assistant pins, its beta included, and Renovate takes them from the `rc` branch of core. The minimums move by hand, with `.github/scripts/changelog.sh dependency NAME FROM TO` for the changelog.
+- Renovate opens the bumps and the fixes for known vulnerabilities. Dependabot stays off.
+- From the first release on, Renovate adds the bumps that reach users to the changelog under `Changed`, not GitHub Actions or test tools. The release adds the numbers of their pull requests. Other pull requests don't bump dependencies.
+- GitHub Actions and base images stay on version tags, not commit SHAs or digests.
+- A dependency that Renovate doesn't track goes into the changelog with `sh .github/scripts/changelog.sh dependency NAME FROM TO`.
+- hassfest has no tagged release and runs from `master`.
+- `caldav`, `icalendar` and `vobject` follow Home Assistant core. `manifest.json` lists them as minimum versions, the ones the oldest supported Home Assistant pins. `requirements_test.txt` pins the versions the newest Home Assistant pins, its beta included, and Renovate takes them from the `rc` branch of core. The minimums move by hand.
 - `python-dateutil` and `recurring-ical-events` are not listed in `manifest.json` or `requirements_test.txt`.
-
-## Pull requests
-
-- One concern per PR, with tests and a changelog entry for behavior changes.
-- Only the PR author and the maintainer commit to it.
-- `pytest`, `ruff check` and `ruff format --check` must pass.
-- The test plan names the CalDAV server and what you exercised: the calendar, the to-do list or which actions.
-- Fill in the PR template, including the test plan and the CLA checkbox.

@@ -107,6 +107,10 @@ Changing only the alarms of an event or to-do, or the order of a to-do list, sen
 
 The goal is to bring these features into the built-in CalDAV integration of Home Assistant. Each step is a small pull request that waits for a review by the Home Assistant team. Until then CalDAV Complete gets fixes and new features as usual. The [roadmap](https://ivenos.de/blog/2026/full-caldav-support) shows what is already in Home Assistant and what each step waits for.
 
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to contribute and how the project is maintained.
+
 ## License
 
 Copyright © Iven Schlösser. CalDAV Complete is free software, licensed under the [GNU General Public License v3.0 only](LICENSE). You may use, modify and redistribute it. Anyone distributing a modified version must release it under the same license and make its source code available.

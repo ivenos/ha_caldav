@@ -46,67 +46,67 @@ wait_for() {
 }
 
 case "$server" in
-  nextcloud)
-    docker run -d --name "$name" -p 127.0.0.1:8080:80 \
-      -e SQLITE_DATABASE=nextcloud \
-      -e NEXTCLOUD_ADMIN_USER="$username" \
-      -e NEXTCLOUD_ADMIN_PASSWORD="$password" \
-      -e NEXTCLOUD_TRUSTED_DOMAINS=localhost \
-      "nextcloud:$tag" >/dev/null
-    echo -n "Waiting for nextcloud to finish installing"
-    for _ in $(seq 1 60); do
-      if curl -fsS --max-time 10 http://localhost:8080/status.php 2>/dev/null \
-        | grep -q '"installed":true'; then
-        echo " - ready"
-        break
-      fi
-      echo -n "."
-      sleep 5
-    done
-    curl -fsS --max-time 10 http://localhost:8080/status.php 2>/dev/null \
-      | grep -q '"installed":true' || {
-      echo "::error::Nextcloud did not finish installing"
-      docker logs --tail 50 "$name"
-      exit 1
-    }
-    other="other"
-    docker exec -u www-data -e OC_PASS="$password" "$name" \
-      php occ user:add --password-from-env "$other" >/dev/null
-    for account in "$username" "$other"; do
-      docker exec -u www-data "$name" \
-        php occ user:setting "$account" settings email "$account@example.com" >/dev/null
-    done
-    url="http://localhost:8080/remote.php/dav"
-    expect="scheduling,email,inbox,delivery,replies,busy,others_busy,journal,sharing,delegation"
-    ;;
+nextcloud)
+  docker run -d --name "$name" -p 127.0.0.1:8080:80 \
+    -e SQLITE_DATABASE=nextcloud \
+    -e NEXTCLOUD_ADMIN_USER="$username" \
+    -e NEXTCLOUD_ADMIN_PASSWORD="$password" \
+    -e NEXTCLOUD_TRUSTED_DOMAINS=localhost \
+    "nextcloud:$tag" >/dev/null
+  echo -n "Waiting for nextcloud to finish installing"
+  for _ in $(seq 1 60); do
+    if curl -fsS --max-time 10 http://localhost:8080/status.php 2>/dev/null |
+      grep -q '"installed":true'; then
+      echo " - ready"
+      break
+    fi
+    echo -n "."
+    sleep 5
+  done
+  curl -fsS --max-time 10 http://localhost:8080/status.php 2>/dev/null |
+    grep -q '"installed":true' || {
+    echo "::error::Nextcloud did not finish installing"
+    docker logs --tail 50 "$name"
+    exit 1
+  }
+  other="other"
+  docker exec -u www-data -e OC_PASS="$password" "$name" \
+    php occ user:add --password-from-env "$other" >/dev/null
+  for account in "$username" "$other"; do
+    docker exec -u www-data "$name" \
+      php occ user:setting "$account" settings email "$account@example.com" >/dev/null
+  done
+  url="http://localhost:8080/remote.php/dav"
+  expect="scheduling,email,inbox,delivery,replies,busy,others_busy,journal,sharing,delegation"
+  ;;
 
-  radicale)
-    # The default image runs with "auth type = none", which accepts any login
-    docker run -d --name "$name" -p 127.0.0.1:5232:5232 \
-      "tomsquest/docker-radicale:$tag" >/dev/null
-    wait_for http://localhost:5232/ 40 2
-    other="other"
-    url="http://localhost:5232/"
-    expect="busy,journal"
-    ;;
+radicale)
+  # The default image runs with "auth type = none", which accepts any login
+  docker run -d --name "$name" -p 127.0.0.1:5232:5232 \
+    "tomsquest/docker-radicale:$tag" >/dev/null
+  wait_for http://localhost:5232/ 40 2
+  other="other"
+  url="http://localhost:5232/"
+  expect="busy,journal"
+  ;;
 
-  xandikos)
-    docker run -d --name "$name" -p 127.0.0.1:8000:8000 \
-      "ghcr.io/jelmer/xandikos:$tag" \
-      --autocreate --defaults -d /data -l 0.0.0.0 -p 8000 --route-prefix=/ >/dev/null
-    wait_for http://localhost:8000/ 40 2
-    url="http://localhost:8000/"
-    expect="busy,journal"
-    ;;
+xandikos)
+  docker run -d --name "$name" -p 127.0.0.1:8000:8000 \
+    "ghcr.io/jelmer/xandikos:$tag" \
+    --autocreate --defaults -d /data -l 0.0.0.0 -p 8000 --route-prefix=/ >/dev/null
+  wait_for http://localhost:8000/ 40 2
+  url="http://localhost:8000/"
+  expect="busy,journal"
+  ;;
 
-  baikal)
-    docker run -d --name "$name" -p 127.0.0.1:8082:80 "ckulka/baikal:$tag" >/dev/null
-    wait_for http://localhost:8082/ 40 2
-    # Baikal has only an install wizard, so this seeds it through php; only the nginx image has sqlite3.
-    # No email on the account, or sabre/dav answers 500 when deleting an event with it as attendee but no organizer.
-    other="other"
-    docker exec -i -e BAIKAL_USER="$username" -e BAIKAL_OTHER="$other" \
-      -e BAIKAL_PASSWORD="$password" "$name" php >/dev/null <<'PHP'
+baikal)
+  docker run -d --name "$name" -p 127.0.0.1:8082:80 "ckulka/baikal:$tag" >/dev/null
+  wait_for http://localhost:8082/ 40 2
+  # Baikal has only an install wizard, so this seeds it through php; only the nginx image has sqlite3.
+  # No email on the account, or sabre/dav answers 500 when deleting an event with it as attendee but no organizer.
+  other="other"
+  docker exec -i -e BAIKAL_USER="$username" -e BAIKAL_OTHER="$other" \
+    -e BAIKAL_PASSWORD="$password" "$name" php >/dev/null <<'PHP'
 <?php
 $root = "/var/www/baikal";
 require "$root/Core/Distrib.php";
@@ -158,37 +158,37 @@ foreach ([$file, dirname($file), "$root/config/baikal.yaml"] as $path) {
     chgrp($path, $owner["gid"]);
 }
 PHP
-    url="http://localhost:8082/dav.php/"
-    expect="scheduling,busy,journal,sharing,delegation"
-    ;;
+  url="http://localhost:8082/dav.php/"
+  expect="scheduling,busy,journal,sharing,delegation"
+  ;;
 
-  sogo)
-    docker network create "$network" >/dev/null
-    docker run -d --name "$database" --network "$network" \
-      -e MARIADB_RANDOM_ROOT_PASSWORD=yes \
-      -e MARIADB_DATABASE=sogo \
-      -e MARIADB_USER=sogo \
-      -e MARIADB_PASSWORD="$password" \
-      mariadb:11 >/dev/null
-    # Over tcp: the entrypoint's temporary server listens on the socket before the account exists.
-    echo -n "Waiting for the sogo database"
-    for _ in $(seq 1 60); do
-      if docker exec -e MYSQL_PWD="$password" "$database" \
-        mariadb -h 127.0.0.1 -usogo sogo -e "SELECT 1" >/dev/null 2>&1; then
-        echo " - ready"
-        break
-      fi
-      echo -n "."
-      sleep 2
-    done
-    docker exec -e MYSQL_PWD="$password" "$database" \
-      mariadb -h 127.0.0.1 -usogo sogo -e "SELECT 1" >/dev/null 2>&1 || {
-      echo "::error::the sogo database did not come up"
-      docker logs --tail 50 "$database"
-      exit 1
-    }
-    # SOGo's sql user source expects this table and these column names but never creates them.
-    docker exec -e MYSQL_PWD="$password" "$database" mariadb -h 127.0.0.1 -usogo sogo -e "
+sogo)
+  docker network create "$network" >/dev/null
+  docker run -d --name "$database" --network "$network" \
+    -e MARIADB_RANDOM_ROOT_PASSWORD=yes \
+    -e MARIADB_DATABASE=sogo \
+    -e MARIADB_USER=sogo \
+    -e MARIADB_PASSWORD="$password" \
+    mariadb:11 >/dev/null
+  # Over tcp: the entrypoint's temporary server listens on the socket before the account exists.
+  echo -n "Waiting for the sogo database"
+  for _ in $(seq 1 60); do
+    if docker exec -e MYSQL_PWD="$password" "$database" \
+      mariadb -h 127.0.0.1 -usogo sogo -e "SELECT 1" >/dev/null 2>&1; then
+      echo " - ready"
+      break
+    fi
+    echo -n "."
+    sleep 2
+  done
+  docker exec -e MYSQL_PWD="$password" "$database" \
+    mariadb -h 127.0.0.1 -usogo sogo -e "SELECT 1" >/dev/null 2>&1 || {
+    echo "::error::the sogo database did not come up"
+    docker logs --tail 50 "$database"
+    exit 1
+  }
+  # SOGo's sql user source expects this table and these column names but never creates them.
+  docker exec -e MYSQL_PWD="$password" "$database" mariadb -h 127.0.0.1 -usogo sogo -e "
       CREATE TABLE sogo_users (
         c_uid varchar(64) PRIMARY KEY,
         c_name varchar(64) NOT NULL,
@@ -199,15 +199,15 @@ PHP
         MD5('$password'), '$username', '$username@example.com');
       INSERT INTO sogo_users VALUES ('other', 'other',
         MD5('$password'), 'other', 'other@example.com');"
-    other="other"
+  other="other"
 
-    docker run -d --name "$name" --network "$network" -p 127.0.0.1:8084:80 \
-      "pmietlicki/sogo:$tag" >/dev/null
-    wait_for http://localhost:8084/SOGo/ 60 3
-    # The shipped config has every setting commented out.
-    # Mail is off, or SOGo contacts IMAP and SMTP on every write.
-    docker exec -i "$name" sh -c \
-      'cat > /srv/etc/sogo.conf && install -o root -g sogo -m 640 /srv/etc/sogo.conf /etc/sogo/sogo.conf' <<EOF
+  docker run -d --name "$name" --network "$network" -p 127.0.0.1:8084:80 \
+    "pmietlicki/sogo:$tag" >/dev/null
+  wait_for http://localhost:8084/SOGo/ 60 3
+  # The shipped config has every setting commented out.
+  # Mail is off, or SOGo contacts IMAP and SMTP on every write.
+  docker exec -i "$name" sh -c \
+    'cat > /srv/etc/sogo.conf && install -o root -g sogo -m 640 /srv/etc/sogo.conf /etc/sogo/sogo.conf' <<EOF
 {
   SOGoProfileURL = "mysql://sogo:$password@$database:3306/sogo/sogo_user_profile";
   OCSFolderInfoURL = "mysql://sogo:$password@$database:3306/sogo/sogo_folder_info";
@@ -234,32 +234,32 @@ PHP
   WOPidFile = "/var/run/sogo/sogo.pid";
 }
 EOF
-    # supervisord restarts sogod, which reads its config only at startup.
-    docker exec "$name" pkill sogod >/dev/null 2>&1 || true
-    echo -n "Waiting for sogo to accept the seeded account"
-    for _ in $(seq 1 40); do
-      if curl -fsS --max-time 10 -o /dev/null -u "$username:$password" \
-        -X PROPFIND -H "Depth: 0" http://localhost:8084/SOGo/dav/ 2>/dev/null; then
-        echo " - ready"
-        break
-      fi
-      echo -n "."
-      sleep 3
-    done
-    curl -fsS --max-time 10 -o /dev/null -u "$username:$password" \
-      -X PROPFIND -H "Depth: 0" http://localhost:8084/SOGo/dav/ 2>/dev/null || {
-      echo "::error::sogo did not accept the seeded account"
-      docker logs --tail 50 "$name"
-      exit 1
-    }
-    url="http://localhost:8084/SOGo/dav/"
-    expect="scheduling,email,delivery,delegation"
-    ;;
+  # supervisord restarts sogod, which reads its config only at startup.
+  docker exec "$name" pkill sogod >/dev/null 2>&1 || true
+  echo -n "Waiting for sogo to accept the seeded account"
+  for _ in $(seq 1 40); do
+    if curl -fsS --max-time 10 -o /dev/null -u "$username:$password" \
+      -X PROPFIND -H "Depth: 0" http://localhost:8084/SOGo/dav/ 2>/dev/null; then
+      echo " - ready"
+      break
+    fi
+    echo -n "."
+    sleep 3
+  done
+  curl -fsS --max-time 10 -o /dev/null -u "$username:$password" \
+    -X PROPFIND -H "Depth: 0" http://localhost:8084/SOGo/dav/ 2>/dev/null || {
+    echo "::error::sogo did not accept the seeded account"
+    docker logs --tail 50 "$name"
+    exit 1
+  }
+  url="http://localhost:8084/SOGo/dav/"
+  expect="scheduling,email,delivery,delegation"
+  ;;
 
-  *)
-    echo "unknown server: $server (known: baikal, nextcloud, radicale, sogo, xandikos)"
-    exit 2
-    ;;
+*)
+  echo "unknown server: $server (known: baikal, nextcloud, radicale, sogo, xandikos)"
+  exit 2
+  ;;
 esac
 
 cd "$root"

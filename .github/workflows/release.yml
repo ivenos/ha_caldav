@@ -4,22 +4,33 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: The new version, such as 1.5.0
+        description: The new version, such as 1.5.0 or 2.0.0-rc.1
         required: true
         type: string
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release
 
 env:
   VERSION: ${{ inputs.version || github.ref_name }}
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   release:
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,8 +46,11 @@ jobs:
           sh .github/scripts/changelog.sh release "$VERSION"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore: release $VERSION" CHANGELOG.md
+          git diff --quiet CHANGELOG.md || git commit -m "chore: release $VERSION" CHANGELOG.md
           git tag -a "v$VERSION" -m "v$VERSION"
+
+      - name: Write the release notes
+        run: sh .github/scripts/changelog.sh notes "${VERSION#v}" > "$RUNNER_TEMP/notes.md"
 
       - name: Set version from tag
         run: |
@@ -49,16 +63,23 @@ jobs:
           cd custom_components/ha_caldav
           zip -r ../../ha_caldav.zip .
 
-      - name: Write the release notes
+      - name: Attest the build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: ha_caldav.zip
+
+      - name: Add the roadmap to the release notes
         run: |
-          notes=$(sh .github/scripts/changelog.sh notes "${VERSION#v}")
-          link=$(printf '%s\n' "$notes" | grep '^\*\*Full changelog:\*\*' || true)
+          notes="$RUNNER_TEMP/notes.md"
+          link=$(grep '^\*\*Full changelog:\*\*' "$notes" || true)
+          body=$(grep -v '^\*\*Full changelog:\*\*' "$notes" || true)
           {
-            printf '%s\n' "$(printf '%s\n' "$notes" | grep -v '^\*\*Full changelog:\*\*' || true)"
+            printf '%s\n' "$body"
             printf '\n## 🗺️ Roadmap to Home Assistant Core\n\n'
             printf 'The goal is to bring these features into Home Assistant Core. The [roadmap](https://ivenos.de/blog/2026/full-caldav-support) shows what is already in Home Assistant and what each step waits for.\n'
             if [ -n "$link" ]; then printf '\n%s\n' "$link"; fi
-          } > "$RUNNER_TEMP/notes.md"
+          } > "$notes.new"
+          mv "$notes.new" "$notes"
 
       - name: Push the commit and the tag
         if: github.event_name == 'workflow_dispatch'
@@ -71,3 +92,4 @@ jobs:
           body_path: ${{ runner.temp }}/notes.md
           files: ha_caldav.zip
           draft: true
+          prerelease: ${{ contains(env.VERSION, '-') }}

@@ -1,8 +1,14 @@
 # Changelog
 
-All notable changes to this project are documented in this file, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- The release zip carries a signed record of its build.
 
 ## [1.6.2] - 2026-11-25
 
@@ -17,11 +23,6 @@ All notable changes to this project are documented in this file, in the format o
 - An account could get stuck setting up when the server kept sending an answer without ever finishing it (#70).
 
 ## [1.6.0] - 2026-11-13
-
-### Added
-
-- Each calendar gets a reminder entity that automations can use as a trigger in the editor.
-- An option to leave out events that show as free and invitations you declined or passed on.
 
 ### Changed
 
@@ -114,6 +115,11 @@ All notable changes to this project are documented in this file, in the format o
 - On servers that know no email address for the account, changing a series from some date on asked everyone to answer again.
 - Some Spanish, Italian and French descriptions of the actions were misleading.
 
+### Added
+
+- Each calendar gets a reminder entity that automations can use as a trigger in the editor.
+- An option to leave out events that show as free and invitations you declined or passed on.
+
 ## [1.5.1] - 2026-10-11
 
 ### Fixed
@@ -122,6 +128,20 @@ All notable changes to this project are documented in this file, in the format o
 - Changing or deleting an event took minutes on a large iCloud calendar (#31).
 
 ## [1.5.0] - 2026-10-08
+
+### Changed
+
+- Completing, reopening or deleting a to-do does the same to its subtasks, as in Nextcloud Tasks (#24).
+- A recurring event can be switched between all-day and timed.
+- A series can be split at a date that was added to it by hand.
+- Series with "this and all later" exceptions from Apple Calendar or Outlook can be edited.
+- Setting the alarms of an event replaces its email and fixed-time alarms too.
+- A time with a UTC offset is stored in the time zone of Home Assistant.
+
+### Fixed
+
+- iCloud calendars with events were unavailable on Home Assistant 2026.10 (#27).
+- A time with a UTC offset was stored with a time zone no other app understands.
 
 ### Added
 
@@ -140,20 +160,6 @@ All notable changes to this project are documented in this file, in the format o
 - Share a calendar with another account, on Nextcloud and Baikal.
 - List all events of a time span without a search text.
 - Events show as confirmed or tentative on Home Assistant 2026.10 and newer.
-
-### Changed
-
-- Completing, reopening or deleting a to-do does the same to its subtasks, as in Nextcloud Tasks (#24).
-- A recurring event can be switched between all-day and timed.
-- A series can be split at a date that was added to it by hand.
-- Series with "this and all later" exceptions from Apple Calendar or Outlook can be edited.
-- Setting the alarms of an event replaces its email and fixed-time alarms too.
-- A time with a UTC offset is stored in the time zone of Home Assistant.
-
-### Fixed
-
-- iCloud calendars with events were unavailable on Home Assistant 2026.10 (#27).
-- A time with a UTC offset was stored with a time zone no other app understands.
 
 ## [1.4.2] - 2026-10-02
 
@@ -174,23 +180,19 @@ All notable changes to this project are documented in this file, in the format o
 
 ## [1.4.0] - 2026-09-26
 
-### Breaking changes
+### Security
 
-- The account device is gone. Point automations, scripts and labels at the calendars and to-do lists instead.
-- Renaming a calendar or to-do list in Home Assistant renames it on the server, for every other app too.
+- Login data is no longer sent on from https to plain http on another host.
+- New items get random IDs instead of ones that contain the network address of the host.
+- Session cookies are hidden in the debug log.
 
-### Added
+### Removed
 
-- `delete_event` deletes an event, one occurrence of a series, or an occurrence and all later ones.
-- Calendar names stay in sync: a rename on the server shows in Home Assistant, and a rename in Home Assistant goes to the server.
-- A calendar created on the server shows up by itself when all calendars are included.
-- `search_events` returns each occurrence of a series when given a start and an end.
-- Reconfigure also takes a new password.
-- Setup names an invalid URL, a missing certificate file or a failed secure connection instead of an unexpected error.
-- Calendar colors given as color names are recognized.
+- **Breaking:** The account device is gone, and its area carries over to the calendars and to-do lists. Point automations, scripts and labels at them instead.
 
 ### Changed
 
+- **Breaking:** Renaming a calendar or to-do list in Home Assistant renames it on the server, for every other app too.
 - Calendars and to-do lists are named after the calendar alone, without the account in front, so Assist finds them by that name (#14).
 - A write is refused when the item changed on the server in the meantime, and a new item never overwrites an existing one.
 - Reading a calendar takes one request instead of two.
@@ -205,10 +207,6 @@ All notable changes to this project are documented in this file, in the format o
 - Deleting a calendar also removes its own options.
 - The options explain the calendar selection and what read-only covers.
 - Setup messages and errors are translated in all five languages.
-
-### Removed
-
-- The account device. Its area carries over to the calendars and to-do lists.
 
 ### Fixed
 
@@ -252,31 +250,27 @@ All notable changes to this project are documented in this file, in the format o
 - Diagnostics left out calendars with similar paths.
 - Wording in the French, Spanish and Italian translations.
 
-### Security
-
-- Login data is no longer sent on from https to plain http on another host.
-- New items get random IDs instead of ones that contain the network address of the host.
-- Session cookies are hidden in the debug log.
-
-## [1.3.1] - 2026-09-16
-
 ### Added
 
-- The integration shows its own icon and logo in Home Assistant instead of a placeholder.
+- `delete_event` deletes an event, one occurrence of a series, or an occurrence and all later ones.
+- Calendar names stay in sync: a rename on the server shows in Home Assistant, and a rename in Home Assistant goes to the server.
+- A calendar created on the server shows up by itself when all calendars are included.
+- `search_events` returns each occurrence of a series when given a start and an end.
+- Reconfigure also takes a new password.
+- Setup names an invalid URL, a missing certificate file or a failed secure connection instead of an unexpected error.
+- Calendar colors given as color names are recognized.
+
+## [1.3.1] - 2026-09-16
 
 ### Changed
 
 - The English UI spells the event status "Canceled".
 
-## [1.3.0] - 2026-09-08
-
 ### Added
 
-- A request timeout option, 30 seconds by default and up to 120 (#2).
-- The certificate paths sit in a collapsed "Certificates" section during setup.
-- A new account is named `username@host`, so two accounts with the same username can be told apart.
-- `search_events` returns the extra event details such as attendees, alarms and categories.
-- Diagnostics show how up to date each calendar and to-do list is.
+- The integration shows its own icon and logo in Home Assistant instead of a placeholder.
+
+## [1.3.0] - 2026-09-08
 
 ### Changed
 
@@ -288,25 +282,20 @@ All notable changes to this project are documented in this file, in the format o
 
 - A space after the server URL or the username broke the connection.
 
-## [1.2.0] - 2026-08-08
-
 ### Added
 
-- Edit and delete one occurrence of a series, an occurrence and all later ones, or the whole series.
-- More event details as attributes: alarms, attendees, organizer, link, categories, status and more.
-- Actions `create_event` and `update_event`, which can set all of these details.
-- Actions `search_events` and `get_free_busy`.
-- Actions `move_event`, `import_ics` and `export_ics`.
-- Actions `create_calendar`, `delete_calendar` and `set_calendar_color`.
-- Action `respond_to_invitation` to accept or decline an invitation.
-- To-dos can be reordered by dragging.
-- Completing a recurring to-do moves it to its next date instead of closing the series.
-- Options per calendar, next to the ones for the whole account.
-- Reconfigure moves an account to another address without losing its entities.
-- Client certificate, key and CA bundle for the connection.
-- A bare host name is enough for setup, the CalDAV address is found by itself.
-- Each calendar only gets the entities it can hold, and is read-only when the server says so.
-- A repair notice when the server cannot report changes, and when the same account is also set up in the built-in CalDAV integration.
+- A request timeout option, 30 seconds by default and up to 120 (#2).
+- The certificate paths sit in a collapsed "Certificates" section during setup.
+- A new account is named `username@host`, so two accounts with the same username can be told apart.
+- `search_events` returns the extra event details such as attendees, alarms and categories.
+- Diagnostics show how up to date each calendar and to-do list is.
+
+## [1.2.0] - 2026-08-08
+
+### Security
+
+- Setup no longer follows a redirect away from https, and login data is not sent to another host.
+- Diagnostics hide the password, the account address and the certificate paths.
 
 ### Changed
 
@@ -330,10 +319,23 @@ All notable changes to this project are documented in this file, in the format o
 - An export of a single item had line endings that some apps refuse.
 - An attendee name with a quotation mark showed extra characters.
 
-### Security
+### Added
 
-- Setup no longer follows a redirect away from https, and login data is not sent to another host.
-- Diagnostics hide the password, the account address and the certificate paths.
+- Edit and delete one occurrence of a series, an occurrence and all later ones, or the whole series.
+- More event details as attributes: alarms, attendees, organizer, link, categories, status and more.
+- Actions `create_event` and `update_event`, which can set all of these details.
+- Actions `search_events` and `get_free_busy`.
+- Actions `move_event`, `import_ics` and `export_ics`.
+- Actions `create_calendar`, `delete_calendar` and `set_calendar_color`.
+- Action `respond_to_invitation` to accept or decline an invitation.
+- To-dos can be reordered by dragging.
+- Completing a recurring to-do moves it to its next date instead of closing the series.
+- Options per calendar, next to the ones for the whole account.
+- Reconfigure moves an account to another address without losing its entities.
+- Client certificate, key and CA bundle for the connection.
+- A bare host name is enough for setup, the CalDAV address is found by itself.
+- Each calendar only gets the entities it can hold, and is read-only when the server says so.
+- A repair notice when the server cannot report changes, and when the same account is also set up in the built-in CalDAV integration.
 
 ## [1.1.0] - 2026-08-03
 

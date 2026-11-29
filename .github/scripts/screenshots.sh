@@ -42,7 +42,11 @@ printf 'waiting for startup'
 i=0
 until curl -sf --max-time 5 "$BASE/api/onboarding" >/dev/null 2>&1; do
     i=$((i + 1))
-    [ "$i" -gt 90 ] && { echo; echo "Home Assistant did not come up" >&2; exit 1; }
+    [ "$i" -gt 90 ] && {
+        echo
+        echo "Home Assistant did not come up" >&2
+        exit 1
+    }
     printf '.'
     sleep 2
 done
@@ -163,8 +167,8 @@ SEED
 
 echo "== setup =="
 CODE=$(curl -sf -X POST "$BASE/api/onboarding/users" -H "$JSON" \
-    -d "{\"client_id\":\"$CLIENT\",\"name\":\"Jane\",\"username\":\"jane\",\"password\":\"screenshots\",\"language\":\"en\"}" \
-    | python3 -c "import json, sys; print(json.load(sys.stdin)['auth_code'])")
+    -d "{\"client_id\":\"$CLIENT\",\"name\":\"Jane\",\"username\":\"jane\",\"password\":\"screenshots\",\"language\":\"en\"}" |
+    python3 -c "import json, sys; print(json.load(sys.stdin)['auth_code'])")
 TOKENS=$(curl -sf -X POST "$BASE/auth/token" -d "grant_type=authorization_code&code=$CODE&client_id=$CLIENT")
 TOKEN=$(printf '%s' "$TOKENS" | python3 -c "import json, sys; print(json.load(sys.stdin)['access_token'])")
 AUTH="Authorization: Bearer $TOKEN"
@@ -173,16 +177,16 @@ curl -sf -X POST "$BASE/api/onboarding/analytics" -H "$AUTH" >/dev/null
 curl -sf -X POST "$BASE/api/onboarding/integration" -H "$AUTH" -H "$JSON" \
     -d "{\"client_id\":\"$CLIENT\",\"redirect_uri\":\"$CLIENT\"}" >/dev/null
 
-for entry in $(curl -sf "$BASE/api/config/config_entries/entry" -H "$AUTH" \
-    | python3 -c "import json, sys; print(' '.join(e['entry_id'] for e in json.load(sys.stdin) if e['domain'] == 'shopping_list'))"); do
+for entry in $(curl -sf "$BASE/api/config/config_entries/entry" -H "$AUTH" |
+    python3 -c "import json, sys; print(' '.join(e['entry_id'] for e in json.load(sys.stdin) if e['domain'] == 'shopping_list'))"); do
     curl -sf -X DELETE "$BASE/api/config/config_entries/entry/$entry" -H "$AUTH" >/dev/null
 done
 
 FLOW=$(curl -sf -X POST "$BASE/api/config/config_entries/flow" -H "$AUTH" -H "$JSON" \
     -d '{"handler":"ha_caldav"}' | python3 -c "import json, sys; print(json.load(sys.stdin)['flow_id'])")
 curl -sf -X POST "$BASE/api/config/config_entries/flow/$FLOW" -H "$AUTH" -H "$JSON" \
-    -d '{"url":"http://dav.example.com:5232/","username":"jane","password":"screenshots","verify_ssl":true}' \
-    | python3 -c "import json, sys; r = json.load(sys.stdin); sys.exit(None if r.get('type') == 'create_entry' else str(r))"
+    -d '{"url":"http://dav.example.com:5232/","username":"jane","password":"screenshots","verify_ssl":true}' |
+    python3 -c "import json, sys; r = json.load(sys.stdin); sys.exit(None if r.get('type') == 'create_entry' else str(r))"
 
 printf 'waiting for the calendar colors'
 i=0
@@ -192,20 +196,24 @@ entities = json.load(open('/config/.storage/core.entity_registry'))['data']['ent
 print(sum(1 for e in entities if e['platform'] == 'ha_caldav' and e['options'].get('calendar', {}).get('color')))
 " 2>/dev/null)" = 5 ]; do
     i=$((i + 1))
-    [ "$i" -gt 60 ] && { echo; echo "the calendars did not get their colors" >&2; exit 1; }
+    [ "$i" -gt 60 ] && {
+        echo
+        echo "the calendars did not get their colors" >&2
+        exit 1
+    }
     printf '.'
     sleep 2
 done
 echo
 
 echo "== shots =="
-cat > "$WORK/browser/shots.mjs" <<EOF
+cat >"$WORK/browser/shots.mjs" <<EOF
 import { chromium } from 'playwright';
 
 const BASE = 'http://ha.example.com:8123';
 const TOKENS = $TOKENS;
 EOF
-cat >> "$WORK/browser/shots.mjs" <<'EOF'
+cat >>"$WORK/browser/shots.mjs" <<'EOF'
 const NOW = new Date('2026-10-14T08:00:00Z');
 const browser = await chromium.launch({ args: ['--no-sandbox'] });
 

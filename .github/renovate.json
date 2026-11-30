@@ -8,6 +8,7 @@
   "commitMessageAction": "update",
   "minimumReleaseAge": "3 days",
   "minimumReleaseAgeBehaviour": "timestamp-optional",
+  "automerge": true,
   "platformAutomerge": false,
   "automergeStrategy": "squash",
   "rebaseWhen": "behind-base-branch",
@@ -19,6 +20,10 @@
   },
   "packageRules": [
     {
+      "matchUpdateTypes": ["major"],
+      "automerge": false
+    },
+    {
       "matchManagers": ["github-actions"],
       "groupName": "GitHub Actions",
       "commitMessagePrefix": "ci:",
@@ -29,11 +34,13 @@
       "description": "Test tools reach no user, so they get no changelog line.",
       "matchFileNames": ["tests/**"],
       "commitMessagePrefix": "ci:",
+      "automerge": true,
       "postUpgradeTasks": { "commands": [] }
     },
     {
       "matchDepTypes": ["devDependencies", "dependency-groups", "dev-dependencies"],
       "commitMessagePrefix": "ci:",
+      "automerge": true,
       "postUpgradeTasks": { "commands": [] }
     },
     {
@@ -68,25 +75,18 @@
       "ignoreUnstable": false
     },
     {
-      "matchFileNames": [".github/scripts/screenshots.sh"],
-      "commitMessagePrefix": "ci:",
-      "postUpgradeTasks": { "commands": [] }
-    },
-    {
       "description": "Last, because a later rule wins and the rule above matches ruff too.",
       "matchPackageNames": ["ruff"],
       "groupName": "ruff",
       "commitMessagePrefix": "ci:",
       "automerge": true
+    },
+    {
+      "matchUpdateTypes": ["replacement"],
+      "automerge": false
     }
   ],
   "customManagers": [
-    {
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/scripts/screenshots\\.sh$/"],
-      "matchStrings": ["_IMAGE=\"\\$\\{\\w+:-(?<depName>mcr\\.microsoft\\.com/playwright):(?<currentValue>[^}]+)\\}\""],
-      "datasourceTemplate": "docker"
-    },
     {
       "customType": "regex",
       "managerFilePatterns": ["/^requirements_test\\.txt$/"],

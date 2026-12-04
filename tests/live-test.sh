@@ -65,10 +65,10 @@ nextcloud)
   done
   curl -fsS --max-time 10 http://localhost:8080/status.php 2>/dev/null |
     grep -q '"installed":true' || {
-    echo "::error::Nextcloud did not finish installing"
-    docker logs --tail 50 "$name"
-    exit 1
-  }
+      echo "::error::Nextcloud did not finish installing"
+      docker logs --tail 50 "$name"
+      exit 1
+    }
   other="other"
   docker exec -u www-data -e OC_PASS="$password" "$name" \
     php occ user:add --password-from-env "$other" >/dev/null
@@ -183,10 +183,10 @@ sogo)
   done
   docker exec -e MYSQL_PWD="$password" "$database" \
     mariadb -h 127.0.0.1 -usogo sogo -e "SELECT 1" >/dev/null 2>&1 || {
-    echo "::error::the sogo database did not come up"
-    docker logs --tail 50 "$database"
-    exit 1
-  }
+      echo "::error::the sogo database did not come up"
+      docker logs --tail 50 "$database"
+      exit 1
+    }
   # SOGo's sql user source expects this table and these column names but never creates them.
   docker exec -e MYSQL_PWD="$password" "$database" mariadb -h 127.0.0.1 -usogo sogo -e "
       CREATE TABLE sogo_users (
@@ -248,10 +248,10 @@ EOF
   done
   curl -fsS --max-time 10 -o /dev/null -u "$username:$password" \
     -X PROPFIND -H "Depth: 0" http://localhost:8084/SOGo/dav/ 2>/dev/null || {
-    echo "::error::sogo did not accept the seeded account"
-    docker logs --tail 50 "$name"
-    exit 1
-  }
+      echo "::error::sogo did not accept the seeded account"
+      docker logs --tail 50 "$name"
+      exit 1
+    }
   url="http://localhost:8084/SOGo/dav/"
   expect="scheduling,email,delivery,delegation"
   ;;

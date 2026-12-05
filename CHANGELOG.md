@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - The release zip carries a signed record of its build.
+- Calendars which do not support sync-collection will now be handled gracefully (for example, when using CalDAV Notes app for Nextcloud)
 
 ## [1.6.2] - 2026-11-25
 

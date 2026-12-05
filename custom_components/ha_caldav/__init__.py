@@ -172,11 +172,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
     address_set = await hass.async_add_executor_job(fetch_address_set, client)
     scheduling = await hass.async_add_executor_job(supports_scheduling, client)
     # A property of the server, so one calendar is enough to ask.
-    sync_collection = True
-    if calendars:
-        sync_collection = await hass.async_add_executor_job(
-            supports_sync_collection, calendars[0]
-        )
+    sync_collection_by_calendar = {}
+    for calendar in calendars:
+        sync_collection_by_calendar[
+            calendar_key(calendar.url)
+        ] = await hass.async_add_executor_job(supports_sync_collection, calendar)
+
+    # Keep the account-level status for the existing repair issue logic.
+    sync_collection = all(sync_collection_by_calendar.values())
 
     scan_interval = poll_interval(entry)
     selected = entry.options.get(CONF_CALENDARS)
@@ -203,7 +206,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
                     settings[CONF_DAYS],
                     settings[CONF_INCLUDE_ALL_DAY],
                     scan_interval,
-                    sync_collection,
+                    sync_collection_by_calendar[calendar_key(calendar.url)],
                     settings[CONF_BUSY_ONLY],
                     address_set if owner is None else owner,
                 ),

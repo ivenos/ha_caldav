@@ -15,6 +15,7 @@ from typing import Any
 
 import caldav
 from caldav.elements import dav
+from caldav.lib.error import ReportError
 from homeassistant.components.calendar import CalendarEvent
 from homeassistant.components.todo import TodoItem, TodoItemStatus
 from homeassistant.config_entries import ConfigEntry
@@ -717,17 +718,21 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         )
 
     def _sync_changed(self) -> tuple[bool, str | None]:
-        """Return (changed, token) since the last poll (RFC 6578), uncommitted.
-
-        A server without the report, and any failure, means a full refresh.
-        """
+        """Return (changed, token) since the last poll (RFC 6578), uncommitted."""
         if not self._sync_collection:
             return True, None
         try:
             collection = _sync_report(self.calendar, self._sync_token)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("sync-collection failed, refreshing in full: %s", err)
-            # Dropped: a restored server 403s forever on a token it lost.
+            if _unsupported_sync_report(err):
+                self._sync_collection = False
+                _LOGGER.info(
+                    "Calendar %s does not support sync-collection; "
+                    "switching to full synchronization",
+                    display_name(self.calendar),
+                )
+            else:
+                _LOGGER.debug("sync-collection failed, refreshing in full: %s", err)
             return True, None
         if isinstance(listed := getattr(collection, "objects", None), list) and listed:
             return True, collection.sync_token
@@ -743,6 +748,14 @@ def _sync_report(calendar: caldav.Calendar, token: str | None) -> Any:
     if callable(getattr(type(calendar), "get_objects_by_sync_token", None)):
         return calendar.get_objects_by_sync_token(token, disable_fallback=True)
     return calendar.objects_by_sync_token(token)
+
+
+def _unsupported_sync_report(err: Exception) -> bool:
+    """Return whether the server explicitly rejected sync-collection."""
+    if not isinstance(err, ReportError):
+        return False
+    reason = str(err).lower()
+    return "reportnotsupported" in reason or "sync-collection" in reason
 
 
 class HaCaldavColorCoordinator(DataUpdateCoordinator[dict[str, Collection]]):

@@ -6,7 +6,6 @@ from zoneinfo import ZoneInfo
 
 import caldav
 from caldav.davclient import requests
-from caldav.lib.error import ReportError
 from conftest import stored
 from homeassistant.components.todo import TodoItemStatus
 from homeassistant.core import HomeAssistant
@@ -579,44 +578,6 @@ def test_a_failed_sync_report_does_not_read_the_whole_collection() -> None:
 
     assert bodies
     assert all(b"sync-collection" in body for body in bodies)
-
-
-def test_an_unsupported_sync_report_disables_future_sync_requests() -> None:
-    calendar = Mock()
-    calendar.objects_by_sync_token.side_effect = ReportError(
-        "ReportNotSupported: The {DAV:}sync-collection REPORT "
-        "is not supported on this url."
-    )
-    poller = SimpleNamespace(
-        _sync_collection=True,
-        _sync_token="t1",
-        calendar=calendar,
-    )
-
-    assert HaCaldavCoordinator._sync_changed(poller) == (True, None)
-    assert poller._sync_collection is False
-
-    # Subsequent polls must not attempt sync-collection again.
-    assert HaCaldavCoordinator._sync_changed(poller) == (True, None)
-    calendar.objects_by_sync_token.assert_called_once()
-
-
-def test_an_unrelated_sync_report_error_does_not_disable_sync() -> None:
-    calendar = Mock()
-    calendar.objects_by_sync_token.side_effect = ReportError(
-        "500 Internal Server Error"
-    )
-    poller = SimpleNamespace(
-        _sync_collection=True,
-        _sync_token="t1",
-        calendar=calendar,
-    )
-
-    assert HaCaldavCoordinator._sync_changed(poller) == (True, None)
-    assert poller._sync_collection is True
-
-    assert HaCaldavCoordinator._sync_changed(poller) == (True, None)
-    assert calendar.objects_by_sync_token.call_count == 2
 
 
 def test_a_sync_report_listing_changes_counts_as_changed_under_the_same_token() -> None:

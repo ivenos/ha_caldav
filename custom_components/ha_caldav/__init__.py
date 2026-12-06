@@ -30,8 +30,8 @@ from .capability import (
     capability_for,
     fetch_address_set,
     fetch_capabilities,
+    fetch_sync_collection,
     supports_scheduling,
-    supports_sync_collection,
 )
 from .connection import (
     UNREACHABLE,
@@ -171,15 +171,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
         capabilities = {}
     address_set = await hass.async_add_executor_job(fetch_address_set, client)
     scheduling = await hass.async_add_executor_job(supports_scheduling, client)
-    # A property of the server, so one calendar is enough to ask.
-    sync_collection_by_calendar = {}
-    for calendar in calendars:
-        sync_collection_by_calendar[
-            calendar_key(calendar.url)
-        ] = await hass.async_add_executor_job(supports_sync_collection, calendar)
-
-    # Keep the account-level status for the existing repair issue logic.
-    sync_collection = all(sync_collection_by_calendar.values())
+    try:
+        reports = await hass.async_add_executor_job(
+            fetch_sync_collection, client, delegations
+        )
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not read the supported reports: %s", err)
+        reports = {}
+    answered = [
+        reports[key]
+        for calendar in calendars
+        if (key := calendar_key(calendar.url)) in reports
+    ]
+    # Nextcloud's app calendars, such as Deck boards, lack the report the server offers.
+    sync_collection = not answered or any(answered)
 
     scan_interval = poll_interval(entry)
     selected = entry.options.get(CONF_CALENDARS)
@@ -206,7 +211,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
                     settings[CONF_DAYS],
                     settings[CONF_INCLUDE_ALL_DAY],
                     scan_interval,
-                    sync_collection_by_calendar[calendar_key(calendar.url)],
+                    reports.get(calendar_key(calendar.url), sync_collection),
                     settings[CONF_BUSY_ONLY],
                     address_set if owner is None else owner,
                 ),

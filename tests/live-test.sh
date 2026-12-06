@@ -55,20 +55,18 @@ nextcloud)
     "nextcloud:$tag" >/dev/null
   echo -n "Waiting for nextcloud to finish installing"
   for _ in $(seq 1 60); do
-    if curl -fsS --max-time 10 http://localhost:8080/status.php 2>/dev/null |
-      grep -q '"installed":true'; then
+    if grep -q '"installed":true' < <(curl -fsS --max-time 10 http://localhost:8080/status.php 2>/dev/null); then
       echo " - ready"
       break
     fi
     echo -n "."
     sleep 5
   done
-  curl -fsS --max-time 10 http://localhost:8080/status.php 2>/dev/null |
-    grep -q '"installed":true' || {
-      echo "::error::Nextcloud did not finish installing"
-      docker logs --tail 50 "$name"
-      exit 1
-    }
+  grep -q '"installed":true' < <(curl -fsS --max-time 10 http://localhost:8080/status.php 2>/dev/null) || {
+    echo "::error::Nextcloud did not finish installing"
+    docker logs --tail 50 "$name"
+    exit 1
+  }
   other="other"
   docker exec -u www-data -e OC_PASS="$password" "$name" \
     php occ user:add --password-from-env "$other" >/dev/null

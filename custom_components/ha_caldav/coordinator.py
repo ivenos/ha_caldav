@@ -719,7 +719,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
     def _sync_changed(self) -> tuple[bool, str | None]:
         """Return (changed, token) since the last poll (RFC 6578), uncommitted.
 
-        A server without the report, and any failure, means a full refresh.
+        A calendar without the report, and any failure, means a full refresh.
         """
         if not self._sync_collection:
             return True, None

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Calendars that can't report what changed, such as Deck boards in Nextcloud, no longer cause an error in the server log on every poll (#97).
+
 ### Added
 
 - The release zip carries a signed record of its build.

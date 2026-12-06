@@ -1,4 +1,4 @@
-"""What the account and its calendars let us do, from one depth-1 PROPFIND."""
+"""What the account and its calendars let us do."""
 
 from __future__ import annotations
 
@@ -476,25 +476,21 @@ def supports_scheduling(client: caldav.DAVClient) -> bool:
     return not holders or any(holder.findtext(dav.Href.tag) for holder in holders)
 
 
-def supports_sync_collection(calendar: caldav.Calendar) -> bool:
-    """Return whether the calendar advertises the RFC 6578 sync REPORT.
+def fetch_sync_collection(
+    client: caldav.DAVClient, delegations: Any = ()
+) -> dict[str, bool]:
+    """Return calendar key -> whether it offers the RFC 6578 sync REPORT.
 
+    The answer covers everything the home sets report on, the homes included.
     Only an explicit report set without sync-collection counts as a no.
     """
-    try:
-        response = calendar.get_properties(
-            [dav.SupportedReportSet()], parse_response_xml=False
-        )
-        answered = False
-        for propstat in response.tree.iter(dav.PropStat.tag):
-            if " 200 " not in (propstat.findtext(dav.Status.tag) or ""):
-                continue
-            for element in propstat.iter(dav.SupportedReportSet.tag):
-                answered = True
-                if any("sync-collection" in str(node.tag) for node in element.iter()):
-                    return True
-    except Exception as err:  # noqa: BLE001
-        # Parsing fails on the same servers that answer the property oddly.
-        _LOGGER.debug("Could not read the supported report set: %s", err)
-        return True
-    return not answered
+    found: dict[str, bool] = {}
+    for home, response in home_properties(
+        client, delegations, [dav.SupportedReportSet()]
+    ):
+        for href, props in objects_and_props(response, home.url).items():
+            element = props.get(dav.SupportedReportSet.tag)
+            found[href] = element is None or any(
+                "sync-collection" in str(node.tag) for node in element.iter()
+            )
+    return found

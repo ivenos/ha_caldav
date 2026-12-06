@@ -20,8 +20,8 @@ from custom_components.ha_caldav.capability import (
     capability_for,
     fetch_address_set,
     fetch_capabilities,
+    fetch_sync_collection,
     supports_scheduling,
-    supports_sync_collection,
 )
 from custom_components.ha_caldav.color import fetch_collections
 from custom_components.ha_caldav.connection import (
@@ -182,66 +182,56 @@ def test_scheduling_is_left_to_the_addresses_when_the_outbox_goes_unanswered() -
     assert supports_scheduling(broken) is True
 
 
-def _report_set(reports: str) -> DAVResponse:
-    return _multistatus(
-        '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">'
-        f"<d:response><d:href>{HOME}/x/</d:href><d:propstat><d:prop>"
+def _reports(href: str, reports: str, status: str = "200 OK") -> str:
+    return (
+        f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>"
         f"<d:supported-report-set>{reports}</d:supported-report-set>"
-        "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-        "</d:multistatus>"
+        f"</d:prop><d:status>HTTP/1.1 {status}</d:status></d:propstat></d:response>"
     )
 
 
-def test_sync_collection_probe_reports_a_server_without_it() -> None:
-    calendar = Mock()
-    calendar.get_properties.return_value = _report_set(
-        "<d:supported-report><d:report><d:expand-property/></d:report>"
-        "</d:supported-report>"
+_SYNC = (
+    "<d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report>"
+)
+_NO_SYNC = (
+    "<d:supported-report><d:report><d:expand-property/></d:report></d:supported-report>"
+)
+
+
+def test_sync_collection_is_read_per_calendar() -> None:
+    client = _client(
+        _home_set_response(
+            _reports(f"{HOME}/personal/", _SYNC)
+            + _reports(f"{HOME}/app-generated--deck--board-1/", _NO_SYNC)
+            + _reports(f"{HOME}/none/", "")
+        )
     )
 
-    assert supports_sync_collection(calendar) is False
+    found = fetch_sync_collection(client)
+
+    home = client.principal.return_value.calendar_home_set
+    asked = [prop.tag for prop in home.get_properties.call_args.args[0]]
+    assert asked == [dav.SupportedReportSet.tag]
+    assert found == {
+        f"{HOME}/personal": True,
+        f"{HOME}/app-generated--deck--board-1": False,
+        f"{HOME}/none": False,
+    }
 
 
-def test_sync_collection_probe_finds_the_report() -> None:
-    calendar = Mock()
-    calendar.get_properties.return_value = _report_set(
-        "<d:supported-report><d:report><d:sync-collection/></d:report>"
-        "</d:supported-report>"
+def test_a_calendar_without_a_report_set_keeps_sync_collection() -> None:
+    client = _client(
+        _home_set_response(
+            f"<d:response><d:href>{HOME}/silent/</d:href><d:propstat><d:prop/>"
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            + _reports(f"{HOME}/refused/", "", status="404 Not Found")
+        )
     )
 
-    assert supports_sync_collection(calendar) is True
-
-
-def test_sync_collection_probe_trusts_a_server_that_did_not_answer() -> None:
-    calendar = Mock()
-    calendar.get_properties.return_value = _multistatus(
-        '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">'
-        f"<d:response><d:href>{HOME}/x/</d:href><d:propstat><d:prop/>"
-        "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-        "</d:multistatus>"
-    )
-
-    assert supports_sync_collection(calendar) is True
-
-
-def test_sync_collection_probe_trusts_a_server_that_did_not_find_the_property() -> None:
-    calendar = Mock()
-    calendar.get_properties.return_value = _multistatus(
-        '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">'
-        f"<d:response><d:href>{HOME}/x/</d:href><d:propstat><d:prop>"
-        "<d:supported-report-set/></d:prop>"
-        "<d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>"
-        "</d:multistatus>"
-    )
-
-    assert supports_sync_collection(calendar) is True
-
-
-def test_sync_collection_probe_gives_a_broken_lookup_the_benefit_of_the_doubt() -> None:
-    calendar = Mock()
-    calendar.get_properties.side_effect = AssertionError("weird xml")
-
-    assert supports_sync_collection(calendar) is True
+    assert fetch_sync_collection(client) == {
+        f"{HOME}/silent": True,
+        f"{HOME}/refused": True,
+    }
 
 
 def test_a_calendar_listed_without_a_name_is_named_without_asking_the_server() -> None:
@@ -921,6 +911,25 @@ def test_capabilities_are_read_from_every_home_set() -> None:
 
     assert capabilities[f"{HOME}/personal"].writable is True
     assert capabilities[f"{BOSS_HOME}/personal"].writable is False
+
+
+def test_sync_collection_is_read_from_every_home_set() -> None:
+    client = _client(_home_set_response(_reports(f"{HOME}/personal/", _SYNC)))
+    delegations = []
+    for owner in ("boss", "anna"):
+        home = f"/remote.php/dav/calendars/{owner}"
+        theirs = Mock()
+        theirs.home.url = f"https://cloud.example.com{home}/"
+        theirs.home.get_properties.return_value = _home_set_response(
+            _reports(f"https://cloud.example.com{home}/board/", _NO_SYNC)
+        )
+        delegations.append(theirs)
+
+    assert fetch_sync_collection(client, delegations) == {
+        f"{HOME}/personal": True,
+        "/remote.php/dav/calendars/boss/board": False,
+        "/remote.php/dav/calendars/anna/board": False,
+    }
 
 
 async def test_a_delegated_calendar_writes_as_the_account_it_belongs_to(

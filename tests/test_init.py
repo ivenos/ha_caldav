@@ -64,8 +64,8 @@ async def _setup(hass: HomeAssistant, sync_collection: bool = True):
     with (
         patch("custom_components.ha_caldav.caldav.DAVClient") as client,
         patch(
-            "custom_components.ha_caldav.supports_sync_collection",
-            return_value=sync_collection,
+            "custom_components.ha_caldav.fetch_sync_collection",
+            return_value={"/remote.php/dav/Personal": sync_collection},
         ),
     ):
         client.return_value.principal.return_value.calendars.return_value = [
@@ -126,6 +126,241 @@ async def test_a_server_with_the_sync_report_raises_nothing(
     )
 
 
+async def _setup_with_a_board(
+    hass: HomeAssistant, lookup: dict, options: dict | None = None
+):
+    board, personal = _calendar("Board"), _calendar("Personal")
+    with patch("custom_components.ha_caldav.fetch_sync_collection", **lookup):
+        entry = await _setup_with(hass, [board, personal], options)
+    return entry, board, personal
+
+
+_BOARD_WITHOUT_SYNC = {
+    "return_value": {
+        "/remote.php/dav/Board": False,
+        "/remote.php/dav/Personal": True,
+    }
+}
+
+
+def _sync_issue(hass: HomeAssistant, entry: MockConfigEntry):
+    return ir.async_get(hass).async_get_issue(
+        DOMAIN, f"{ISSUE_NO_SYNC_COLLECTION}_{entry.entry_id}"
+    )
+
+
+async def test_a_calendar_without_the_sync_report_is_not_asked_for_changes(
+    hass: HomeAssistant,
+) -> None:
+    entry, board, personal = await _setup_with_a_board(hass, _BOARD_WITHOUT_SYNC)
+
+    board.objects_by_sync_token.assert_not_called()
+    board.search.assert_called()
+    personal.objects_by_sync_token.assert_called()
+    assert _sync_issue(hass, entry) is None
+
+
+async def test_a_calendar_without_the_sync_report_is_read_on_every_poll(
+    hass: HomeAssistant,
+) -> None:
+    entry, board, _ = await _setup_with_a_board(hass, _BOARD_WITHOUT_SYNC)
+    coordinator = next(
+        item.coordinator
+        for item in entry.runtime_data.calendars
+        if item.calendar is board
+    )
+    board.search.reset_mock()
+
+    await coordinator.async_refresh()
+
+    board.objects_by_sync_token.assert_not_called()
+    board.search.assert_called()
+
+
+async def test_selecting_only_calendars_without_the_sync_report_raises_nothing(
+    hass: HomeAssistant,
+) -> None:
+    entry, board, _ = await _setup_with_a_board(
+        hass, _BOARD_WITHOUT_SYNC, {CONF_CALENDARS: ["/remote.php/dav/Board"]}
+    )
+
+    board.objects_by_sync_token.assert_not_called()
+    assert _sync_issue(hass, entry) is None
+
+
+async def test_a_selection_that_matches_no_calendar_raises_no_issue(
+    hass: HomeAssistant,
+) -> None:
+    entry, _, _ = await _setup_with_a_board(
+        hass,
+        {
+            "return_value": {
+                "/remote.php/dav/Board": False,
+                "/remote.php/dav/Personal": False,
+            }
+        },
+        {CONF_CALENDARS: ["/remote.php/dav/Gone"]},
+    )
+
+    assert entry.runtime_data.calendars == []
+    assert _sync_issue(hass, entry) is None
+
+
+@pytest.mark.parametrize("server", [True, False])
+async def test_a_calendar_missing_from_the_answer_follows_the_server(
+    hass: HomeAssistant, server: bool
+) -> None:
+    entry, board, _ = await _setup_with_a_board(
+        hass, {"return_value": {"/remote.php/dav/Personal": server}}
+    )
+
+    assert board.objects_by_sync_token.called is server
+    assert (_sync_issue(hass, entry) is None) is server
+
+
+async def test_an_answer_without_any_listed_calendar_keeps_the_sync_report(
+    hass: HomeAssistant,
+) -> None:
+    entry, board, personal = await _setup_with_a_board(
+        hass, {"return_value": {"/remote.php/dav": False}}
+    )
+
+    board.objects_by_sync_token.assert_called()
+    personal.objects_by_sync_token.assert_called()
+    assert _sync_issue(hass, entry) is None
+
+
+async def test_collections_that_are_not_listed_calendars_do_not_count(
+    hass: HomeAssistant,
+) -> None:
+    entry, board, personal = await _setup_with_a_board(
+        hass,
+        {
+            "return_value": {
+                "/remote.php/dav": True,
+                "/remote.php/dav/inbox": True,
+                "/remote.php/dav/Board": False,
+                "/remote.php/dav/Personal": False,
+            }
+        },
+    )
+
+    board.objects_by_sync_token.assert_not_called()
+    personal.objects_by_sync_token.assert_not_called()
+    assert _sync_issue(hass, entry) is not None
+
+
+async def test_a_failed_lookup_of_the_reports_keeps_the_sync_report(
+    hass: HomeAssistant,
+) -> None:
+    entry, board, personal = await _setup_with_a_board(
+        hass, {"side_effect": AssertionError("weird xml")}
+    )
+
+    board.objects_by_sync_token.assert_called()
+    personal.objects_by_sync_token.assert_called()
+    assert _sync_issue(hass, entry) is None
+
+
+async def test_a_failed_lookup_of_the_reports_keeps_the_capabilities(
+    hass: HomeAssistant,
+) -> None:
+    from custom_components.ha_caldav.capability import Capability
+
+    read_only = Capability(frozenset({"VTODO"}), False)
+    with (
+        patch(
+            "custom_components.ha_caldav.fetch_capabilities",
+            return_value={"/remote.php/dav/Personal": read_only},
+        ),
+        patch(
+            "custom_components.ha_caldav.fetch_sync_collection",
+            side_effect=AssertionError("weird xml"),
+        ),
+    ):
+        entry = await _setup_with(hass, [_calendar("Personal")])
+
+    assert entry.runtime_data.calendars[0].capability == read_only
+
+
+async def _setup_with_a_delegation(hass: HomeAssistant, lookup: dict):
+    personal, board = _calendar("Personal"), _calendar("boss/board")
+    home = Mock(url="https://cloud.example.com/remote.php/dav/boss/")
+    with (
+        patch(
+            "custom_components.ha_caldav.account_calendars",
+            return_value=([personal, board], [Delegation(home, [], "boss")]),
+        ),
+        patch("custom_components.ha_caldav.fetch_sync_collection", **lookup),
+    ):
+        entry = await _setup_with(hass, [personal, board])
+    return entry, board, personal
+
+
+async def test_a_delegated_calendar_without_the_sync_report_is_not_asked(
+    hass: HomeAssistant,
+) -> None:
+    def reports(client, delegations=()):
+        found = {"/remote.php/dav/Personal": True}
+        for item in delegations:
+            found[f"{calendar_key(item.home.url)}/board"] = False
+        return found
+
+    entry, board, personal = await _setup_with_a_delegation(
+        hass, {"side_effect": reports}
+    )
+
+    board.objects_by_sync_token.assert_not_called()
+    personal.objects_by_sync_token.assert_called()
+    assert _sync_issue(hass, entry) is None
+
+
+async def test_a_delegated_calendar_with_the_sync_report_counts_for_the_server(
+    hass: HomeAssistant,
+) -> None:
+    entry, _, _ = await _setup_with_a_delegation(
+        hass,
+        {
+            "return_value": {
+                "/remote.php/dav/Personal": False,
+                "/remote.php/dav/boss/board": True,
+            }
+        },
+    )
+
+    assert _sync_issue(hass, entry) is None
+
+
+async def test_a_delegated_calendar_missing_from_the_answer_follows_the_server(
+    hass: HomeAssistant,
+) -> None:
+    _, board, _ = await _setup_with_a_delegation(
+        hass, {"return_value": {"/remote.php/dav/Personal": True}}
+    )
+
+    board.objects_by_sync_token.assert_called()
+
+
+async def test_the_reports_are_read_when_the_delegations_are_unknown(
+    hass: HomeAssistant,
+) -> None:
+    board, personal = _calendar("Board"), _calendar("Personal")
+    with (
+        patch(
+            "custom_components.ha_caldav.account_calendars",
+            return_value=([board, personal], None),
+        ),
+        patch(
+            "custom_components.ha_caldav.fetch_sync_collection",
+            return_value={"/remote.php/dav/Board": False},
+        ) as lookup,
+    ):
+        await _setup_with(hass, [board, personal])
+
+    assert lookup.call_args.args[1] is not None
+    board.objects_by_sync_token.assert_not_called()
+
+
 async def test_the_issue_clears_once_the_server_can_report_again(
     hass: HomeAssistant,
 ) -> None:
@@ -137,7 +372,8 @@ async def test_the_issue_clears_once_the_server_can_report_again(
     with (
         patch("custom_components.ha_caldav.caldav.DAVClient") as client,
         patch(
-            "custom_components.ha_caldav.supports_sync_collection", return_value=True
+            "custom_components.ha_caldav.fetch_sync_collection",
+            return_value={"/remote.php/dav/Personal": True},
         ),
     ):
         client.return_value.principal.return_value.calendars.return_value = [
@@ -165,9 +401,6 @@ async def test_entities_for_a_component_the_calendar_lost_are_removed(
             return_value={
                 "/remote.php/dav/Personal": Capability(frozenset({"VEVENT"}), True)
             },
-        ),
-        patch(
-            "custom_components.ha_caldav.supports_sync_collection", return_value=True
         ),
     ):
         client.return_value.principal.return_value.calendars.return_value = [
@@ -271,7 +504,8 @@ async def test_a_reload_keeps_a_dismissed_issue(hass: HomeAssistant) -> None:
     with (
         patch("custom_components.ha_caldav.caldav.DAVClient") as client,
         patch(
-            "custom_components.ha_caldav.supports_sync_collection", return_value=False
+            "custom_components.ha_caldav.fetch_sync_collection",
+            return_value={"/remote.php/dav/Personal": False},
         ),
     ):
         client.return_value.principal.return_value.calendars.return_value = [
@@ -498,6 +732,23 @@ async def test_an_account_with_no_calendars_still_sets_up(hass: HomeAssistant) -
     entry = await _setup_with(hass, [])
 
     assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_an_account_without_calendars_raises_no_issue(
+    hass: HomeAssistant,
+) -> None:
+    entry = await _setup_with(hass, [])
+
+    assert _sync_issue(hass, entry) is None
+
+
+async def test_setup_looks_up_the_reports_once(hass: HomeAssistant) -> None:
+    with patch(
+        "custom_components.ha_caldav.fetch_sync_collection", return_value={}
+    ) as lookup:
+        await _setup_with(hass, [_calendar("Personal")])
+
+    lookup.assert_called_once()
 
 
 async def test_an_account_with_one_failing_calendar_still_sets_up(

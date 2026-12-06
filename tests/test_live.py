@@ -787,6 +787,13 @@ def test_supported_components_come_back_from_the_server(calendar) -> None:
     assert capability.writable
 
 
+def test_the_sync_report_is_found_on_a_calendar(calendar) -> None:
+    from custom_components.ha_caldav.capability import fetch_sync_collection
+    from custom_components.ha_caldav.connection import calendar_key
+
+    assert fetch_sync_collection(calendar.client)[calendar_key(calendar.url)] is True
+
+
 def test_completing_a_todo_stamps_it_on_the_server(calendar) -> None:
     create_todo(calendar, {"summary": "Live done"})
     uid = next(iter(todos(calendar).values())).uid

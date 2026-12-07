@@ -15,6 +15,7 @@ from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 import requests
 
 from custom_components.ha_caldav.calendar import COLOR_STATE
+from custom_components.ha_caldav.capability import Delegation
 from custom_components.ha_caldav.color import (
     Collection,
     fetch_collections,
@@ -98,6 +99,28 @@ def test_fetch_collections_keys_by_path_and_reports_the_colorless() -> None:
         "/remote.php/dav/calendars/iven/work": Collection("#ff0000", None),
         "/remote.php/dav/calendars/iven": Collection(None, None),
         "/remote.php/dav/calendars/iven/broken": Collection(None, None),
+    }
+
+
+def test_fetch_collections_leaves_out_an_own_calendar_in_a_delegators_home() -> None:
+    client = _client({"/remote.php/dav/calendars/iven/work/": "#00679E"})
+    home = Mock(url="https://cloud.example.com/remote.php/dav/calendars/boss/")
+    home.get_properties.return_value = propfind_answer(
+        {
+            "/remote.php/dav/calendars/boss/personal/": _props("#FF0000"),
+            "/remote.php/dav/calendars/boss/work_shared_by_iven/": _props("#00679E"),
+        }
+    )
+    delegation = Delegation(
+        home,
+        [],
+        "boss",
+        own=frozenset({"/remote.php/dav/calendars/boss/work_shared_by_iven"}),
+    )
+
+    assert set(fetch_collections(client, [delegation])) == {
+        "/remote.php/dav/calendars/iven/work",
+        "/remote.php/dav/calendars/boss/personal",
     }
 
 
@@ -252,7 +275,11 @@ async def test_calendar_without_a_color_gets_none(hass: HomeAssistant) -> None:
     await _setup(hass, {PERSONAL_HREF: None})
 
     assert "calendar" not in _options(hass)
-    assert _options(hass)[COLOR_STATE] == {"color": None, "override": False}
+    assert _options(hass)[COLOR_STATE] == {
+        "color": None,
+        "override": False,
+        "name": None,
+    }
 
 
 def _register_existing(
@@ -291,7 +318,11 @@ async def test_hand_picked_color_survives(hass: HomeAssistant) -> None:
 
     options = _options(hass)
     assert options["calendar"]["color"] == "#abcdef"
-    assert options[COLOR_STATE] == {"color": "#00679e", "override": True}
+    assert options[COLOR_STATE] == {
+        "color": "#00679e",
+        "override": True,
+        "name": None,
+    }
 
 
 def _entity(hass: HomeAssistant):
@@ -707,7 +738,11 @@ async def test_writing_a_color_after_a_hand_pick_makes_the_calendar_follow_again
     await _recolor(hass, "#cccccc")
 
     assert _options(hass)["calendar"]["color"] == "#cccccc"
-    assert _options(hass)[COLOR_STATE] == {"color": "#cccccc", "override": False}
+    assert _options(hass)[COLOR_STATE] == {
+        "color": "#cccccc",
+        "override": False,
+        "name": None,
+    }
 
 
 def test_fetch_collections_keys_an_absolute_href_by_its_path() -> None:

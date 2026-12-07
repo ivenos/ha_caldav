@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 from conftest import stored
 from homeassistant.const import (
     CONF_PASSWORD,
+    CONF_SCAN_INTERVAL,
     CONF_URL,
     CONF_USERNAME,
     CONF_VERIFY_SSL,
@@ -708,6 +709,53 @@ async def test_two_events_with_the_same_alarm_both_remind_when_one_is_found_late
 
     calendar.held["events"] = [_event(body), _event(body, uid="uid-2")]
     calendar.objects_by_sync_token.return_value.sync_token = "added"
+    await _move_to(hass, freezer, datetime(2026, 7, 6, 9, 47, tzinfo=UTC))
+    await _poll(hass)
+
+    assert [event.data["uid"] for event in fired] == ["uid-1", "uid-2"]
+
+
+async def test_an_alarm_found_late_fires_within_a_longer_poll_interval(
+    hass: HomeAssistant, freezer
+) -> None:
+    calendar = _calendar()
+    fired = await _setup(hass, calendar, {CONF_SCAN_INTERVAL: 60})
+    calendar.held["events"] = [
+        _event(
+            "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\n"
+            + _alarm("TRIGGER:-PT45M")
+        )
+    ]
+    calendar.objects_by_sync_token.return_value.sync_token = "added"
+
+    await _move_to(hass, freezer, NOW + timedelta(minutes=40))
+    await _poll(hass)
+
+    assert [event.data["uid"] for event in fired] == ["uid-1"]
+
+
+async def test_a_deleted_event_does_not_silence_another_alarm_due_at_the_same_moment(
+    hass: HomeAssistant, freezer
+) -> None:
+    calendar = _calendar(
+        events=[
+            _event(
+                "DTSTART:20260706T100000Z\nDTEND:20260706T110000Z\n"
+                + _alarm("TRIGGER:-PT15M")
+            )
+        ]
+    )
+    fired = await _setup(hass, calendar)
+    await _move_to(hass, freezer, datetime(2026, 7, 6, 9, 45, tzinfo=UTC))
+
+    calendar.held["events"] = [
+        _event(
+            "DTSTART:20260706T103000Z\nDTEND:20260706T110000Z\n"
+            + _alarm("TRIGGER:-PT45M"),
+            uid="uid-2",
+        )
+    ]
+    calendar.objects_by_sync_token.return_value.sync_token = "swapped"
     await _move_to(hass, freezer, datetime(2026, 7, 6, 9, 47, tzinfo=UTC))
     await _poll(hass)
 

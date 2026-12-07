@@ -56,10 +56,15 @@ def fetch_collections(
 
     Whatever a calendar lacks holds None. A calendar is what caldav lists as
     one: a collection whose resource type names it. The copies of delegated
-    calendars stay out, as in the listing.
+    calendars and the account's own calendars in a delegator's home stay out,
+    as in the listing.
     """
     collections: dict[str, Collection] = {}
-    copies = {key for delegation in delegations for key in delegation.copies}
+    copies = {
+        key
+        for delegation in delegations
+        for key in (*delegation.copies, *delegation.own)
+    }
     for home, response in home_properties(
         client,
         delegations,

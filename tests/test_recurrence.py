@@ -409,6 +409,7 @@ class FakeCalendar:
                 return SimpleNamespace(status=204)
         created = FakeEvent(body)
         created.url = str(url)
+        created.headers = headers or {}
         created._delete_error = self._created_delete_error
         self.created.append(created)
         return SimpleNamespace(status=201)
@@ -4914,26 +4915,63 @@ def test_a_move_leaves_every_address_of_the_organizer_answered() -> None:
     }
 
 
-def test_an_attendee_splitting_their_own_copy_keeps_every_answer() -> None:
+def test_an_attendee_cannot_split_an_invitation_its_organizer_sends_again() -> None:
     calendar = FakeCalendar(
         ORGANIZED_SERIES.replace("ORGANIZER:mailto:me@", "ORGANIZER:mailto:boss@")
     )
 
-    update_event(
+    with pytest.raises(Refused, match="invitation_split"):
+        update_event(
+            calendar,
+            "invite-1",
+            {"dtstart": datetime(2026, 7, 20, 10, 0, tzinfo=UTC)},
+            recurrence_id=THIRD_OCCURRENCE,
+            this_and_future=True,
+            addresses=ME,
+        )
+
+    assert not calendar.event.saved
+    assert calendar.created == []
+
+
+def test_an_attendee_cannot_delete_an_invitation_from_a_later_occurrence_on() -> None:
+    calendar = FakeCalendar(
+        ORGANIZED_SERIES.replace("ORGANIZER:mailto:me@", "ORGANIZER:mailto:boss@")
+    )
+
+    with pytest.raises(Refused, match="invitation_shortened"):
+        delete_event(
+            calendar,
+            "invite-1",
+            recurrence_id=THIRD_OCCURRENCE,
+            this_and_future=True,
+            addresses=ME,
+        )
+    assert not calendar.event.saved
+    assert not calendar.event.deleted
+
+    delete_event(
         calendar,
         "invite-1",
-        {"dtstart": datetime(2026, 7, 20, 10, 0, tzinfo=UTC)},
+        recurrence_id="2026-07-06 09:00:00+00:00",
+        this_and_future=True,
+        addresses=ME,
+    )
+    assert calendar.event.deleted
+
+
+def test_an_organizer_deletes_a_series_from_a_later_occurrence_on() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+
+    delete_event(
+        calendar,
+        "invite-1",
         recurrence_id=THIRD_OCCURRENCE,
         this_and_future=True,
         addresses=ME,
     )
 
-    tail = calendar.created[0].stored()
-    for component in tail.walk("VEVENT"):
-        assert {status for status, _ in _answers(component).values()} <= {
-            "ACCEPTED",
-            "DECLINED",
-        }
+    assert "UNTIL" in calendar.event.stored().walk("VEVENT")[0]["RRULE"]
 
 
 def test_a_series_kept_at_its_length_written_as_a_duration_keeps_the_answers() -> None:
@@ -5108,30 +5146,43 @@ def test_a_new_rule_keeps_the_later_of_two_ranged_exceptions_in_charge() -> None
     ]
 
 
-def test_a_reminder_only_change_from_an_occurrence_on_asks_no_one_again() -> None:
-    calendar = FakeCalendar(STANDUP_SERIES)
-
-    update_event(
-        calendar,
-        "inv",
-        {"alarms": [15]},
-        recurrence_id="2026-01-07T09:00:00+00:00",
-        this_and_future=True,
-        addresses=["mailto:me@example.com"],
+@pytest.mark.parametrize(
+    "recurrence_id",
+    [THIRD_OCCURRENCE, "2026-07-15T09:00:00+00:00"],
+    ids=["rule_slot", "added_date"],
+)
+def test_a_quiet_reminder_split_the_attendees_would_never_follow_is_refused(
+    recurrence_id: str,
+) -> None:
+    series = ORGANIZED_SERIES.replace(
+        "RRULE:FREQ=WEEKLY\n", "RRULE:FREQ=WEEKLY\nRDATE:20260715T090000Z\n"
     )
+    alone = FakeCalendar(
+        "".join(
+            line
+            for line in series.splitlines(keepends=True)
+            if not line.startswith("ATTENDEE")
+        )
+    )
+    calendar = FakeCalendar(series)
 
-    tails = [ICalendar.from_ical(created.data) for created in calendar.created]
-    bob = [
-        attendee
-        for tail in tails
-        for vevent in tail.walk("VEVENT")
-        for attendee in vevent["ATTENDEE"]
-        if "bob" in str(attendee)
-    ]
-    head = ICalendar.from_ical(calendar.event.data).walk("VEVENT")[0]
-    assert [str(attendee.params["PARTSTAT"]) for attendee in bob] == ["ACCEPTED"]
-    assert int(head["SEQUENCE"]) == 2
-    assert calendar.event.save_kwargs["headers"].get("Schedule-Reply") == "F"
+    def split(target: FakeCalendar) -> None:
+        update_event(
+            target,
+            "invite-1",
+            {"alarms": [15]},
+            recurrence_id=recurrence_id,
+            this_and_future=True,
+            addresses=ME,
+        )
+
+    split(alone)
+    with pytest.raises(Refused, match="alarm_split"):
+        split(calendar)
+
+    assert alone.created
+    assert not calendar.event.saved
+    assert calendar.created == []
 
 
 def test_a_split_at_an_added_date_leaves_the_next_changed_occurrence_its_own() -> None:
@@ -5260,3 +5311,386 @@ def test_without_an_own_address_an_organized_event_moved_keeps_the_replies(
         for attendee in vevent["ATTENDEE"]
     }
     assert replies == {"ACCEPTED"}
+
+
+def _thunderbird_series(rule: str, day: str = "20261102") -> str:
+    return (
+        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Mozilla.org/NONSGML Mozilla Calendar"
+        " V1.1//EN\nBEGIN:VEVENT\nUID:tb-1\nDTSTAMP:20260101T000000Z\n"
+        f"DTSTART;TZID=Europe/Berlin:{day}T090000\n"
+        f"DTEND;TZID=Europe/Berlin:{day}T100000\n"
+        f"RRULE:{rule}\nSUMMARY:Work\nEND:VEVENT\nEND:VCALENDAR\n"
+    )
+
+
+def _starts_in(calendar: FakeCalendar, zone: ZoneInfo) -> list[datetime]:
+    low, high = datetime(2026, 11, 1, tzinfo=UTC), datetime(2029, 4, 1, tzinfo=UTC)
+    documents = [calendar.event.stored(), *(made.stored() for made in calendar.created)]
+    return sorted(
+        item["DTSTART"].dt.astimezone(zone)
+        for document in documents
+        for item in recurring_ical_events.of(document).between(low, high)
+    )
+
+
+def _moved_in_the_editor(
+    calendar: FakeCalendar, rule: str, start: datetime, **kwargs
+) -> None:
+    update_event(
+        calendar,
+        "tb-1",
+        {
+            "summary": "Work",
+            "dtstart": start,
+            "dtend": start + timedelta(hours=1),
+            "description": None,
+            "location": None,
+            "rrule": rule,
+        },
+        from_editor=True,
+        **kwargs,
+    )
+
+
+# What ha-recurrence-rule-editor.ts sends for these once the start moves.
+_CUT_BY_THE_EDITOR = [
+    ("FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR", "FREQ=DAILY", "20261102"),
+    ("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1", "FREQ=MONTHLY", "20261130"),
+    ("FREQ=MONTHLY;BYMONTHDAY=2,16", "FREQ=MONTHLY;BYMONTHDAY=2", "20261102"),
+    ("FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU;COUNT=5", "FREQ=YEARLY;COUNT=5", "20270328"),
+    ("FREQ=MONTHLY;BYDAY=1MO;BYMONTH=1,4,7,10", "FREQ=MONTHLY;BYDAY=+1MO", "20270104"),
+    (
+        "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU;WKST=SU",
+        "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU",
+        "20261102",
+    ),
+]
+
+
+@pytest.mark.parametrize(("stored", "sent", "day"), _CUT_BY_THE_EDITOR)
+def test_moving_a_series_in_the_editor_keeps_the_parts_it_cannot_show(
+    stored: str, sent: str, day: str
+) -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    calendar = FakeCalendar(_thunderbird_series(stored, day))
+    before = _starts_in(calendar, berlin)
+    start = datetime.strptime(f"{day}T10", "%Y%m%dT%H").replace(tzinfo=berlin)
+
+    _moved_in_the_editor(calendar, sent, start)
+
+    assert _starts_in(calendar, berlin) == [m + timedelta(hours=1) for m in before]
+
+
+def test_moving_a_weekday_series_from_an_occurrence_on_keeps_the_weekends_free() -> (
+    None
+):
+    berlin = ZoneInfo("Europe/Berlin")
+    calendar = FakeCalendar(_thunderbird_series("FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR"))
+
+    _moved_in_the_editor(
+        calendar,
+        "FREQ=DAILY",
+        datetime(2026, 11, 16, 10, tzinfo=berlin),
+        recurrence_id="2026-11-16T09:00:00+01:00",
+        this_and_future=True,
+    )
+
+    assert [m for m in _starts_in(calendar, berlin) if m.weekday() >= 5] == []
+
+
+def test_an_end_set_in_the_editor_applies_to_a_rule_it_cannot_show() -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    calendar = FakeCalendar(_thunderbird_series("FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR"))
+
+    _moved_in_the_editor(
+        calendar, "FREQ=DAILY;COUNT=6", datetime(2026, 11, 2, 10, tzinfo=berlin)
+    )
+
+    assert [m.day for m in _starts_in(calendar, berlin)] == [2, 3, 4, 5, 6, 9]
+
+
+def test_a_new_interval_from_the_editor_is_written_as_sent() -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    calendar = FakeCalendar(_thunderbird_series("FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR"))
+
+    _moved_in_the_editor(
+        calendar, "FREQ=DAILY;INTERVAL=2", datetime(2026, 11, 2, 10, tzinfo=berlin)
+    )
+
+    assert calendar.event.stored().walk("VEVENT")[0]["RRULE"].to_ical() == (
+        b"FREQ=DAILY;INTERVAL=2"
+    )
+
+
+def test_an_action_writes_the_rule_as_given() -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    calendar = FakeCalendar(_thunderbird_series("FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR"))
+
+    update_event(
+        calendar,
+        "tb-1",
+        {"dtstart": datetime(2026, 11, 2, 10, tzinfo=berlin), "rrule": "FREQ=DAILY"},
+    )
+
+    assert calendar.event.stored().walk("VEVENT")[0]["RRULE"].to_ical() == (
+        b"FREQ=DAILY"
+    )
+
+
+_NEW_YORK_SERIES = (
+    "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Apple Inc.//macOS 15.0//EN\n"
+    "BEGIN:VEVENT\nUID:tb-1\nDTSTAMP:20260101T000000Z\n"
+    "DTSTART;TZID=America/New_York:20261207T200000\n"
+    "DTEND;TZID=America/New_York:20261207T210000\n"
+    "RRULE:{rule}\nSUMMARY:Call\nEND:VEVENT\nEND:VCALENDAR\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ("FREQ=WEEKLY;BYDAY=MO", "FREQ=WEEKLY;BYDAY=TU"),
+        ("FREQ=MONTHLY;BYMONTHDAY=7", "FREQ=MONTHLY;BYMONTHDAY=8"),
+    ],
+)
+def test_the_editor_moving_a_series_of_another_zone_keeps_its_day(
+    berlin, stored: str, sent: str
+) -> None:
+    new_york = ZoneInfo("America/New_York")
+    calendar = FakeCalendar(_NEW_YORK_SERIES.format(rule=stored))
+    before = _starts_in(calendar, new_york)
+
+    _moved_in_the_editor(
+        calendar, sent, datetime(2026, 12, 8, 3, tzinfo=ZoneInfo("Europe/Berlin"))
+    )
+
+    assert _starts_in(calendar, new_york) == [m + timedelta(hours=1) for m in before]
+
+
+def test_the_editor_moving_a_series_of_another_zone_keeps_what_it_cannot_show(
+    berlin,
+) -> None:
+    calendar = FakeCalendar(
+        _NEW_YORK_SERIES.format(rule="FREQ=WEEKLY;BYDAY=MO;WKST=SU")
+    )
+
+    _moved_in_the_editor(
+        calendar,
+        "FREQ=WEEKLY;BYDAY=TU",
+        datetime(2026, 12, 8, 3, tzinfo=ZoneInfo("Europe/Berlin")),
+    )
+
+    assert calendar.event.stored().walk("VEVENT")[0]["RRULE"].to_ical() == (
+        b"FREQ=WEEKLY;BYDAY=MO;WKST=SU"
+    )
+
+
+def test_a_single_day_picked_in_the_editor_is_written_as_sent(berlin) -> None:
+    calendar = FakeCalendar(_NEW_YORK_SERIES.format(rule="FREQ=WEEKLY;BYDAY=MO"))
+
+    _moved_in_the_editor(
+        calendar,
+        "FREQ=WEEKLY;BYDAY=WE",
+        datetime(2026, 12, 8, 3, tzinfo=ZoneInfo("Europe/Berlin")),
+    )
+
+    assert calendar.event.stored().walk("VEVENT")[0]["RRULE"]["BYDAY"] == ["WE"]
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent", "moved_to", "first", "written"),
+    [
+        (
+            "FREQ=WEEKLY;BYDAY=MO;WKST=SU",
+            "FREQ=WEEKLY;BYDAY=TU",
+            date(2026, 11, 3),
+            [date(2026, 11, 3), date(2026, 11, 10), date(2026, 11, 17)],
+            b"FREQ=WEEKLY;BYDAY=TU;WKST=SU",
+        ),
+        (
+            "FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=2",
+            "FREQ=YEARLY",
+            date(2026, 11, 3),
+            [date(2026, 11, 3), date(2027, 11, 3), date(2028, 11, 3)],
+            b"FREQ=YEARLY",
+        ),
+    ],
+)
+def test_moving_a_series_to_another_day_in_the_editor_moves_it(
+    stored: str, sent: str, moved_to: date, first: list[date], written: bytes
+) -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    calendar = FakeCalendar(_thunderbird_series(stored))
+
+    _moved_in_the_editor(
+        calendar, sent, datetime(*moved_to.timetuple()[:3], 9, tzinfo=berlin)
+    )
+
+    assert [m.date() for m in _starts_in(calendar, berlin)[:3]] == first
+    assert calendar.event.stored().walk("VEVENT")[0]["RRULE"].to_ical() == written
+
+
+@pytest.mark.parametrize(
+    ("stored", "day", "sent", "start"),
+    [
+        (
+            "FREQ=WEEKLY;BYDAY=MO,WE;WKST=SU",
+            "20261102",
+            "FREQ=WEEKLY;BYDAY=MO,WE,FR",
+            date(2026, 11, 2),
+        ),
+        (
+            "FREQ=WEEKLY;BYDAY=MO,WE;WKST=SU",
+            "20261102",
+            "FREQ=WEEKLY;BYDAY=MO",
+            date(2026, 11, 2),
+        ),
+        (
+            "FREQ=WEEKLY;BYDAY=MO,WE;WKST=SU",
+            "20261102",
+            "FREQ=WEEKLY;BYDAY=TU,TH",
+            date(2026, 11, 3),
+        ),
+        (
+            "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+            "20261130",
+            "FREQ=MONTHLY;BYMONTHDAY=-1",
+            date(2026, 11, 30),
+        ),
+    ],
+    ids=["day_added", "day_removed", "days_switched", "last_day_picked"],
+)
+def test_a_rule_changed_in_the_editor_is_written_as_sent(
+    stored: str, day: str, sent: str, start: date
+) -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    calendar = FakeCalendar(_thunderbird_series(stored, day))
+
+    _moved_in_the_editor(
+        calendar, sent, datetime(*start.timetuple()[:3], 9, tzinfo=berlin)
+    )
+
+    assert calendar.event.stored().walk("VEVENT")[0]["RRULE"].to_ical() == (
+        sent.encode()
+    )
+
+
+_OUTLOOK_EVENT = (
+    "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Microsoft Corporation//Outlook 16.0"
+    " MIMEDIR//EN\nBEGIN:VEVENT\nUID:alt-1\nDTSTAMP:20260101T000000Z\n"
+    "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\nSUMMARY:Review\n"
+    "DESCRIPTION:Agenda\n"
+    "X-ALT-DESC;FMTTYPE=text/html:<html><body><p>Agenda</p></body></html>\n"
+    "LOCATION:Main St 1\n"
+    "X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-APPLE-RADIUS=70;X-TITLE=Main St 1:"
+    "geo:52.520008,13.404954\nEND:VEVENT\nEND:VCALENDAR\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("field", "copy"),
+    [("description", "X-ALT-DESC"), ("location", "X-APPLE-STRUCTURED-LOCATION")],
+)
+def test_a_changed_text_drops_the_copy_another_client_keeps_of_it(
+    field: str, copy: str
+) -> None:
+    calendar = FakeCalendar(_OUTLOOK_EVENT)
+
+    update_event(calendar, "alt-1", {field: "Changed"})
+
+    assert copy not in calendar.event.stored().walk("VEVENT")[0]
+
+
+def test_an_unchanged_text_keeps_the_copy_another_client_keeps_of_it() -> None:
+    calendar = FakeCalendar(_OUTLOOK_EVENT)
+
+    update_event(
+        calendar,
+        "alt-1",
+        {"summary": "Renamed", "description": "Agenda", "location": "Main St 1"},
+    )
+
+    vevent = calendar.event.stored().walk("VEVENT")[0]
+    assert "X-ALT-DESC" in vevent
+    assert "X-APPLE-STRUCTURED-LOCATION" in vevent
+
+
+def test_renaming_one_occurrence_keeps_the_answers() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"summary": "Renamed"},
+        recurrence_id=SECOND_OCCURRENCE,
+        addresses=ME,
+    )
+
+    [renamed, _] = sorted(
+        _overrides(calendar.event.stored()), key=lambda o: o["RECURRENCE-ID"].dt
+    )
+    assert _answers(renamed)["mailto:bob@example.com"][0] == "ACCEPTED"
+
+
+RANGED_ADDED_OWN = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//test//test//EN
+BEGIN:VEVENT
+UID:rao-1
+DTSTAMP:20260101T000000Z
+DTSTART:20260706T090000Z
+DTEND:20260706T100000Z
+RRULE:FREQ=WEEKLY;COUNT=6
+RDATE:20260722T090000Z
+SUMMARY:Series
+END:VEVENT
+BEGIN:VEVENT
+UID:rao-1
+DTSTAMP:20260101T000000Z
+RECURRENCE-ID;RANGE=THISANDFUTURE:20260713T090000Z
+DTSTART:20260713T110000Z
+DTEND:20260713T120000Z
+SUMMARY:Ranged
+END:VEVENT
+BEGIN:VEVENT
+UID:rao-1
+DTSTAMP:20260101T000000Z
+RECURRENCE-ID:20260727T090000Z
+DTSTART:20260727T110000Z
+DTEND:20260727T120000Z
+SUMMARY:Own
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+def test_an_edit_from_an_added_date_reaches_past_the_next_changed_occurrence() -> None:
+    calendar = FakeCalendar(RANGED_ADDED_OWN)
+
+    update_event(
+        calendar,
+        "rao-1",
+        {"summary": "New"},
+        recurrence_id="2026-07-22T09:00:00+00:00",
+        this_and_future=True,
+    )
+
+    shown = {
+        item["DTSTART"].dt.strftime("%m-%d %H"): str(item["SUMMARY"])
+        for document in (
+            calendar.event.stored(),
+            *(c.stored() for c in calendar.created),
+        )
+        for item in recurring_ical_events.of(document).between(
+            datetime(2026, 7, 1, tzinfo=UTC), datetime(2026, 9, 1, tzinfo=UTC)
+        )
+    }
+    assert shown == {
+        "07-06 09": "Series",
+        "07-13 11": "Ranged",
+        "07-20 11": "Ranged",
+        "07-22 09": "New",
+        "07-27 11": "Own",
+        "08-03 11": "New",
+        "08-10 11": "New",
+    }

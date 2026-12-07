@@ -56,6 +56,7 @@ from .extras import (
     holders,
     parse_rule,
     replace,
+    replace_text,
     reset_replies,
     rule_from,
     shifted,
@@ -82,6 +83,7 @@ def update_event(
     expected_etag: str | None = None,
     own_address: str | None = None,
     addresses: list[str] | None = None,
+    from_editor: bool = False,
 ) -> None:
     """Update a whole series, a single occurrence, or an occurrence onwards.
 
@@ -91,6 +93,8 @@ def update_event(
     tag = held_etag(dav_event, expected_etag)
     ical = _collapsed(dav_event.icalendar_instance)
     master = _master(ical)
+    if from_editor:
+        data = _editor_rule(master, data)
     quiet = only_personal(data)
     save = partial(_save, dav_event, ical, addresses=addresses, tag=tag, quiet=quiet)
 
@@ -133,8 +137,13 @@ def update_event(
 
     if "RRULE" not in master and "RDATE" not in master:
         raise Refused("not_recurring")
+    # A scheduled copy follows a split only when its organizer announces it.
+    vevents = ical.walk("VEVENT")
+    if any(organized_elsewhere(item, addresses) for item in vevents):
+        raise Refused("invitation_split")
+    if quiet and any("ATTENDEE" in item for item in vevents):
+        raise Refused("alarm_split")
 
-    # A retry finds the head already capped and must not clone the tail again.
     if not _has_occurrences_from(master, occurrence):
         return
 
@@ -298,6 +307,121 @@ def _ask_again(ical: Any, component: Any, addresses: list[str] | None) -> None:
         reset_replies(component, addresses)
 
 
+_EDITOR_PARTS = frozenset({"FREQ", "INTERVAL", "COUNT", "UNTIL"})
+_WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+
+
+def _editor_rule(master: Any, data: dict[str, Any]) -> dict[str, Any]:
+    """Return the edit with the rule the Home Assistant editor meant.
+
+    Once the start moves, ha-recurrence-rule-editor.ts rebuilds the rule from
+    the parts it shows and takes a single day from the start as the browser's
+    time zone reads it.
+    """
+    sent, stored = data.get("rrule"), master.get("RRULE")
+    if not sent or stored is None:
+        return data
+    new, held = parse_rule(sent), master["DTSTART"].dt
+    start = data.get("dtstart", held)
+    shown, own = _local(start), _in_zone_of(start, held)
+    if _hidden_from_editor(stored) and _parts(new) == _parts(_unchanged(stored, shown)):
+        kept = vRecur({k: v for k, v in stored.items() if k not in ("COUNT", "UNTIL")})
+        if _part(stored, "FREQ") == "WEEKLY" and len(stored.get("BYDAY", [])) == 1:
+            kept["BYDAY"] = [_WEEKDAYS[own.weekday()]]
+        kept.update({k: v for k, v in new.items() if k in ("COUNT", "UNTIL")})
+        if _first_is(kept, own):
+            return {**data, "rrule": kept.to_ical().decode("utf-8")}
+    if not isinstance(start, datetime) or getattr(held, "tzinfo", None) is None:
+        return data
+    fixed = vRecur(dict(new))
+    if (
+        _part(new, "FREQ") == "WEEKLY"
+        and new.get("BYDAY") == [_WEEKDAYS[shown.weekday()]]
+        and shown.weekday() != own.weekday()
+    ):
+        fixed["BYDAY"] = [_WEEKDAYS[own.weekday()]]
+    elif (
+        _part(new, "FREQ") == "MONTHLY"
+        and new.get("BYMONTHDAY") == [shown.day]
+        and shown.day != own.day
+    ):
+        fixed["BYMONTHDAY"] = [own.day]
+    else:
+        return data
+    return {**data, "rrule": fixed.to_ical().decode("utf-8")}
+
+
+def _unchanged(rule: Any, shown: date) -> dict[str, list[Any]]:
+    """Return what the Home Assistant editor sends for a rule nobody changed in it."""
+    freq, days = _part(rule, "FREQ"), list(rule.get("BYDAY", []))
+    sent: dict[str, list[Any]] = {"FREQ": [freq], "INTERVAL": [_part(rule, "INTERVAL")]}
+    if freq == "WEEKLY":
+        sent["BYDAY"] = days if len(days) > 1 else [_WEEKDAYS[shown.weekday()]]
+    elif freq == "MONTHLY" and len(days) == 1:
+        sent["BYDAY"] = days
+    elif freq == "MONTHLY" and rule.get("BYMONTHDAY"):
+        sent["BYMONTHDAY"] = rule["BYMONTHDAY"][:1]
+    return sent
+
+
+def _parts(rule: Any) -> dict[str, frozenset[str]]:
+    """Return a rule's parts other than its end, spelled alike."""
+    parts = {
+        key: frozenset(str(value).upper().lstrip("+") for value in values)
+        for key, values in rule.items()
+        if key not in ("COUNT", "UNTIL")
+    }
+    if parts.get("INTERVAL") == {"1"}:
+        del parts["INTERVAL"]
+    return parts
+
+
+def _first_is(rule: Any, start: datetime | date) -> bool:
+    """Return whether a rule anchored at a start produces that start first."""
+    try:
+        return next(iter(rule_from(rule, start)), None) == as_datetime(start)
+    except Refused, ValueError:
+        return False
+
+
+def _local(start: datetime | date) -> datetime | date:
+    if isinstance(start, datetime) and start.tzinfo is not None:
+        return dt_util.as_local(start)
+    return start
+
+
+def _in_zone_of(start: datetime | date, held: datetime | date) -> datetime | date:
+    """Return a start as the series' own start reads its wall clock."""
+    if not isinstance(start, datetime) or not isinstance(held, datetime):
+        return start
+    if start.tzinfo is None:
+        return start
+    if held.tzinfo is None:
+        return dt_util.as_local(start).replace(tzinfo=None)
+    return start.astimezone(held.tzinfo)
+
+
+def _hidden_from_editor(rule: Any) -> bool:
+    """Return whether a rule has parts the Home Assistant editor cannot show."""
+    rest = set(rule) - _EDITOR_PARTS
+    days = [str(day) for day in rule.get("BYDAY", [])]
+    match _part(rule, "FREQ"):
+        case "WEEKLY":
+            return bool(rest - {"BYDAY"}) or not all(day.isalpha() for day in days)
+        case "MONTHLY":
+            return bool(rest) and not (
+                (rest == {"BYMONTHDAY"} and len(rule["BYMONTHDAY"]) == 1)
+                or (rest == {"BYDAY"} and len(days) == 1 and not days[0].isalpha())
+            )
+        case "DAILY" | "YEARLY":
+            return bool(rest)
+    return True
+
+
+def _part(rule: Any, key: str) -> str:
+    return str(rule.get(key, [1 if key == "INTERVAL" else ""])[0]).upper()
+
+
 def _same_rule(
     old: Any,
     old_start: datetime | date,
@@ -354,10 +478,11 @@ def delete_event(
             # No series head, so which instance stands in for it is the
             # order the server listed them in.
             raise Refused("not_recurring")
-        # Capping before the first occurrence would leave an empty series.
         if to_utc(occurrence) <= to_utc(master["DTSTART"].dt):
             delete_components(dav_event, "VEVENT", tag)
             return
+        if any(organized_elsewhere(item, addresses) for item in ical.walk("VEVENT")):
+            raise Refused("invitation_shortened")
         _cap_series(master, occurrence)
         _drop_overrides(ical, master, occurrence, from_occurrence=True)
         if _series_empty(master) and not _overrides(ical):
@@ -758,7 +883,6 @@ def _tail_document(
     target = to_utc(_align(master, occurrence))
     ranged = _governing(source, vevent, occurrence)
     if ranged is not None and to_utc(ranged["RECURRENCE-ID"].dt) < target:
-        # What an earlier ranged exception gave these occurrences comes along.
         slots = chain([_align(master, occurrence)], _slots_after(vevent, occurrence))
         made = _extend_range(source, vevent, ranged, slots)
         if not edited and made is not None:
@@ -797,7 +921,6 @@ def _tail_document(
         if not removed and to_utc(override["RECURRENCE-ID"].dt) >= target
     ]
     if edited and split is not None and any(override is split for override in carried):
-        # The occurrence being edited is this exception, not the slot under it.
         _apply(split, _without_times(data), own_address)
     uid = _tail_uid(str(master["UID"]), occurrence)
     now = dt_util.utcnow()
@@ -1344,10 +1467,9 @@ def _apply(
             held = component[key].dt if key in component else None
             if isinstance(held, datetime) and str(held.tzinfo) != str(zone):
                 replace(component, key.lower(), to_utc(held).astimezone(zone))
-    if "description" in data:
-        replace(component, "description", data["description"])
-    if "location" in data:
-        replace(component, "location", data["location"])
+    for key in ("description", "location"):
+        if key in data:
+            replace_text(component, key, data[key])
     if "rrule" in data:
         rrule = data["rrule"]
         recur = parse_rule(rrule) if rrule else None

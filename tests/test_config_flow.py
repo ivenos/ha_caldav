@@ -25,7 +25,7 @@ import pytest
 from pytest_homeassistant.common import MockConfigEntry
 import urllib3
 
-from custom_components.ha_caldav.capability import Capability
+from custom_components.ha_caldav.capability import Capability, Delegation
 from custom_components.ha_caldav.config_flow import _labels
 from custom_components.ha_caldav.connection import HostLockedSession, distinctive
 from custom_components.ha_caldav.const import (
@@ -442,6 +442,129 @@ async def test_reconfigure_moves_the_account_to_a_new_url(
     assert (
         entry.unique_id == f"https://other.example.com/dav#{USER_INPUT[CONF_USERNAME]}"
     )
+
+
+async def _reconfigure_onto(
+    hass: HomeAssistant, options: dict, listing: tuple | None
+) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=USER_INPUT,
+        options=options,
+        unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+    )
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    with (
+        patch("custom_components.ha_caldav.config_flow.caldav.DAVClient"),
+        patch(
+            "custom_components.ha_caldav.config_flow.account_calendars",
+            return_value=listing or ([], None),
+        ),
+        patch("custom_components.ha_caldav.async_setup_entry", return_value=True),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_URL: "https://new.example.com/dav"}
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    return entry
+
+
+def _on_new_server(path: str, name: str = "Personal") -> Mock:
+    calendar = Mock(url=f"https://new.example.com{path}/")
+    calendar.name = name
+    return calendar
+
+
+OLD_OPTIONS = {
+    CONF_SCAN_INTERVAL: 5,
+    CONF_CALENDARS: ["/remote.php/dav/calendars/iven/work"],
+    CONF_CALENDAR_OPTIONS: {
+        "/remote.php/dav/calendars/iven/work": {CONF_READ_ONLY: True}
+    },
+}
+
+
+async def test_a_selection_the_new_server_holds_nothing_of_falls_back_to_all(
+    hass: HomeAssistant,
+) -> None:
+    entry = await _reconfigure_onto(
+        hass, OLD_OPTIONS, ([_on_new_server("/dav/iven/personal")], [])
+    )
+
+    assert entry.options == {CONF_SCAN_INTERVAL: 5, CONF_CALENDAR_OPTIONS: {}}
+
+
+async def test_reconfigure_keeps_what_the_new_server_holds_of_a_selection(
+    hass: HomeAssistant,
+) -> None:
+    kept = "/remote.php/dav/calendars/iven/personal"
+    options = {
+        **OLD_OPTIONS,
+        CONF_CALENDARS: [*OLD_OPTIONS[CONF_CALENDARS], kept, "Shopping"],
+        CONF_CALENDAR_OPTIONS: {
+            **OLD_OPTIONS[CONF_CALENDAR_OPTIONS],
+            kept: {CONF_DAYS: 3},
+        },
+    }
+    shopping = _on_new_server("/remote.php/dav/calendars/iven/list", "Shopping")
+
+    entry = await _reconfigure_onto(
+        hass, options, ([_on_new_server(kept), shopping], [])
+    )
+
+    assert entry.options[CONF_CALENDARS] == [kept, "Shopping"]
+    assert entry.options[CONF_CALENDAR_OPTIONS] == {kept: {CONF_DAYS: 3}}
+
+
+async def test_reconfigure_keeps_calendars_of_a_delegated_home_left_unlisted(
+    hass: HomeAssistant,
+) -> None:
+    theirs = "/remote.php/dav/calendars/boss/team"
+    delegation = Delegation(
+        Mock(url="https://new.example.com/remote.php/dav/calendars/boss/"), [], "boss"
+    )
+    options = {
+        CONF_CALENDARS: [theirs],
+        CONF_CALENDAR_OPTIONS: {theirs: {CONF_READ_ONLY: True}},
+    }
+
+    entry = await _reconfigure_onto(
+        hass, options, ([_on_new_server("/dav/iven/personal")], [delegation])
+    )
+
+    assert entry.options == options
+
+
+async def test_reconfigure_keeps_the_options_of_a_share_listed_through_its_original(
+    hass: HomeAssistant,
+) -> None:
+    share = "/dav/iven/team_shared_by_boss"
+    delegation = Delegation(
+        Mock(url="https://new.example.com/dav/boss/"),
+        [],
+        "boss",
+        copies={share: "/dav/boss/team"},
+    )
+    options = {
+        CONF_CALENDARS: [share],
+        CONF_CALENDAR_OPTIONS: {share: {CONF_READ_ONLY: True}},
+    }
+
+    entry = await _reconfigure_onto(
+        hass, options, ([_on_new_server("/dav/boss/team", "Team")], [delegation])
+    )
+
+    assert entry.options == options
+
+
+async def test_reconfigure_keeps_the_options_when_the_server_cannot_tell_its_calendars(
+    hass: HomeAssistant,
+) -> None:
+    entry = await _reconfigure_onto(hass, OLD_OPTIONS, None)
+
+    assert entry.options == OLD_OPTIONS
 
 
 async def test_reconfigure_refuses_a_url_another_entry_already_holds(

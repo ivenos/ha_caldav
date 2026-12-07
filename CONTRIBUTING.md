@@ -18,7 +18,7 @@ Everyone here follows the [Code of Conduct](.github/CODE_OF_CONDUCT.md).
 - One concern per pull request, with tests and a changelog entry for behavior changes.
 - At most five open pull requests per person. Drafts don't count.
 - Only the author of a pull request and the maintainer commit to it.
-- `pytest`, `ruff check` and `ruff format --check` must pass.
+- [`pytest`](https://docs.pytest.org/), [`ruff check`](https://docs.astral.sh/ruff/) and `ruff format --check` must pass.
 - Fill in the pull request template. The test plan names the CalDAV server and what you exercised: the calendar, the to-do list or which actions.
 - Pull requests are squash-merged. The title becomes the commit subject, so it follows [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 - Tick the [Contributor License Agreement](.github/CLA.md) box in the pull request description.
@@ -43,7 +43,7 @@ python3.14 -m venv .venv
 .venv/bin/pip install -r requirements_test.txt
 ```
 
-- There is nothing to compile. Home Assistant loads `custom_components/ha_caldav/` from its own `custom_components` folder.
+- There is nothing to compile. [Home Assistant](https://www.home-assistant.io/) loads `custom_components/ha_caldav/` from its own `custom_components` folder.
 
 ### Tests
 
@@ -54,22 +54,22 @@ python3.14 -m venv .venv
 ```
 
 - CI runs the unit tests against the Home Assistant pinned in `requirements_test.txt` and against the oldest one `hacs.json` allows with the minimum versions from `manifest.json`, on changes and daily.
-- The live tests run against a real CalDAV server in throwaway Docker containers, which are removed afterwards:
+- The live tests run against a real CalDAV server in throwaway [Docker](https://www.docker.com/) containers, which are removed afterwards:
 
 ```bash
 tests/live-test.sh nextcloud             # also baikal, radicale, sogo, xandikos
 tests/live-test.sh nextcloud 31 -- -v    # an image tag, then pytest arguments
 ```
 
-- CI runs the live tests against the current and previous Nextcloud major, Radicale, Xandikos, Baikal and SOGo, on changes and weekly.
-- No hosted test accounts, iCloud included.
+- CI runs the live tests against the current and previous [Nextcloud](https://nextcloud.com/) major, [Radicale](https://radicale.org/), [Xandikos](https://www.xandikos.org/), [Baikal](https://sabre.io/baikal/) and [SOGo](https://www.sogo.nu/), on changes and weekly.
+- No hosted test accounts, [iCloud](https://www.icloud.com/calendar/) included.
 - `.github/scripts/screenshots.sh` rebuilds the README screenshots from a throwaway Home Assistant and Radicale with sample calendars. Run it when a change alters what the calendar or the to-do list shows.
 
 ### Code style
 
 - Python 3.14, formatted with ruff, line length 88.
 - Formatters run with their defaults and `.editorconfig`, and CI checks the formatting.
-- Shell scripts pass `shellcheck -S warning $(git ls-files '*.sh')` and `shfmt -d $(git ls-files '*.sh')`.
+- Shell scripts pass [ShellCheck](https://www.shellcheck.net/) and [shfmt](https://github.com/mvdan/sh): `shellcheck -S warning $(git ls-files '*.sh')` and `shfmt -d $(git ls-files '*.sh')`.
 - Docstrings on public functions. Private helpers only get one when the behavior is not obvious.
 - American English in code, comments, tests and docs.
 - A comment records only what the code can't show, in one or two lines.
@@ -86,7 +86,7 @@ tests/live-test.sh nextcloud 31 -- -v    # an image tag, then pytest arguments
 - One line per paragraph or list item, no hard wraps.
 - Links to files in this repository and image paths are relative.
 - Link a project or tool at its first mention on each page.
-- In the README, which HACS shows, HTML links and images are absolute and the logo is a plain `<img>` without `<picture>`.
+- In the README, which [HACS](https://hacs.xyz/) shows, HTML links and images are absolute and the logo is a plain `<img>` without `<picture>`.
 
 ### Adding an option
 
@@ -164,15 +164,14 @@ Fixed
 
 ### Dependencies
 
-- Renovate opens the bumps and the fixes for known vulnerabilities. Dependabot stays off.
+- [Renovate](https://docs.renovatebot.com/) opens the bumps and the fixes for known vulnerabilities. [Dependabot](https://docs.github.com/en/code-security/dependabot) stays off.
 - Renovate merges every update on its own once CI passes, except for these, which the maintainer merges:
   - major updates, other than those of GitHub Actions and of tools that only build or test
-  - updates of the base image, other than patches
   - updates of actions that only a release runs
   - a package that replaces another
 - From the first release on, Renovate adds the bumps that reach users to the changelog under `Changed`, not GitHub Actions or test tools. The release adds the numbers of their pull requests. Other pull requests don't bump dependencies.
 - GitHub Actions and base images stay on version tags, not commit SHAs or digests.
 - A dependency that Renovate doesn't track goes into the changelog with `sh .github/scripts/changelog.sh dependency NAME FROM TO`.
-- hassfest has no tagged release and runs from `master`.
-- `caldav`, `icalendar` and `vobject` follow Home Assistant core. `manifest.json` lists them as minimum versions, the ones the oldest supported Home Assistant pins. `requirements_test.txt` pins the versions the newest Home Assistant pins, its beta included, and Renovate takes them from the `rc` branch of core. The minimums move by hand.
-- `python-dateutil` and `recurring-ical-events` are not listed in `manifest.json` or `requirements_test.txt`.
+- [hassfest](https://github.com/home-assistant/actions#hassfest) has no tagged release and runs from `master`.
+- [caldav](https://github.com/python-caldav/caldav), [icalendar](https://github.com/PyCalendar/icalendar) and [vobject](https://github.com/py-vobject/vobject) follow Home Assistant core. `manifest.json` lists them as minimum versions, the ones the oldest supported Home Assistant pins. `requirements_test.txt` pins the versions the newest Home Assistant pins, its beta included, and Renovate takes them from the `rc` branch of core. The minimums move by hand.
+- [python-dateutil](https://github.com/dateutil/dateutil) and [recurring-ical-events](https://github.com/niccokunzmann/python-recurring-ical-events) are not listed in `manifest.json` or `requirements_test.txt`.

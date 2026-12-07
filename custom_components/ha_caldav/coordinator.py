@@ -22,9 +22,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 import homeassistant.util.dt as dt_util
-from icalendar import vRecur
+from icalendar import Calendar as ICalCalendar
 import recurring_ical_events
 
+from .api import collapse_repeated, first_slot, series_vtodo
 from .capability import Capability
 from .color import Collection, fetch_collections
 from .connection import calendar_key, display_name
@@ -63,6 +64,9 @@ _CACHE_LIMIT = 2000
 _VIEWS = 8
 _VIEW_LIMIT = 16_000_000
 _OCCURRENCE = 8_000
+
+# Core reads a view the panel or a card shows again after each poll writes the state.
+_UNREAD_POLLS = 2
 
 _REMINDER_HORIZON = timedelta(days=35)
 
@@ -271,8 +275,9 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         self._epoch_read = 0
         self._etag_window: set[str] = set()
         self.rrules: dict[str, str] = {}
-        self._views: dict[tuple[Any, ...], dict[str, _Parsed]] = {}
+        self._views: dict[tuple[Any, ...], tuple[datetime, dict[str, _Parsed]]] = {}
         self._view_lock = threading.Lock()
+        self._view_kept = _UNREAD_POLLS * scan_interval
         self.todo_etags: dict[str, str] = {}
         self._sync_collection = sync_collection
         self._sync_token: str | None = None
@@ -429,6 +434,8 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         A sync-collection REPORT (RFC 6578) gates the fetch. The token is
         committed only after a complete fetch that brought its etags.
         """
+        with self._view_lock:
+            self._drop_views()
         start = dt_util.start_of_local_day()
         end = start + timedelta(days=self.days)
         epoch = self._etag_epoch
@@ -617,7 +624,8 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
 
     def _view(self, view: tuple[Any, ...]) -> dict[str, _Parsed]:
         with self._view_lock:
-            return self._views.get(view, {})
+            kept = self._views.get(view)
+        return kept[1] if kept is not None else {}
 
     def _keep_view(self, view: tuple[Any, ...], seen: dict[str, _Parsed]) -> None:
         """Keep what a view parsed in place of what it parsed before.
@@ -628,10 +636,23 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         with self._view_lock:
             self._views.pop(view, None)
             if seen:
-                self._views[view] = seen
-            held = sum(_held(kept) for kept in self._views.values())
-            while held > _VIEW_LIMIT or len(self._views) > _VIEWS:
-                held -= _held(self._views.pop(next(iter(self._views))))
+                self._views[view] = (dt_util.utcnow(), seen)
+            self._drop_views()
+
+    def _drop_views(self) -> None:
+        """Drop the views past the limit, and those left unread for a few polls.
+
+        The caller holds the view lock.
+        """
+        unread = dt_util.utcnow() - self._view_kept
+        held = sum(_held(seen) for _, seen in self._views.values())
+        while self._views:
+            oldest = next(iter(self._views))
+            read, seen = self._views[oldest]
+            if held <= _VIEW_LIMIT and len(self._views) <= _VIEWS and read > unread:
+                return
+            held -= _held(seen)
+            del self._views[oldest]
 
     def _counted(self, vevent: Any) -> bool:
         if not self.busy_only:
@@ -866,7 +887,7 @@ def shown_occurrence(item: Any, master: Any) -> Any:
     if not isinstance(anchor, date):
         anchor = get_attr_value(master, "due")
     going_on = not _settled(master)
-    current = _next_slot(master, anchor) if going_on else None
+    current = _next_slot(item, master, anchor) if going_on else None
     for component in components_of(item, "vtodo"):
         if (
             component is not master
@@ -876,22 +897,29 @@ def shown_occurrence(item: Any, master: Any) -> Any:
             and not (going_on and _settled(component))
         ):
             return component
-    return master if current is None else _moved_on(master, anchor, current)
+    if current is None:
+        return master
+    try:
+        return _moved_on(master, anchor, current)
+    except ArithmeticError as err:
+        _LOGGER.debug("Showing a series from its start as it is: %s", err)
+        return master
 
 
-def _next_slot(master: Any, anchor: date | None) -> datetime | None:
-    """Return the first occurrence of a series that excludes its start, else None."""
+def _next_slot(item: Any, master: Any, anchor: date | None) -> datetime | None:
+    """Return the first occurrence of a series that excludes its start, else None.
+
+    Read as the write path reads it, which rolls the series there first.
+    """
     if anchor is None or not hasattr(master, "rrule"):
         return None
     try:
-        check_expandable(vRecur.from_ical(master.rrule.value), anchor)
-        first = next(iter(master.getrruleset(addRDate=True)), None)
-        if first is None or first == as_datetime(anchor):
-            return None
+        document = ICalCalendar.from_ical(deepcopy(item.vobject_instance).serialize())
+        vtodo = collapse_repeated(series_vtodo(document))
+        return first_slot(vtodo)
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Showing a series from its start as it is: %s", err)
         return None
-    return first
 
 
 def _moved_on(master: Any, anchor: date, slot: datetime) -> Any:

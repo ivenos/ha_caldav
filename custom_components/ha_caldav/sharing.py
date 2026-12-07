@@ -6,16 +6,20 @@ draft-pot-webdav-resource-sharing one. A server with neither is refused.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, ClassVar
 
 import caldav
-from caldav.elements import dav
+from caldav.elements import cdav, dav
 from caldav.elements.base import BaseElement
 from caldav.lib.error import PutError, errmsg
 from lxml import etree
 
-from .capability import objects_and_props
+from .capability import ShareAccess, href_in, objects_and_props, shared_in
+from .connection import calendar_key, display_name
 from .errors import Refused
+
+_LOGGER = logging.getLogger(__name__)
 
 _OC = "http://owncloud.org/ns"
 _DAV = "DAV:"
@@ -29,21 +33,36 @@ class _DavInvite(BaseElement):
     tag: ClassVar[str] = f"{{{_DAV}}}invite"
 
 
-def _invite(calendar: caldav.Calendar) -> tuple[str, Any]:
-    """Return the dialect a calendar is shared in and whom it is shared with."""
+def _invite(calendar: caldav.Calendar) -> tuple[str, Any, dict[str, Any]]:
+    """Return the dialect a calendar is shared in, whom with, and all it answered."""
     response = calendar.get_properties(
-        [_OwncloudInvite(), _DavInvite()], parse_response_xml=False
+        [_OwncloudInvite(), _DavInvite(), dav.Owner(), ShareAccess()],
+        parse_response_xml=False,
     )
     for props in objects_and_props(response, calendar.url).values():
         for dialect, tag in ((_OC, _OwncloudInvite.tag), (_DAV, _DavInvite.tag)):
             if tag in props:
-                return dialect, props[tag]
+                return dialect, props[tag], props
     raise Refused("sharing_unsupported")
+
+
+def _require_owned(calendar: caldav.Calendar, props: dict[str, Any]) -> None:
+    """Refuse to change the shares of a calendar another account shared.
+
+    sabre/dav gives the account a share access, Nextcloud names the account
+    that shared it as the owner.
+    """
+    owner = href_in(props.get(dav.Owner.tag))
+    if shared_in(props.get(ShareAccess.tag)) or (
+        owner is not None
+        and calendar_key(owner) != calendar_key(calendar.client.principal().url)
+    ):
+        raise Refused("shared_calendar", name=display_name(calendar))
 
 
 def read_shares(calendar: caldav.Calendar) -> list[dict[str, Any]]:
     """Return who a calendar is shared with, its owner left out."""
-    dialect, invite = _invite(calendar)
+    dialect, invite, _ = _invite(calendar)
     shares = []
     for sharee in invite:
         href = sharee.findtext(dav.Href.tag) or ""
@@ -77,12 +96,18 @@ def share_calendar(calendar: caldav.Calendar, user: str, write: bool) -> None:
     sabre/dav keeps a sharee it could not find, as invalid; Nextcloud drops
     one without a word. Neither is a share.
     """
-    dialect, _ = _invite(calendar)
+    dialect, _, props = _invite(calendar)
+    _require_owned(calendar, props)
     href = _href(dialect, user)
+    sharees = [href, *_principals(calendar.client, user)]
     before = {(share["href"], share["access"]) for share in read_shares(calendar)}
     _post(calendar, dialect, href, "read-write" if write else "read")
     after = read_shares(calendar)
-    listed = [share for share in after if _same(share["href"], href)] or [
+    listed = [
+        share
+        for share in after
+        if any(_same(share["href"], sharee) for sharee in sharees)
+    ] or [
         # Nextcloud takes an email address and lists the account it belongs to.
         share
         for share in after
@@ -96,7 +121,8 @@ def share_calendar(calendar: caldav.Calendar, user: str, write: bool) -> None:
 
 def unshare_calendar(calendar: caldav.Calendar, user: str) -> None:
     """Stop sharing a calendar with an account."""
-    dialect, _ = _invite(calendar)
+    dialect, _, props = _invite(calendar)
+    _require_owned(calendar, props)
     href = _href(dialect, user)
     before = read_shares(calendar)
     listed = [share for share in before if _same(share["href"], href)]
@@ -126,6 +152,51 @@ def _href(dialect: str, user: str) -> str:
     return f"mailto:{user}" if "@" in user else f"principals/{user}"
 
 
+def _principals(client: caldav.DAVClient, user: str) -> list[str]:
+    """Return the principals an email address is a calendar user address of.
+
+    Nextcloud lists a share made by address under the principal. RFC 3744
+    matches a search by substring, so each answer is checked whole.
+    """
+    address = user.strip().removeprefix("mailto:")
+    if "@" not in address or ":" in address or "/" in address:
+        return []
+    root = etree.Element(
+        f"{{{_DAV}}}principal-property-search",
+        nsmap={"d": _DAV, "c": "urn:ietf:params:xml:ns:caldav"},
+    )
+    search = etree.SubElement(root, f"{{{_DAV}}}property-search")
+    etree.SubElement(
+        etree.SubElement(search, dav.Prop.tag), cdav.CalendarUserAddressSet.tag
+    )
+    # Nextcloud finds no address searched for with its mailto: scheme.
+    etree.SubElement(search, f"{{{_DAV}}}match").text = address
+    etree.SubElement(
+        etree.SubElement(root, dav.Prop.tag), cdav.CalendarUserAddressSet.tag
+    )
+    etree.SubElement(root, f"{{{_DAV}}}apply-to-principal-collection-set")
+    try:
+        response = client.report(
+            str(client.principal().url),
+            etree.tostring(root, xml_declaration=True, encoding="utf-8"),
+            0,
+        )
+        found = objects_and_props(response, client.url)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not look up the principal of %s: %s", address, err)
+        return []
+    wanted = f"mailto:{address}".lower()
+    return [
+        key
+        for key, props in found.items()
+        if (held := props.get(cdav.CalendarUserAddressSet.tag)) is not None
+        and any(
+            (item.text or "").strip().lower() == wanted
+            for item in held.iter(dav.Href.tag)
+        )
+    ]
+
+
 def _short(href: str) -> str:
     """Return the name or email address in a sharee's address."""
     bare = href.removeprefix("principal:").removeprefix("mailto:")
@@ -135,10 +206,13 @@ def _short(href: str) -> str:
 def _same(listed: str, sent: str) -> bool:
     """Return whether a listed sharee is the one asked for.
 
-    sabre/dav lists a principal by its full path.
+    sabre/dav lists a principal by its full path, Nextcloud by its path below
+    the DAV root.
     """
-    listed, sent = listed.rstrip("/").lower(), sent.rstrip("/").lower()
-    return listed == sent or listed.endswith("/" + sent.removeprefix("principal:"))
+    listed, sent = (
+        href.rstrip("/").lower().removeprefix("principal:") for href in (listed, sent)
+    )
+    return listed == sent or listed.endswith("/" + sent) or sent.endswith("/" + listed)
 
 
 def _post(

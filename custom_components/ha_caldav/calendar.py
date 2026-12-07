@@ -20,20 +20,20 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import create_event
 from .connection import calendar_key
-from .const import DOMAIN, EVENT_ATTRIBUTES, RANGE_THIS_AND_FUTURE
+from .const import EVENT_ATTRIBUTES, RANGE_THIS_AND_FUTURE
 from .coordinator import (
     HaCaldavConfigEntry,
     HaCaldavRuntimeData,
     ManagedCalendar,
     calendar_unique_id,
 )
-from .entity import HaCaldavEntity
+from .entity import PRIVATE, HaCaldavEntity
 from .errors import as_reported
 from .recurrence import delete_event, update_event
 
 # Home Assistant owns the visible color under its own domain; this records the
 # one taken from the server.
-COLOR_STATE = f"{DOMAIN}.private"
+COLOR_STATE = PRIVATE
 
 PARALLEL_UPDATES = 0
 
@@ -156,7 +156,9 @@ class HaCaldavCalendarEntity(HaCaldavEntity, CalendarEntity):
                 self.entity_id, CALENDAR_DOMAIN, options or None
             )
         self.registry_entry = registry.async_update_entity_options(
-            self.entity_id, COLOR_STATE, {"color": server, "override": override}
+            self.entity_id,
+            COLOR_STATE,
+            {**(state or {}), "color": server, "override": override},
         )
 
     def _server_color(self) -> str | None:
@@ -171,9 +173,11 @@ class HaCaldavCalendarEntity(HaCaldavEntity, CalendarEntity):
             return
         current = entry.options.get(CALENDAR_DOMAIN, {}).get("color")
         self._written_color = current
-        if entry.options.get(COLOR_STATE) is not None:
+        if (state := entry.options.get(COLOR_STATE)) is not None:
             er.async_get(self.hass).async_update_entity_options(
-                self.entity_id, COLOR_STATE, {"color": current, "override": False}
+                self.entity_id,
+                COLOR_STATE,
+                {**state, "color": current, "override": False},
             )
 
     @property
@@ -261,6 +265,7 @@ class HaCaldavCalendarEntity(HaCaldavEntity, CalendarEntity):
                 expected_etag=self.coordinator.etags.get(uid) if as_shown else None,
                 own_address=self._own_address,
                 addresses=self.addresses,
+                from_editor=as_shown,
             ),
             "update",
             forget=("etags", (uid,)),

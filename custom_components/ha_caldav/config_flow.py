@@ -40,7 +40,7 @@ from homeassistant.helpers.selector import (
 )
 import voluptuous as vol
 
-from .capability import account_calendars
+from .capability import Delegation, account_calendars
 from .connection import (
     UNREACHABLE,
     account_key,
@@ -180,12 +180,16 @@ class HaCaldavConfigFlow(ConfigFlow, domain=DOMAIN):
                 title = entry.title
                 if title == _title(entry.data[CONF_URL], cleaned[CONF_USERNAME]):
                     title = _title(url, cleaned[CONF_USERNAME])
+                listing = await self.hass.async_add_executor_job(
+                    _listing, {**cleaned, CONF_URL: url}, request_timeout(entry)
+                )
                 # A full replacement, so a cleared certificate path is gone.
                 return self.async_update_reload_and_abort(
                     entry,
                     unique_id=unique_id,
                     title=title,
                     data={**cleaned, CONF_URL: url, CONF_PRINCIPAL: principal},
+                    options=_options_on(entry.options, listing),
                 )
             errors["base"] = error
             suggested = cleaned
@@ -533,6 +537,63 @@ def _calendar_choices(client: caldav.DAVClient) -> dict[str, str]:
         calendar_key(calendar.url): display_name(calendar)
         for calendar in account_calendars(client)[0]
     }
+
+
+def _listing(
+    user_input: Mapping[str, Any], timeout: float
+) -> tuple[list[caldav.Calendar], list[Delegation]] | None:
+    """Return the calendars and delegations of an account, None if it cannot tell.
+
+    Blocking.
+    """
+    client = build_client(
+        user_input[CONF_URL],
+        user_input[CONF_USERNAME],
+        user_input[CONF_PASSWORD],
+        connection_kwargs(user_input, timeout),
+    )
+    try:
+        calendars, delegations = account_calendars(client)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not list the calendars: %s", err)
+        return None
+    finally:
+        client.close()
+    return None if delegations is None else (calendars, delegations)
+
+
+def _options_on(
+    options: Mapping[str, Any],
+    listing: tuple[list[caldav.Calendar], list[Delegation]] | None,
+) -> dict[str, Any]:
+    """Return the options without the calendars the account does not hold.
+
+    A selection with nothing left falls back to every calendar. A delegated
+    home that did not answer may still hold what it is not listed with, and
+    setup moves what a calendar left out for its copy holds.
+    """
+    kept = dict(options)
+    if listing is None:
+        return kept
+    calendars, delegations = listing
+    homes = tuple(f"{calendar_key(item.home.url)}/" for item in delegations)
+    held = {calendar_key(calendar.url) for calendar in calendars}
+    held.update(key for item in delegations for key in item.copies)
+    names = {display_name(calendar) for calendar in calendars}
+
+    def there(key: str) -> bool:
+        return key in held or key.startswith(homes)
+
+    if selected := options.get(CONF_CALENDARS):
+        if rest := [item for item in selected if there(item) or item in names]:
+            kept[CONF_CALENDARS] = rest
+        else:
+            del kept[CONF_CALENDARS]
+    if isinstance(per_calendar := options.get(CONF_CALENDAR_OPTIONS), dict):
+        kept[CONF_CALENDAR_OPTIONS] = {
+            key: value for key, value in per_calendar.items() if there(key)
+        }
+    return kept
 
 
 def _labels(names: Mapping[str, str]) -> dict[str, str]:

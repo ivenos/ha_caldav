@@ -108,13 +108,29 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
         )
 
     async def async_update_todo_item(self, item: TodoItem) -> None:
-        """Update an item on the list."""
+        """Update an item on the list.
+
+        Core merges a call into the item as listed when the call came, so only
+        what differs from that is written: a call queued behind another keeps it.
+        """
+        data = _item_data(item)
+        held = next(
+            (each for each in self.todo_items or [] if each.uid == item.uid), None
+        )
+        if held is not None:
+            before = _item_data(held)
+            data = {
+                key: data.get(key)
+                for key in dict.fromkeys([*data, *before])
+                if data.get(key) != before.get(key)
+            }
         await self.async_write(
             lambda: update_todo(
                 self.calendar,
                 item.uid,
-                _item_data(item),
+                data,
                 self.coordinator.todo_etags.get(item.uid or ""),
+                as_shown=held is None,
                 addresses=self.addresses,
             ),
             "update",

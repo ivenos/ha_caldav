@@ -2,7 +2,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "CalDAV account",
+        "title": "CalDAV Complete account",
         "description": "Enter the CalDAV server URL and account credentials.",
         "data": {
           "url": "Server URL",
@@ -32,7 +32,7 @@
         }
       },
       "reconfigure": {
-        "title": "Change the CalDAV connection",
+        "title": "Change the CalDAV Complete connection",
         "description": "Update the server URL, the password or the TLS settings. The account itself stays as it is.",
         "data": {
           "url": "Server URL",
@@ -62,7 +62,7 @@
         }
       },
       "reauth_confirm": {
-        "title": "Re-authenticate CalDAV",
+        "title": "Re-authenticate CalDAV Complete",
         "description": "The password for {username} is no longer accepted. Enter the current one.",
         "data": {
           "password": "Password"
@@ -89,7 +89,7 @@
   "options": {
     "step": {
       "init": {
-        "title": "CalDAV options",
+        "title": "CalDAV Complete options",
         "menu_options": {
           "account": "Settings for the whole account",
           "pick": "Settings for a single calendar"
@@ -174,8 +174,14 @@
     "alarm_needs_date": {
       "message": "A reminder needs a start or a due date to count from."
     },
+    "alarm_split": {
+      "message": "In a series with attendees, reminders can only be changed for one occurrence or from the first occurrence on, not from a later one."
+    },
     "ambiguous_calendar": {
       "message": "This account has more than one calendar called {name}; rename one of them first."
+    },
+    "attendees_copied": {
+      "message": "The event has attendees, so it can only be moved to another calendar of this account, not copied."
     },
     "bad_recurrence_id": {
       "message": "{value} is not a date or a date and time."
@@ -216,8 +222,17 @@
     "delegated_share": {
       "message": "{name} belongs to another account, so only its owner can share it."
     },
+    "shared_calendar": {
+      "message": "{name} was shared with this account, so only its owner can share it."
+    },
     "invitation_copied": {
       "message": "The event is an invitation from someone else, so it can only be moved, not copied."
+    },
+    "invitation_split": {
+      "message": "The event is an invitation from someone else, so it can only be changed for one occurrence or from the first occurrence on, not from a later one."
+    },
+    "invitation_shortened": {
+      "message": "The event is an invitation from someone else, so it can only be deleted for one occurrence or from the first occurrence on, not from a later one."
     },
     "mixed_start_and_due": {
       "message": "The start ({start}) and the due date of a to-do have to be the same kind: both a day, or both a day and time."
@@ -275,6 +290,9 @@
     },
     "rrule_needs_date": {
       "message": "A repeating to-do needs a start or a due date."
+    },
+    "exclusion_rule_not_kept": {
+      "message": "This repeating to-do has an exclusion rule from another app that Home Assistant cannot keep when the to-do is completed or changed here. Complete or change it in the app that created it."
     },
     "rrule_too_dense": {
       "message": "The recurrence rule produces too many occurrences to work through."
@@ -710,7 +728,7 @@
         },
         "keep_original": {
           "name": "Keep the original",
-          "description": "Copy instead of move, leaving the event on the source calendar. Nobody is told about the copy, and an invitation from someone else can only be moved."
+          "description": "Copy instead of move, leaving the event on the source calendar. Nobody is told about the copy, and an event with attendees can only be moved."
         }
       }
     },
@@ -1086,7 +1104,7 @@
       "fields": {
         "user": {
           "name": "User",
-          "description": "The user name of the account, or its email address on sabre/dav."
+          "description": "The user name of the account, or its email address."
         },
         "access": {
           "name": "Access",

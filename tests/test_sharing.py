@@ -5,7 +5,7 @@ from caldav.lib.error import PutError
 from caldav.lib.url import URL
 from homeassistant.const import CONF_PASSWORD, CONF_URL, CONF_USERNAME, CONF_VERIFY_SSL
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.exceptions import Unauthorized
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from lxml import etree
 import pytest
 from pytest_homeassistant.common import MockConfigEntry, MockUser
@@ -27,16 +27,27 @@ class SharedCalendar:
     ("dav") does: Nextcloud drops an account it does not know, sabre/dav keeps it
     as invalid and lists a principal by its full path."""
 
-    def __init__(self, dialect: str | None, known: tuple[str, ...] = ("ann",)) -> None:
+    def __init__(
+        self,
+        dialect: str | None,
+        known: tuple[str, ...] = ("ann",),
+        owner: str = "me",
+        access: str = "",
+    ) -> None:
         self.url = URL("https://dav.test/dav.php/calendars/me/work/")
         # Nextcloud resolves an email address to the account it belongs to.
         self.emails = {"ann@example.com": "ann"}
         self.client = self
         self.dialect = dialect
         self.known = known
+        self.owner = owner
+        self.access = access
         self.sharees: dict[str, str] = {}
         self.posts: list[tuple[str, bytes]] = []
         self.status = 200
+
+    def principal(self):
+        return SimpleNamespace(url=URL("https://dav.test/dav.php/principals/me/"))
 
     def get_properties(self, props, parse_response_xml=False):
         root = etree.Element(f"{D}multistatus")
@@ -51,7 +62,34 @@ class SharedCalendar:
             )
             if found:
                 self._list(invite)
+        propstat = etree.SubElement(response, f"{D}propstat")
+        held = etree.SubElement(propstat, f"{D}prop")
+        owner = etree.SubElement(held, f"{D}owner")
+        etree.SubElement(owner, f"{D}href").text = f"/dav.php/principals/{self.owner}/"
+        if self.access:
+            etree.SubElement(etree.SubElement(held, f"{D}share-access"), self.access)
+        etree.SubElement(propstat, f"{D}status").text = "HTTP/1.1 200 OK"
         return SimpleNamespace(tree=root)
+
+    def report(self, url, body, depth=0):
+        """Search principals by address as Nextcloud does: a substring, in any case."""
+        searched = etree.XML(body).findtext(f".//{D}match").lower()
+        root = etree.Element(f"{D}multistatus")
+        for address, user in self.emails.items():
+            if self.dialect != "oc" or searched not in address.lower():
+                continue
+            response = etree.SubElement(root, f"{D}response")
+            etree.SubElement(
+                response, f"{D}href"
+            ).text = f"/remote.php/dav/principals/users/{user}/"
+            propstat = etree.SubElement(response, f"{D}propstat")
+            held = etree.SubElement(
+                etree.SubElement(propstat, f"{D}prop"),
+                "{urn:ietf:params:xml:ns:caldav}calendar-user-address-set",
+            )
+            etree.SubElement(held, f"{D}href").text = f"mailto:{address}"
+            etree.SubElement(propstat, f"{D}status").text = "HTTP/1.1 200 OK"
+        return SimpleNamespace(status=207, tree=root)
 
     def _list(self, invite) -> None:
         if self.dialect == "dav":
@@ -85,9 +123,10 @@ class SharedCalendar:
         if self.status == 200 and self.dialect == "oc":
             for change in root:
                 href = change.findtext(f"{D}href")
-                address = href.rsplit("/", 1)[-1]
-                if address in self.emails:
-                    href = f"principal:principals/users/{self.emails[address]}"
+                address = href.rsplit("/", 1)[-1].lower()
+                for known, user in self.emails.items():
+                    if known.lower() == address:
+                        href = f"principal:principals/users/{user}"
                 if etree.QName(change).localname == "remove":
                     self.sharees.pop(href, None)
                 elif self._knows(href):
@@ -226,7 +265,7 @@ ENTRY_DATA = {
 }
 
 
-async def _setup(hass: HomeAssistant) -> None:
+async def _setup(hass: HomeAssistant) -> Mock:
     calendar = Mock()
     calendar.name = "Personal"
     calendar.url = "https://cloud.example.com/remote.php/dav/Personal"
@@ -237,6 +276,7 @@ async def _setup(hass: HomeAssistant) -> None:
         client.return_value.principal.return_value.calendars.return_value = [calendar]
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
+    return calendar
 
 
 async def test_the_share_action_hands_on_the_account_and_its_access(
@@ -318,6 +358,83 @@ async def test_only_an_administrator_lists_the_shares(hass: HomeAssistant) -> No
         )
 
     read.assert_not_called()
+
+
+def test_sharing_again_by_email_with_the_same_access_is_no_error() -> None:
+    """Nextcloud lists the share under the principal the address belongs to."""
+    calendar = SharedCalendar("oc")
+    share_calendar(calendar, "ann@example.com", write=False)
+
+    share_calendar(calendar, "ann@example.com", write=False)
+
+    assert calendar.sharees == {"principal:principals/users/ann": "read"}
+
+
+def test_sharing_again_by_email_in_another_case_is_no_error() -> None:
+    calendar = SharedCalendar("oc")
+    calendar.emails = {"Ann@Example.com": "ann"}
+    share_calendar(calendar, "Ann@Example.com", write=False)
+
+    share_calendar(calendar, "ann@EXAMPLE.com", write=False)
+
+    assert calendar.sharees == {"principal:principals/users/ann": "read"}
+
+
+def test_an_address_found_only_inside_another_does_not_count_as_shared() -> None:
+    calendar = SharedCalendar("oc", known=("joann",))
+    calendar.emails["joann@example.com"] = "joann"
+    share_calendar(calendar, "joann@example.com", write=False)
+
+    with pytest.raises(Refused, match="sharee_not_found"):
+        share_calendar(calendar, "ann@example.com", write=False)
+
+
+@pytest.mark.parametrize(
+    ("dialect", "owner", "access"),
+    [("oc", "boss", ""), ("dav", "me", f"{D}read-write")],
+    ids=["nextcloud_names_the_sharer_as_owner", "sabre_gives_a_share_access"],
+)
+def test_a_calendar_shared_with_the_account_is_shared_only_by_its_owner(
+    dialect: str, owner: str, access: str
+) -> None:
+    calendar = SharedCalendar(dialect, owner=owner, access=access)
+
+    with pytest.raises(Refused, match="shared_calendar"):
+        share_calendar(calendar, "ann", write=False)
+    with pytest.raises(Refused, match="shared_calendar"):
+        unshare_calendar(calendar, "ann")
+
+    assert calendar.posts == []
+    assert read_shares(calendar) == []
+
+
+def test_an_own_calendar_shared_out_on_sabre_is_shared_further() -> None:
+    calendar = SharedCalendar("dav", access=f"{D}shared-owner")
+
+    share_calendar(calendar, "ann", write=False)
+
+    assert calendar.sharees == {"/dav.php/principals/ann": "read"}
+
+
+async def test_the_share_action_names_a_calendar_shared_with_the_account(
+    hass: HomeAssistant,
+) -> None:
+    calendar = await _setup(hass)
+    answer = SharedCalendar("oc", owner="boss")
+    calendar.get_properties.side_effect = answer.get_properties
+    calendar.client.principal.return_value.url = answer.principal().url
+
+    with pytest.raises(ServiceValidationError) as refusal:
+        await hass.services.async_call(
+            DOMAIN,
+            "share_calendar",
+            {"entity_id": "calendar.personal", "user": "ann"},
+            blocking=True,
+        )
+
+    assert refusal.value.translation_key == "shared_calendar"
+    assert refusal.value.translation_placeholders == {"name": "Personal"}
+    calendar.client.request.assert_not_called()
 
 
 def test_a_share_made_by_email_address_is_taken_back_by_it() -> None:

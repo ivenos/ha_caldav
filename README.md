@@ -6,7 +6,7 @@
 <a href="https://github.com/ivenos/ha_caldav/releases"><img alt="Downloads" src="https://shieldcn.dev/github/downloads/ivenos/ha_caldav.svg?variant=secondary&amp;mode=dark"></a>
 <a href="https://github.com/ivenos/ha_caldav/blob/main/LICENSE"><img alt="License" src="https://shieldcn.dev/badge/license-GPL_3.0.svg?variant=secondary&amp;mode=dark"></a>
 
-CalDAV Complete is a Home Assistant integration that connects calendars and to-do lists on CalDAV servers such as Nextcloud, including editing and deleting events and changing recurring series, which the built-in CalDAV integration cannot do.
+CalDAV Complete is a [Home Assistant](https://www.home-assistant.io/) integration that connects calendars and to-do lists on CalDAV servers such as [Nextcloud](https://nextcloud.com/), including editing and deleting events and changing recurring series, which the built-in [CalDAV integration](https://www.home-assistant.io/integrations/caldav/) cannot do.
 
 <img alt="Updating one occurrence of a recurring event, over a month of calendars in their server colors" src="https://raw.githubusercontent.com/ivenos/ha_caldav/main/.github/assets/event-editor.png" width="48%">
 <img alt="Two to-do lists with due dates and descriptions next to the events of the week" src="https://raw.githubusercontent.com/ivenos/ha_caldav/main/.github/assets/todo-list.png" width="48%">
@@ -36,7 +36,7 @@ Requires Home Assistant 2026.3 or newer and an account on a CalDAV server.
 <!-- ha-marketplace:exclude-start -->
 [![Open your Home Assistant instance and open a repository inside the Marketplace.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=ivenos&repository=ha_caldav&category=integration)
 
-Or open **Settings → Marketplace → Add from link** and add `https://github.com/ivenos/ha_caldav` as an **Integration**. Before Home Assistant 2026.11, add it to HACS as a custom repository of type **Integration**.
+Or open **Settings → Marketplace → Add from link** and add `https://github.com/ivenos/ha_caldav` as an **Integration**. Before Home Assistant 2026.11, add it to [HACS](https://hacs.xyz/) as a custom repository of type **Integration**.
 <!-- ha-marketplace:exclude-end -->
 
 Install it, restart Home Assistant and add the integration:
@@ -59,9 +59,9 @@ Setup asks for the server URL, username and password, and whether to verify the 
 | Only busy events | `off` | Leaves out events that show as free and invitations you declined or passed on, in the state, the calendar view, automations and reminders |
 | Read-only | `off` | Hides the create, edit and delete controls, and the actions refuse to write |
 
-The last four options can also be set per calendar, only Read-only for a to-do list or journal without events.
+The last four options can also be set per calendar, only Read-only for a to-do list or journal without events. Changing the connection drops the calendars the server doesn't have from the selection and the per-calendar settings. A selection with none left includes all calendars again.
 
-Renaming a calendar or to-do list in Home Assistant renames it on the server, and its other entities follow. A read-only calendar keeps its name there.
+Renaming a calendar or to-do list in Home Assistant renames it on the server, and its other entities follow. A rename made while the account isn't loaded reaches the server once it is. A read-only calendar keeps its name there.
 
 The calendar entity shows the upcoming event with its `url`, `status`, `transparency`, `classification`, `priority`, `categories`, `attendees`, `organizer`, `alarms` and `attachments` as attributes.
 
@@ -82,16 +82,16 @@ Called as `ha_caldav.<action>` on a calendar or to-do list, `create_calendar` an
 | `move_event`, `move_todo` | Move or copy an event to another calendar, or a to-do and its subtasks to another list |
 | `import_ics`, `export_ics` | Import iCalendar data without sending invitations, or return it as `ics` |
 | `set_calendar_color` | Set the calendar color on the server |
-| `share_calendar`, `unshare_calendar`, `get_calendar_shares` | Share a calendar with another account on the server for reading or writing, stop sharing it, or return its `shares`, administrators only |
+| `share_calendar`, `unshare_calendar`, `get_calendar_shares` | Share one of the account's own calendars with another account on the server for reading or writing, stop sharing it, or return the `shares` of a calendar, administrators only |
 | `create_calendar`, `delete_calendar` | Create a calendar for events, to-dos or journal entries, or delete one of the account's own, administrators only |
 
-An alarm of an event in the next 35 days, or in the days ahead if that is longer, or of an open to-do fires the event `ha_caldav_reminder` with `entity_id`, `uid`, `summary`, `description`, `start` and the `alarm`, plus `recurrence_id`, `location` and `end` for an event or `due` for a to-do. Each calendar with events or to-dos also gets a reminder entity named after it, which gets the same fields except `entity_id`, with the event type `event` or `todo`, and can be picked as a trigger in the automation editor. Completing, canceling or deleting a to-do does the same to its subtasks, and reopening one reopens the to-dos above it. A subtask without a position of its own is listed right under its parent. When another app changed only the current occurrence of a recurring to-do, the list shows that occurrence, and an edit in Home Assistant changes it. When it deleted that occurrence, the list shows the next one.
+An alarm of an event in the next 35 days, or in the days ahead if that is longer, or of an open to-do fires the event `ha_caldav_reminder` with `entity_id`, `uid`, `summary`, `description`, `start` and the `alarm`, plus `recurrence_id`, `location` and `end` for an event or `due` for a to-do. Each calendar with events or to-dos also gets a reminder entity named after it, which gets the same fields except `entity_id`, with the event type `event` or `todo`, and can be picked as a trigger in the automation editor. Completing, canceling or deleting a to-do does the same to its subtasks, and reopening one reopens the to-dos above it. A subtask without a position of its own is listed right under its parent. When another app changed only the current occurrence of a recurring to-do, the list shows that occurrence, and an edit in Home Assistant changes it. When it deleted that occurrence, the list shows the next one. Home Assistant refuses to complete or change a recurring to-do when its exclusion rule (EXRULE) from another app would then skip other days.
 
-Changing only the alarms of an event or to-do, or the order of a to-do list, sends nothing to the attendees, and neither does a copy to another calendar. Moving an event you organize, or changing how it repeats, asks the attendees to answer again. An invitation from someone else can be moved to another calendar but not copied.
+Changing only the alarms of an event or to-do, or the order of a to-do list, sends nothing to the attendees, and neither does copying a to-do to another list. Changing the time of an event you organize, or how it repeats, asks the attendees to answer again. An event with attendees can be moved to another calendar but not copied, and one you organize only to a calendar of the same account. An invitation from someone else can be changed or deleted for the whole series or one occurrence, but not from a later occurrence on. The same goes for changing only the alarms of a series with attendees.
 
 ## Compatibility
 
-| | Nextcloud | Baikal | Radicale | Xandikos | SOGo |
+| | Nextcloud | [Baikal](https://sabre.io/baikal/) | [Radicale](https://radicale.org/) | [Xandikos](https://www.xandikos.org/) | [SOGo](https://www.sogo.nu/) |
 |---|:-:|:-:|:-:|:-:|:-:|
 | Events, to-dos, calendar names and colors | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Journal entries | ✅ | ✅ | ✅ | ✅ | ❌ |
@@ -101,7 +101,7 @@ Changing only the alarms of an event or to-do, or the order of a to-do list, sen
 | Sharing a calendar | ✅ | ✅ | ❌ | ❌ | ❌ |
 | Delegated calendars | ✅ | ✅ | ❌ | ❌ | ✅ |
 
-✅ is tested, 🟡 is expected to work but not tested, ❌ is not available on the server. Other servers are not tested, iCloud is in use with the integration. Not supported: signing in with OAuth, and publishing a calendar under a public link.
+✅ is tested, 🟡 is expected to work but not tested, ❌ is not available on the server. Other servers are not tested, [iCloud](https://www.icloud.com/calendar/) is in use with the integration. Not supported: signing in with OAuth, and publishing a calendar under a public link.
 
 ## Roadmap to Home Assistant Core
 
@@ -115,6 +115,6 @@ The goal is to bring these features into the built-in CalDAV integration of Home
 
 Copyright © Iven Schlösser. CalDAV Complete is free software, licensed under the [GNU General Public License v3.0 only](LICENSE). You may use, modify and redistribute it. Anyone distributing a modified version must release it under the same license and make its source code available.
 
-CalDAV Complete builds on caldav, licensed under the GNU General Public License v3.0 or later or the Apache License 2.0, icalendar, licensed under the BSD 2-Clause License, vobject, licensed under the Apache License 2.0, recurring-ical-events, licensed under the GNU Lesser General Public License v3.0 or later, and python-dateutil, licensed under the Apache License 2.0 and the BSD 3-Clause License.
+CalDAV Complete builds on [caldav](https://github.com/python-caldav/caldav), licensed under the GNU General Public License v3.0 or later or the Apache License 2.0, [icalendar](https://github.com/PyCalendar/icalendar), licensed under the BSD 2-Clause License, [vobject](https://github.com/py-vobject/vobject), licensed under the Apache License 2.0, [recurring-ical-events](https://github.com/niccokunzmann/python-recurring-ical-events), licensed under the GNU Lesser General Public License v3.0 or later, and [python-dateutil](https://github.com/dateutil/dateutil), licensed under the Apache License 2.0 and the BSD 3-Clause License.
 
 CalDAV Complete is not affiliated with or endorsed by the Open Home Foundation. "Home Assistant" and the "Home Assistant" logo are trademarks of the Open Home Foundation.

@@ -45,7 +45,7 @@
     },
     {
       "description": "Only a release runs these actions, so a broken bump shows up too late.",
-      "matchPackageNames": ["actions/attest", "peter-evans/dockerhub-description", "softprops/action-gh-release"],
+      "matchPackageNames": ["actions/attest", "softprops/action-gh-release"],
       "groupName": "release actions",
       "automerge": false
     },
@@ -63,6 +63,12 @@
       "postUpgradeTasks": { "commands": [] }
     },
     {
+      "description": "The rule above would merge majors too.",
+      "matchDatasources": ["custom.home-assistant-beta"],
+      "matchUpdateTypes": ["major"],
+      "automerge": false
+    },
+    {
       "matchManagers": ["pip_requirements"],
       "groupName": "Test dependencies",
       "commitMessagePrefix": "ci:",
@@ -75,7 +81,7 @@
       "ignoreUnstable": false
     },
     {
-      "description": "Last, because a later rule wins and the rule above matches ruff too.",
+      "description": "After Test dependencies, because a later rule wins and that rule matches ruff too.",
       "matchPackageNames": ["ruff"],
       "groupName": "ruff",
       "commitMessagePrefix": "ci:",

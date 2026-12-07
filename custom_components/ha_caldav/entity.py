@@ -14,13 +14,16 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .api import set_calendar_name
-from .const import EVENT_REMINDER
+from .const import DOMAIN, EVENT_REMINDER
 from .coordinator import HaCaldavCoordinator, HaCaldavRuntimeData, ManagedCalendar
 from .errors import Refused, as_reported
 
 _LOGGER = logging.getLogger(__name__)
 
 _LATE = timedelta(minutes=15)
+
+PRIVATE = f"{DOMAIN}.private"
+_SYNCED_NAME = "name"
 
 
 class RemindingEntity(CoordinatorEntity[HaCaldavCoordinator]):
@@ -126,21 +129,45 @@ class HaCaldavEntity(RemindingEntity):
         self._attr_name = managed.name
 
     async def async_added_to_hass(self) -> None:
-        """Note the name the registry holds, to tell a rename from it.
+        """Note the name last in step with the server, to tell a rename from it.
 
+        A rename made while the entity was not added goes to the server now.
         Core re-adds the same entity when its entity_id changes, and a name
         saved along with it arrives that way instead of as an update. It is
         checked once added: a reload while core is still adding it leaves a copy.
         """
-        readded = self._name_noted
-        if not readded and (entry := self.registry_entry):
-            self._name_in_registry = entry.name
+        if not self._name_noted and (entry := self.registry_entry):
+            self._name_in_registry = self._synced_name(entry)
         self._name_noted = True
         await super().async_added_to_hass()
-        if readded:
-            self.async_on_remove(
-                async_call_later(self.hass, 0, self._async_recheck_name)
-            )
+        self.async_on_remove(async_call_later(self.hass, 0, self._async_recheck_name))
+
+    @callback
+    def _synced_name(self, entry: er.RegistryEntry) -> str | None:
+        """Return the registry name not to carry over to the server.
+
+        That is the one last in step with it, or one kept in Home Assistant.
+
+        An entity registered by an earlier version keeps the name it has: it
+        may have been meant to stay in Home Assistant.
+        """
+        private = entry.options.get(PRIVATE, {})
+        if _SYNCED_NAME in private:
+            return private[_SYNCED_NAME]
+        self._name_in_registry = entry.name
+        self._note_synced_name(entry.name)
+        return entry.name
+
+    @callback
+    def _note_synced_name(self, name: str | None) -> None:
+        if (entry := self.registry_entry) is None:
+            return
+        private = entry.options.get(PRIVATE, {})
+        if _SYNCED_NAME in private and private[_SYNCED_NAME] == name:
+            return
+        self.registry_entry = er.async_get(self.hass).async_update_entity_options(
+            self.entity_id, PRIVATE, {**private, _SYNCED_NAME: name}
+        )
 
     @callback
     def _async_fire(self, half: str, data: dict[str, Any]) -> None:
@@ -157,7 +184,9 @@ class HaCaldavEntity(RemindingEntity):
         if entry is None or entry.name == self._name_in_registry:
             return
         self._name_in_registry = entry.name
-        if entry.name is not None and self.managed.writable:
+        if entry.name is None or not self.managed.writable:
+            self._note_synced_name(entry.name)
+        else:
             self.coordinator.config_entry.async_create_task(
                 self.hass, self._async_rename(entry.name)
             )
@@ -178,6 +207,7 @@ class HaCaldavEntity(RemindingEntity):
                     name,
                     type(err).__name__,
                 )
+                self._note_synced_name(name)
                 return
         er.async_get(self.hass).async_update_entity(self.entity_id, name=None)
         if renamed:

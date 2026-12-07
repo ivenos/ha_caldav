@@ -853,6 +853,21 @@ async def test_one_bad_todo_does_not_cost_the_list_its_poll(
     assert "Buy milk" in [item.summary for item in coordinator.data.todos]
 
 
+async def test_a_repeating_todo_without_a_uid_stays_off_the_list(
+    hass: HomeAssistant,
+) -> None:
+    anonymous = StoredObject(
+        document(
+            "BEGIN:VTODO\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Anonymous\r\n"
+            "DUE:20261201T100000Z\r\nRRULE:FREQ=DAILY\r\nEND:VTODO\r\n"
+        )
+    )
+
+    coordinator = await poll(hass, [anonymous], component="VTODO")
+
+    assert [item.summary for item in coordinator.data.todos] == []
+
+
 @cases(*TODOS)
 def test_reading_one_todo_never_raises(case: Case) -> None:
     for component in components_of(StoredObject(case.ics), "vtodo"):
@@ -1993,3 +2008,85 @@ async def test_a_second_rule_is_held_to_the_density_check(hass: HomeAssistant) -
 
     held = coordinator.halves["events"].cached
     assert [vevent.uid.value for vevent in held] == ["sentinel"]
+
+
+def _todo_coordinator(hass: HomeAssistant, rules: str) -> HaCaldavCoordinator:
+    stuck = StoredObject(
+        document(
+            vtodo(
+                "SUMMARY:Water\r\nDTSTART:20261201T090000Z\r\n"
+                "DUE:20261201T100000Z\r\n" + rules
+            )
+        )
+    )
+    good = StoredObject(
+        document(vtodo("SUMMARY:Buy milk", uid="good")),
+        url="https://dav.test/cal/good.ics",
+    )
+    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA, unique_id="x")
+    entry.add_to_hass(hass)
+    return HaCaldavCoordinator(
+        hass,
+        entry,
+        poll_calendar([stuck, good]),
+        Capability(frozenset({"VTODO"}), writable=True),
+        days=7,
+        include_all_day=True,
+        scan_interval=timedelta(minutes=15),
+    )
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        "RRULE:FREQ=DAILY\r\nEXRULE:FREQ=DAILY;INTERVAL=0",
+        "RRULE:FREQ=DAILY\r\nRRULE:FREQ=DAILY;INTERVAL=0;BYHOUR=8",
+    ],
+    ids=["exrule_interval_zero", "second_rrule_interval_zero"],
+)
+async def test_a_todo_rule_that_never_advances_does_not_stall_the_poll(
+    hass: HomeAssistant, rules: str
+) -> None:
+    read = within(10, _todo_coordinator(hass, rules)._fetch_todos)
+
+    assert "Buy milk" in [item.summary for item in read.items]
+
+
+async def test_a_todo_rule_that_never_occurs_is_read_at_once(
+    hass: HomeAssistant,
+) -> None:
+    coordinator = _todo_coordinator(hass, "RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30")
+
+    within(1, coordinator._fetch_todos)
+
+
+async def test_an_event_rule_that_never_occurs_is_read_at_once(
+    hass: HomeAssistant,
+) -> None:
+    never = StoredObject(
+        document(
+            vevent(
+                "DTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\n"
+                "RRULE:FREQ=HOURLY;BYMONTH=2;BYMONTHDAY=30\r\nSUMMARY:Never"
+            )
+        )
+    )
+    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA, unique_id="x")
+    entry.add_to_hass(hass)
+    coordinator = HaCaldavCoordinator(
+        hass,
+        entry,
+        poll_calendar([never]),
+        Capability(frozenset({"VEVENT"}), writable=True),
+        days=7,
+        include_all_day=True,
+        scan_interval=timedelta(minutes=15),
+    )
+    start = dt_util.start_of_local_day()
+
+    within(
+        1,
+        lambda: coordinator._read_window(
+            start, start + timedelta(days=7), start + timedelta(days=35)
+        ),
+    )

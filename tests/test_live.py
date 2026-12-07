@@ -788,10 +788,26 @@ def test_supported_components_come_back_from_the_server(calendar) -> None:
 
 
 def test_the_sync_report_is_found_on_a_calendar(calendar) -> None:
-    from custom_components.ha_caldav.capability import fetch_sync_collection
+    from caldav.elements import dav
+
+    from custom_components.ha_caldav.capability import (
+        fetch_sync_collection,
+        home_properties,
+        objects_and_props,
+    )
     from custom_components.ha_caldav.connection import calendar_key
 
-    assert fetch_sync_collection(calendar.client)[calendar_key(calendar.url)] is True
+    key = calendar_key(calendar.url)
+    listed = {
+        href: props.get(dav.SupportedReportSet.tag)
+        for home, response in home_properties(
+            calendar.client, (), [dav.SupportedReportSet()]
+        )
+        for href, props in objects_and_props(response, home.url).items()
+    }
+
+    assert fetch_sync_collection(calendar.client)[key] is True
+    assert any("sync-collection" in str(node.tag) for node in listed[key].iter())
 
 
 def test_completing_a_todo_stamps_it_on_the_server(calendar) -> None:
@@ -1639,6 +1655,128 @@ def test_an_own_calendar_shared_with_the_account_one_acts_for_is_listed_once(
         unshare_calendar(calendar, OTHER)
 
 
+def _delegate(client, delegate, group: str = "calendar-proxy-write") -> int:
+    """Make delegate the one in a proxy group of the account of client, or nobody."""
+    url = f"{str(client.principal().url).rstrip('/')}/{group}/"
+    href = f"<d:href>{urlparse(str(delegate.url)).path}</d:href>" if delegate else ""
+    body = (
+        '<d:propertyupdate xmlns:d="DAV:"><d:set><d:prop><d:group-member-set>'
+        f"{href}</d:group-member-set></d:prop></d:set></d:propertyupdate>"
+    )
+    headers = {"Content-Type": "application/xml; charset=utf-8"}
+    return client.request(url, "PROPPATCH", body, headers).status
+
+
+def _shared_with_other(calendar, write: bool = True):
+    from custom_components.ha_caldav.sharing import share_calendar
+
+    other = _other_client()
+    try:
+        share_calendar(calendar, OTHER, write=write)
+    except Refused:
+        missing("sharing", "server shares calendars in no dialect known here")
+    return other
+
+
+@pytest.mark.parametrize(
+    ("write", "group", "through_share"),
+    [
+        (True, "calendar-proxy-write", False),
+        (True, "calendar-proxy-read", True),
+        (False, "calendar-proxy-write", False),
+    ],
+    ids=["both_write", "only_the_share_writes", "only_the_delegation_writes"],
+)
+def test_a_calendar_the_account_one_acts_for_shared_with_it_is_listed_once(
+    calendar, write: bool, group: str, through_share: bool
+) -> None:
+    from custom_components.ha_caldav.capability import (
+        account_calendars,
+        fetch_capabilities,
+    )
+    from custom_components.ha_caldav.connection import calendar_key
+    from custom_components.ha_caldav.sharing import unshare_calendar
+
+    other = _shared_with_other(calendar, write)
+    try:
+        try:
+            granted = _delegate(calendar.client, other.principal(), group)
+        except Exception:  # noqa: BLE001
+            missing("delegation", "server has no delegation")
+        calendars, delegations = account_calendars(other)
+        if granted != 207 or not delegations:
+            missing("delegation", "server has no delegation")
+        [listed] = [item for item in calendars if CALENDAR_NAME in display_name(item)]
+        key = calendar_key(listed.url)
+        assert (key != calendar_key(calendar.url)) is through_share
+        assert fetch_capabilities(other, delegations)[key].writable is True
+        create_event(
+            listed,
+            {
+                "summary": "Live through the listed side",
+                "dtstart": datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+                "dtend": datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
+            },
+        )
+        assert len(calendar.events()) == 1
+    finally:
+        _delegate(calendar.client, None, group)
+        unshare_calendar(calendar, OTHER)
+
+
+def test_only_the_owner_shares_a_calendar_shared_with_the_account(calendar) -> None:
+    from custom_components.ha_caldav.sharing import (
+        read_shares,
+        share_calendar,
+        unshare_calendar,
+    )
+
+    other = _shared_with_other(calendar)
+    try:
+        [instance] = [
+            item
+            for item in other.principal().calendars()
+            if CALENDAR_NAME in display_name(item)
+        ]
+        assert isinstance(read_shares(instance), list)
+        with pytest.raises(Refused, match="shared_calendar"):
+            share_calendar(instance, USERNAME, write=False)
+        with pytest.raises(Refused, match="shared_calendar"):
+            unshare_calendar(instance, OTHER)
+        [share] = read_shares(calendar)
+        assert (share["user"], share["access"]) == (OTHER, "read_write")
+    finally:
+        unshare_calendar(calendar, OTHER)
+
+
+def test_sharing_again_by_email_with_the_same_access_is_no_error(calendar) -> None:
+    from custom_components.ha_caldav.capability import fetch_address_set
+    from custom_components.ha_caldav.sharing import (
+        read_shares,
+        share_calendar,
+        unshare_calendar,
+    )
+
+    other = _shared_with_other(calendar)
+    unshare_calendar(calendar, OTHER)
+    with pytest.raises(Refused, match="sharee_not_found"):
+        share_calendar(calendar, "nobody@example.com", write=False)
+    emails = [
+        address.removeprefix("mailto:")
+        for address in fetch_address_set(other)
+        if address.lower().startswith("mailto:")
+    ]
+    if not emails:
+        missing("email", "second account has no email address")
+    try:
+        share_calendar(calendar, emails[0], write=False)
+        share_calendar(calendar, emails[0], write=False)
+        [share] = read_shares(calendar)
+        assert share["access"] == "read"
+    finally:
+        unshare_calendar(calendar, OTHER)
+
+
 def _invitee(calendar) -> tuple[list[str], str, object, list[str], str]:
     from custom_components.ha_caldav.capability import fetch_address_set
 
@@ -1801,6 +1939,7 @@ def test_moving_an_organized_event_to_another_calendar_keeps_the_attendees_copy(
         target.delete()
 
     assert kept is not None
+    assert "STATUS:CANCELLED" not in _unfolded(str(kept[1].data))
 
 
 def _raw(uid: str, summary: str = "Raw") -> str:

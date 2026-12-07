@@ -377,9 +377,9 @@ def _async_key_by_url(
 def _async_follow_copies(
     hass: HomeAssistant, entry: HaCaldavConfigEntry, delegations: list[Delegation]
 ) -> None:
-    """Move the entities and options of SOGo's copies onto the calendars copied.
+    """Move the entities and options of a calendar left out onto the one listed.
 
-    Earlier versions listed both, and the copies are left out now.
+    Earlier versions listed both, and which one is listed follows write access.
     """
     moved = {
         copy: theirs
@@ -396,6 +396,9 @@ def _async_follow_copies(
         wanted = f"{entry.entry_id}-{moved[key]}{_SUFFIXES.get(record.domain, '')}"
         # Earlier versions registered the copy first, under the plain ids.
         if held := registry.async_get_entity_id(record.domain, DOMAIN, wanted):
+            if registry.entities[held].created_at < record.created_at:
+                registry.async_remove(record.entity_id)
+                continue
             registry.async_remove(held)
         registry.async_update_entity(record.entity_id, new_unique_id=wanted)
     options = dict(entry.options)
@@ -411,7 +414,7 @@ def _async_follow_copies(
             **{key: value for key, value in per_calendar.items() if key not in moved},
         }
     if options != entry.options:
-        _LOGGER.debug("Moving the options of SOGo's copies of %s", entry.title)
+        _LOGGER.debug("Moving the options of the copies in %s", entry.title)
         hass.config_entries.async_update_entry(entry, options=options)
 
 

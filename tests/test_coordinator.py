@@ -677,8 +677,24 @@ EVERY_HOUR = ",".join(map(str, range(24)))
         "FREQ=HOURLY;BYMINUTE=" + ",".join(map(str, range(60))),
         f"FREQ=DAILY;BYHOUR={EVERY_HOUR};BYMINUTE=0,5",
         "FREQ=HOURLY;BYMINUTE=0,30",
+        "FREQ=MINUTELY;INTERVAL=30",
+        "FREQ=MINUTELY;INTERVAL=60;BYSECOND=0,30",
+        "FREQ=SECONDLY;INTERVAL=1800",
+        "FREQ=MINUTELY;BYHOUR=9",
+        "FREQ=MINUTELY;BYMINUTE=0,30",
+        "FREQ=SECONDLY;BYMINUTE=0;BYSECOND=0",
     ],
-    ids=["every_minute", "every_five_minutes", "every_half_hour"],
+    ids=[
+        "every_minute",
+        "every_five_minutes",
+        "every_half_hour",
+        "minutely_every_half_hour",
+        "minutely_twice_an_hour",
+        "secondly_every_half_hour",
+        "minutely_within_one_hour",
+        "minutely_twice_each_hour",
+        "secondly_filtered_to_hourly",
+    ],
 )
 def test_a_rule_denser_than_hourly_in_disguise_is_refused(rule: str) -> None:
     with pytest.raises(Refused, match="rrule_too_dense"):
@@ -686,10 +702,27 @@ def test_a_rule_denser_than_hourly_in_disguise_is_refused(rule: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "rule", ["FREQ=HOURLY", "FREQ=HOURLY;INTERVAL=4", f"FREQ=DAILY;BYHOUR={EVERY_HOUR}"]
+    "rule",
+    [
+        "FREQ=HOURLY",
+        "FREQ=HOURLY;INTERVAL=4",
+        f"FREQ=DAILY;BYHOUR={EVERY_HOUR}",
+        "FREQ=MINUTELY;INTERVAL=1440",
+        "FREQ=MINUTELY;INTERVAL=60",
+        "FREQ=SECONDLY;INTERVAL=86400",
+        "FREQ=MINUTELY;BYMINUTE=0",
+        "FREQ=MINUTELY;BYHOUR=9;BYMINUTE=0",
+    ],
 )
 def test_a_rule_at_most_hourly_is_not_refused(rule: str) -> None:
     check_expandable(vRecur.from_ical(rule), datetime(2026, 7, 6, 9, tzinfo=UTC))
+
+
+def test_a_rule_on_one_day_its_month_has_is_not_refused() -> None:
+    check_expandable(
+        vRecur.from_ical("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=1,30"),
+        datetime(2026, 7, 6, 9, tzinfo=UTC),
+    )
 
 
 def _polled(hass: HomeAssistant, minutes: int) -> HaCaldavCoordinator:
@@ -936,7 +969,7 @@ async def test_a_view_keeps_what_its_last_read_saw_and_nothing_of_an_empty_one(
     del objects[1]
 
     await _viewed(coordinator)
-    kept = [list(view) for view in coordinator._views.values()]
+    kept = [list(seen) for _, seen in coordinator._views.values()]
     del objects[0]
     await _viewed(coordinator)
     await _viewed(coordinator, days=3)
@@ -952,7 +985,7 @@ async def test_the_views_read_longest_ago_make_room_past_the_limit(
 
     coordinator = _serving(hass, [(_object("a", "Dentist"), '"1"')])
     await _viewed(coordinator, days=3)
-    one = module._held(next(iter(coordinator._views.values())))
+    one = module._held(next(iter(coordinator._views.values()))[1])
     monkeypatch.setattr(module, "_VIEW_LIMIT", 2 * one)
 
     await _viewed(coordinator, days=4)
@@ -993,3 +1026,37 @@ async def test_a_view_larger_than_the_limit_is_not_kept(
 
     assert len(shown) == 7
     assert coordinator._views == {}
+
+
+async def test_a_view_read_after_every_poll_stays_while_one_left_unread_goes(
+    hass: HomeAssistant, freezer
+) -> None:
+    freezer.move_to(WEEK + timedelta(hours=12))
+    coordinator = _serving(hass, [(_object("a", "Dentist"), '"1"')])
+    await coordinator.async_refresh()
+    await _viewed(coordinator, days=3)
+
+    with patch(
+        "custom_components.ha_caldav.coordinator.occurrences", wraps=occurrences
+    ) as parsed:
+        for _ in range(2):
+            await _viewed(coordinator)
+            freezer.tick(timedelta(minutes=16))
+            await coordinator.async_refresh()
+
+    ends = [view[1] for view in coordinator._views]
+    assert ends == [(WEEK + timedelta(days=7)).isoformat()]
+    assert parsed.call_count == 1
+
+
+async def test_keeping_a_view_drops_one_left_unread_for_two_poll_intervals(
+    hass: HomeAssistant, freezer
+) -> None:
+    coordinator = _serving(hass, [(_object("a", "Dentist"), '"1"')])
+    await _viewed(coordinator, days=3)
+    freezer.tick(timedelta(minutes=31))
+
+    await _viewed(coordinator)
+
+    ends = [view[1] for view in coordinator._views]
+    assert ends == [(WEEK + timedelta(days=7)).isoformat()]

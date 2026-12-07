@@ -506,7 +506,7 @@ UNSHARE_SCHEMA = {vol.Required(ATTR_USER): _NAMED}
 
 IMPORT_SCHEMA = {vol.Required(ATTR_ICS): cv.string}
 
-EXPORT_SCHEMA = {vol.Optional("uid"): cv.string}
+EXPORT_SCHEMA = {vol.Optional("uid"): _blank_as_none(cv.string)}
 
 
 def _hex_color(value: Any) -> str:

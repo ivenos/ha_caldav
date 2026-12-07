@@ -1537,8 +1537,8 @@ def test_a_move_asks_the_server_to_tell_no_one() -> None:
     assert source.client.delete_headers[0]["Schedule-Reply"] == "F"
 
 
-def _move_within_one_account() -> tuple[Mock, Mock]:
-    source, target, _ = _stored_move()
+def _move_within_one_account(data: str = EVENT) -> tuple[Mock, Mock]:
+    source, target, _ = _stored_move(data)
     target.client = source.client
     target.url = URL("https://dav.test/work/")
     return source, target
@@ -1560,6 +1560,15 @@ def test_a_move_the_server_refuses_is_made_as_a_copy() -> None:
     move_event(source, target, "uid-1", keep_original=False)
 
     assert len(source.client.puts) == len(source.client.deletes) == 1
+
+
+def test_a_copy_within_one_account_keeps_the_original() -> None:
+    source, target = _move_within_one_account()
+
+    move_event(source, target, "uid-1", keep_original=True)
+
+    assert source.client.moves == source.client.deletes == []
+    assert len(source.client.puts) == 1
 
 
 def test_a_copy_tells_no_one() -> None:
@@ -1585,6 +1594,34 @@ def test_an_invitation_from_someone_else_is_moved_but_not_copied() -> None:
 
     move_event(source, target, "uid-1", False, ["mailto:iven@example.com"])
     assert len(target.client.puts) == 1
+
+
+ORGANIZED = EVENT.replace(
+    "SUMMARY:Standup\r\n",
+    "SUMMARY:Standup\r\nORGANIZER:mailto:iven@example.com\r\n"
+    "ATTENDEE:mailto:bob@example.com\r\n",
+)
+
+
+def test_an_event_with_attendees_is_not_copied_under_the_same_uid() -> None:
+    source, target = _move_within_one_account(ORGANIZED)
+
+    with pytest.raises(Refused, match="attendees_copied"):
+        move_event(source, target, "uid-1", True, ["mailto:iven@example.com"])
+    assert source.client.puts == source.client.moves == []
+
+    move_event(source, target, "uid-1", False, ["mailto:iven@example.com"])
+    assert len(source.client.moves) == 1
+
+
+def test_an_organized_event_with_attendees_is_not_moved_to_another_account() -> None:
+    source, target, _ = _stored_move(ORGANIZED)
+
+    with pytest.raises(Refused, match="attendees_copied"):
+        move_event(source, target, "uid-1", False, ["mailto:iven@example.com"])
+
+    assert target.client.puts == []
+    assert source.client.deletes == source.client.moves == []
 
 
 def test_a_move_the_server_finished_by_itself_succeeds() -> None:
@@ -1881,6 +1918,7 @@ def test_a_move_whose_delete_fails_takes_its_copy_back() -> None:
         move_event(source, target, "uid-1", keep_original=False)
 
     assert target.client.deletes == [f"{target.url}uid-1.ics"]
+    assert target.client.delete_headers[0]["Schedule-Reply"] == "F"
 
 
 def test_a_move_whose_delete_landed_before_the_timeout_keeps_its_copy() -> None:

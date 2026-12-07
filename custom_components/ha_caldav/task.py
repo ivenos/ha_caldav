@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from homeassistant.util import dt as dt_util
-from icalendar import vText
+from icalendar import vDDDTypes, vText
 
 from .const import (
     ATTR_ALARMS,
@@ -30,10 +30,12 @@ from .errors import Refused
 from .extras import (
     apply_extras,
     check_rule,
+    date_values,
     framed_rule,
     parse_rule,
     read_extras,
     replace,
+    replace_text,
     to_utc,
 )
 
@@ -209,13 +211,9 @@ def apply_fields(
     span = _span(vtodo)
     if "summary" in data:
         replace(vtodo, "summary", data["summary"] or None)
-    if "description" in data:
-        if data["description"]:
-            vtodo["DESCRIPTION"] = data["description"]
-        else:
-            vtodo.pop("DESCRIPTION", None)
-    if "location" in data:
-        replace(vtodo, "location", data["location"] or None)
+    for key in ("description", "location"):
+        if key in data:
+            replace_text(vtodo, key, data[key] or None)
     if "start" in data:
         _set_moment(vtodo, "DTSTART", data["start"])
     if "due" in data:
@@ -229,6 +227,8 @@ def apply_fields(
         _check_span(vtodo)
         if "RRULE" in vtodo and "rrule" not in data and (anchor := _anchor(vtodo)):
             replace(vtodo, "rrule", framed_rule(vtodo["RRULE"], anchor))
+        if (anchor := _anchor(vtodo)) is not None:
+            _retype_dates(vtodo, next((v for v in span if v is not None), None), anchor)
     if "rrule" in data:
         _set_rule(vtodo, data["rrule"])
     undated = _span(vtodo) == (None, None)
@@ -292,6 +292,29 @@ def _written_out(value: date | datetime) -> str:
         return value.isoformat()
     shown = dt_util.as_local(value) if value.tzinfo is not None else value
     return shown.strftime("%Y-%m-%d %H:%M")
+
+
+def _retype_dates(vtodo: Any, old: Any, anchor: date) -> None:
+    """RFC 5545 3.8.5.1: EXDATE and RDATE take the value type of the start."""
+    timed = isinstance(anchor, datetime)
+    if old is None or isinstance(old, datetime) == timed:
+        return
+    for key in ("EXDATE", "RDATE"):
+        values = date_values(vtodo, key)
+        if not values or any(isinstance(value, tuple) for value in values):
+            continue
+        retyped = []
+        for value in values:
+            if timed and not isinstance(value, datetime):
+                value = datetime.combine(value, anchor.time(), tzinfo=anchor.tzinfo)
+            elif not timed and isinstance(value, datetime):
+                if old.tzinfo is not None and value.tzinfo is not None:
+                    value = value.astimezone(old.tzinfo)
+                value = value.date()
+            retyped.append(value)
+        vtodo.pop(key)
+        for value in retyped:
+            vtodo.add(key, vDDDTypes(value))
 
 
 def _anchor(vtodo: Any) -> date | None:

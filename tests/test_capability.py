@@ -652,17 +652,28 @@ def test_a_delegated_calendar_is_listed_with_the_name_of_its_owner() -> None:
     assert client.principal.call_count == 1
 
 
-def _holders(home: str, held: dict[str, tuple[str, str, str]]) -> Mock:
-    """A depth-1 answer naming owner, share resource and access by calendar."""
+def _holders(home: str, held: dict[str, tuple]) -> Mock:
+    """A depth-1 answer naming owner, share resource, access and writing by calendar."""
     import xml.etree.ElementTree as ET
+
+    def privileges(writes: tuple) -> str:
+        if not writes:
+            return ""
+        granted = ["read", "write"] if writes[0] else ["read"]
+        return (
+            "<d:current-user-privilege-set>"
+            + "".join(f"<d:privilege><d:{item}/></d:privilege>" for item in granted)
+            + "</d:current-user-privilege-set>"
+        )
 
     responses = "".join(
         f"<d:response><d:href>{home}/{name}/</d:href><d:propstat><d:prop>"
         f"<d:owner><d:href>/remote.php/dav/principals/users/{owner}/</d:href>"
         f"</d:owner><d:share-resource-uri><d:href>{resource}</d:href>"
         f"</d:share-resource-uri><d:share-access><d:{access}/></d:share-access>"
+        f"{privileges(writes)}"
         "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-        for name, (owner, resource, access) in held.items()
+        for name, (owner, resource, access, *writes) in held.items()
     )
     return Mock(
         tree=ET.fromstring(f'<d:multistatus xmlns:d="DAV:">{responses}</d:multistatus>')
@@ -688,24 +699,259 @@ def _holders(home: str, held: dict[str, tuple[str, str, str]]) -> Mock:
             },
             ["work", "personal"],
         ),
+    ],
+    ids=["named_as_owner", "same_share_resource"],
+)
+def test_an_own_calendar_shared_with_the_delegator_is_not_listed_again(
+    own: dict, theirs: dict, listed: list[str]
+) -> None:
+    calendars, _ = _listed_with_shares(own, theirs)
+
+    assert [calendar_key(item.url).rsplit("/", 1)[-1] for item in calendars] == listed
+    assert [key.rsplit("/", 1)[-1] for key in _listed_across.colors] == listed
+
+
+@pytest.mark.parametrize(
+    ("own", "theirs", "listed"),
+    [
+        (
+            {
+                "work": ("iven", "", "none"),
+                "team_shared_by_boss": ("boss", "", "none"),
+            },
+            {"team": ("boss", "", "none")},
+            ["work", "team"],
+        ),
         (
             {
                 "work": ("iven", "/ns/share/1", "not-shared"),
                 "4ab2": ("iven", "/ns/share/2", "read"),
             },
-            {"personal": ("boss", "/ns/share/2", "not-shared")},
-            ["work", "4ab2", "personal"],
+            {"team": ("boss", "/ns/share/2", "not-shared")},
+            ["work", "team"],
+        ),
+        (
+            {
+                "work": ("iven", "", "none"),
+                "team_shared_by_boss": ("iven", "", "none"),
+            },
+            {"team": ("boss", "", "none")},
+            ["work", "team_shared_by_boss", "team"],
         ),
     ],
-    ids=["named_as_owner", "same_share_resource", "theirs_shared_with_us_stays"],
+    ids=["named_after_the_delegator", "same_share_resource", "own_calendar_named_so"],
 )
-def test_an_own_calendar_shared_with_the_delegator_is_not_listed_again(
+def test_a_calendar_the_delegator_shared_with_the_account_is_listed_once(
     own: dict, theirs: dict, listed: list[str]
 ) -> None:
+    calendars, [delegation] = _listed_with_shares(own, theirs)
+
+    assert [calendar_key(item.url).rsplit("/", 1)[-1] for item in calendars] == listed
+    assert delegation.copies == {
+        f"{HOME}/{name}": f"{BOSS_HOME}/team" for name in own if name not in listed
+    }
+
+
+@pytest.mark.parametrize(
+    ("own", "theirs", "copy", "original"),
+    [
+        (
+            {"work": ("iven", "", "none"), "x_shared_by_tom": ("tom", "", "none")},
+            {"x_shared_by_tom": ("tom", "", "none")},
+            "x_shared_by_tom",
+            "x_shared_by_tom",
+        ),
+        (
+            {
+                "work": ("iven", "/ns/share/1", "not-shared"),
+                "4ab2": ("iven", "/ns/share/3", "read-write"),
+            },
+            {"77c0": ("boss", "/ns/share/3", "read-write")},
+            "4ab2",
+            "77c0",
+        ),
+    ],
+    ids=["named_after_the_sharer", "same_share_resource"],
+)
+def test_a_calendar_a_third_account_shared_with_both_is_listed_once(
+    own: dict, theirs: dict, copy: str, original: str
+) -> None:
+    calendars, [delegation] = _listed_with_shares(own, theirs)
+
+    assert [calendar_key(item.url) for item in calendars] == [
+        f"{HOME}/work",
+        f"{BOSS_HOME}/{original}",
+    ]
+    assert delegation.copies == {f"{HOME}/{copy}": f"{BOSS_HOME}/{original}"}
+
+
+@pytest.mark.parametrize(
+    ("own", "theirs", "copy"),
+    [
+        (
+            {
+                "work": ("iven", "", "none", True),
+                "team_shared_by_boss": ("boss", "", "none", True),
+            },
+            {"team": ("boss", "", "none", False)},
+            "team_shared_by_boss",
+        ),
+        (
+            {
+                "work": ("iven", "/ns/share/1", "not-shared", True),
+                "4ab2": ("iven", "/ns/share/2", "read-write", True),
+            },
+            {"team": ("boss", "/ns/share/2", "shared-owner", False)},
+            "4ab2",
+        ),
+        (
+            {
+                "work": ("iven", "", "none", True),
+                "x_shared_by_tom": ("tom", "", "none", True),
+            },
+            {"x_shared_by_tom": ("tom", "", "none", False)},
+            "x_shared_by_tom",
+        ),
+    ],
+    ids=["shared_by_the_delegator", "same_share_resource", "shared_by_a_third"],
+)
+def test_a_share_the_account_writes_to_stays_over_a_read_only_delegation(
+    own: dict, theirs: dict, copy: str
+) -> None:
+    calendars, [delegation] = _listed_with_shares(own, theirs)
+
+    assert [calendar_key(item.url) for item in calendars] == [
+        f"{HOME}/work",
+        f"{HOME}/{copy}",
+    ]
+    assert delegation.copies == {f"{BOSS_HOME}/{next(iter(theirs))}": f"{HOME}/{copy}"}
+
+
+def test_the_delegated_calendar_stays_when_its_access_cannot_be_read() -> None:
+    calendars, [delegation] = _listed_across(
+        {"team_shared_by_boss": ("boss", "", "none", True)},
+        {"boss": {"team": ("boss", "", "none", False)}},
+        unread=("boss",),
+    )
+
+    assert [calendar_key(item.url) for item in calendars] == [f"{BOSS_HOME}/team"]
+    assert delegation.copies == {f"{HOME}/team_shared_by_boss": f"{BOSS_HOME}/team"}
+
+
+@pytest.mark.parametrize("writes", [True, False], ids=["both_write", "neither_writes"])
+def test_the_delegated_calendar_stays_when_both_sides_write_alike(
+    writes: bool,
+) -> None:
+    calendars, [delegation] = _listed_with_shares(
+        {
+            "work": ("iven", "", "none", True),
+            "team_shared_by_boss": ("boss", "", "none", writes),
+        },
+        {"team": ("boss", "", "none", writes)},
+    )
+
+    assert [calendar_key(item.url) for item in calendars] == [
+        f"{HOME}/work",
+        f"{BOSS_HOME}/team",
+    ]
+    assert delegation.copies == {f"{HOME}/team_shared_by_boss": f"{BOSS_HOME}/team"}
+
+
+@pytest.mark.parametrize(
+    ("homes", "listed"),
+    [
+        (
+            {
+                "boss": {"x_shared_by_tom": ("tom", "", "none")},
+                "ann": {"x_shared_by_tom": ("tom", "", "none")},
+            },
+            "ann/x_shared_by_tom",
+        ),
+        (
+            {
+                "boss": {"team": ("boss", "", "none")},
+                "ann": {"team_shared_by_boss": ("boss", "", "none")},
+            },
+            "boss/team",
+        ),
+        (
+            {
+                "boss": {"a1": ("boss", "/ns/share/5", "read-write")},
+                "ann": {"b2": ("ann", "/ns/share/5", "read-write")},
+            },
+            "ann/b2",
+        ),
+        (
+            {
+                "boss": {"team": ("boss", "/ns/share/5", "shared-owner", True)},
+                "ann": {"c3": ("ann", "/ns/share/5", "read", False)},
+            },
+            "boss/team",
+        ),
+        (
+            {
+                "boss": {"team": ("boss", "/ns/share/5", "shared-owner")},
+                "ann": {"b2": ("ann", "/ns/share/5", "read-write")},
+            },
+            "boss/team",
+        ),
+    ],
+    ids=[
+        "nextcloud_shared_by_a_third",
+        "nextcloud_shared_by_one_delegator",
+        "sabre_shared_by_a_third",
+        "sabre_writable_side",
+        "sabre_shared_by_one_delegator",
+    ],
+)
+def test_a_calendar_reached_through_two_delegators_is_listed_once(
+    homes: dict, listed: str
+) -> None:
+    calendars, delegations = _listed_across({"work": ("iven", "", "none")}, homes)
+
+    kept = f"/remote.php/dav/calendars/{listed}"
+    assert [calendar_key(item.url) for item in calendars] == [f"{HOME}/work", kept]
+    [left_out] = [
+        f"/remote.php/dav/calendars/{login}/{name}"
+        for login, held in homes.items()
+        for name in held
+        if f"/remote.php/dav/calendars/{login}/{name}" != kept
+    ]
+    assert {
+        key: value for item in delegations for key, value in item.copies.items()
+    } == {left_out: kept}
+
+
+@pytest.mark.parametrize(
+    "order", [("boss", "ann"), ("ann", "boss")], ids=["boss_first", "ann_first"]
+)
+def test_the_calendar_kept_among_delegators_does_not_follow_their_order(
+    order: tuple[str, str],
+) -> None:
+    calendars, _ = _listed_across(
+        {"work": ("iven", "", "none")},
+        {login: {"x_shared_by_tom": ("tom", "", "none")} for login in order},
+    )
+
+    assert [calendar_key(item.url) for item in calendars] == [
+        f"{HOME}/work",
+        "/remote.php/dav/calendars/ann/x_shared_by_tom",
+    ]
+
+
+def _listed_with_shares(own: dict, theirs: dict):
+    return _listed_across(own, {"boss": theirs})
+
+
+def _listed_across(own: dict, homes: dict[str, dict], unread: tuple[str, ...] = ()):
     from caldav.lib.url import URL
 
     client = _delegating_client(
-        _proxy_response(write_for=BOSS),
+        _proxy_response(
+            write_for=" ".join(
+                f"/remote.php/dav/principals/users/{login}/" for login in homes
+            )
+        ),
         [
             _setup_calendar(name, f"https://cloud.example.com{HOME}/{name}/")
             for name in own
@@ -716,23 +962,30 @@ def test_an_own_calendar_shared_with_the_delegator_is_not_listed_again(
         "https://cloud.example.com/remote.php/dav/principals/users/iven/"
     )
     principal.calendar_home_set.get_properties.return_value = _holders(HOME, own)
-    delegator = _delegator(
-        [
-            _setup_calendar(name, f"https://cloud.example.com{BOSS_HOME}/{name}/")
-            for name in theirs
-        ]
-    )
-    delegator.calendar_home_set.get_properties.return_value = _holders(
-        BOSS_HOME, theirs
-    )
+    delegators = {}
+    for login, theirs in homes.items():
+        home = f"/remote.php/dav/calendars/{login}"
+        delegator = _delegator(
+            [
+                _setup_calendar(name, f"https://cloud.example.com{home}/{name}/")
+                for name in theirs
+            ]
+        )
+        delegator.calendar_home_set.url = f"https://cloud.example.com{home}/"
+        delegator.calendar_home_set.get_properties.return_value = _holders(home, theirs)
+        if login in unread:
+            delegator.calendar_home_set.get_properties.side_effect = RuntimeError("no")
+        delegators[
+            f"https://cloud.example.com/remote.php/dav/principals/users/{login}/"
+        ] = delegator
 
     with patch(
         "custom_components.ha_caldav.capability.caldav.Principal",
-        return_value=delegator,
+        side_effect=lambda **found: delegators[str(found["url"])],
     ):
-        calendars, _ = account_calendars(client)
-
-    assert [calendar_key(item.url).rsplit("/", 1)[-1] for item in calendars] == listed
+        listing = account_calendars(client)
+    _listed_across.colors = fetch_collections(client, listing[1] or [])
+    return listing
 
 
 def test_an_account_named_as_reader_and_writer_is_listed_once() -> None:

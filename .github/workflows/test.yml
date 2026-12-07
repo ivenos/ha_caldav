@@ -155,7 +155,7 @@ jobs:
               line.split("==") for line in Path("requirements_test.txt").read_text().split()
           )
           for name, version in shipped.items():
-              assert Version(tested[name]) >= Version(version), (name, version)
+              assert Version(tested[name]) == Version(version), (name, version)
           EOF
 
       - name: Run tests

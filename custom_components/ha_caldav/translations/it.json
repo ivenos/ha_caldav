@@ -2,7 +2,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "Account CalDAV",
+        "title": "Account CalDAV Complete",
         "description": "Inserisci l'URL del server CalDAV e le credenziali dell'account.",
         "data": {
           "url": "URL del server",
@@ -32,7 +32,7 @@
         }
       },
       "reconfigure": {
-        "title": "Modifica la connessione CalDAV",
+        "title": "Modifica la connessione di CalDAV Complete",
         "description": "Aggiorna l'URL del server, la password o le impostazioni TLS. L'account resta invariato.",
         "data": {
           "url": "URL del server",
@@ -62,7 +62,7 @@
         }
       },
       "reauth_confirm": {
-        "title": "Autentica di nuovo CalDAV",
+        "title": "Autentica di nuovo CalDAV Complete",
         "description": "La password di {username} non è più accettata. Inserisci quella attuale.",
         "data": {
           "password": "Password"
@@ -89,7 +89,7 @@
   "options": {
     "step": {
       "init": {
-        "title": "Opzioni CalDAV",
+        "title": "Opzioni di CalDAV Complete",
         "menu_options": {
           "account": "Impostazioni per l'intero account",
           "pick": "Impostazioni per un singolo calendario"
@@ -174,8 +174,14 @@
     "alarm_needs_date": {
       "message": "Un promemoria ha bisogno di una data di inizio o di scadenza da cui contare."
     },
+    "alarm_split": {
+      "message": "In una serie con partecipanti, i promemoria possono essere modificati solo per una singola occorrenza o dalla prima occorrenza in poi, non da un'occorrenza successiva."
+    },
     "ambiguous_calendar": {
       "message": "Questo account ha più calendari chiamati {name}; rinominane prima uno."
+    },
+    "attendees_copied": {
+      "message": "L'evento ha dei partecipanti, quindi può solo essere spostato in un altro calendario di questo account, non copiato."
     },
     "bad_recurrence_id": {
       "message": "{value} non è una data né una data con ora."
@@ -216,8 +222,17 @@
     "delegated_share": {
       "message": "{name} appartiene a un altro account, solo il suo proprietario può condividerlo."
     },
+    "shared_calendar": {
+      "message": "{name} è stato condiviso con questo account, solo il suo proprietario può condividerlo."
+    },
     "invitation_copied": {
       "message": "L'evento è un invito di qualcun altro, quindi può solo essere spostato, non copiato."
+    },
+    "invitation_split": {
+      "message": "L'evento è un invito di qualcun altro, quindi può essere modificato solo per una singola occorrenza o dalla prima occorrenza in poi, non da un'occorrenza successiva."
+    },
+    "invitation_shortened": {
+      "message": "L'evento è un invito di qualcun altro, quindi può essere eliminato solo per una singola occorrenza o dalla prima occorrenza in poi, non da un'occorrenza successiva."
     },
     "mixed_start_and_due": {
       "message": "Inizio ({start}) e scadenza di un'attività devono essere dello stesso tipo: entrambi un giorno, oppure entrambi un giorno con ora."
@@ -275,6 +290,9 @@
     },
     "rrule_needs_date": {
       "message": "Un'attività ricorrente ha bisogno di una data di inizio o di scadenza."
+    },
+    "exclusion_rule_not_kept": {
+      "message": "Questa attività ricorrente ha una regola di esclusione di un'altra app che Home Assistant non può mantenere quando viene completata o modificata qui. Completala o modificala nell'app che l'ha creata."
     },
     "rrule_too_dense": {
       "message": "La regola di ricorrenza produce troppe occorrenze per poterle elaborare."
@@ -710,7 +728,7 @@
         },
         "keep_original": {
           "name": "Mantieni l'originale",
-          "description": "Copia invece di spostare, l'evento resta nel calendario di partenza. Nessuno viene avvisato della copia, e un invito di qualcun altro si può solo spostare."
+          "description": "Copia invece di spostare, l'evento resta nel calendario di partenza. Nessuno viene avvisato della copia, e un evento con partecipanti si può solo spostare."
         }
       }
     },
@@ -1086,7 +1104,7 @@
       "fields": {
         "user": {
           "name": "Utente",
-          "description": "Il nome utente dell'account, oppure il suo indirizzo email con sabre/dav."
+          "description": "Il nome utente dell'account, oppure il suo indirizzo email."
         },
         "access": {
           "name": "Accesso",

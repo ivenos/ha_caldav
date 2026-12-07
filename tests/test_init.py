@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 from caldav.davclient import requests
 from caldav.elements import cdav, dav
-from caldav.lib.error import AuthorizationError
+from caldav.lib.error import AuthorizationError, NotFoundError
 from conftest import propfind_answer
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
@@ -1342,6 +1342,90 @@ async def test_a_rename_the_server_refuses_stays_in_home_assistant(
     assert "Could not rename Personal on the server" in caplog.text
 
 
+async def test_a_name_kept_on_a_read_only_calendar_stays_local_once_it_is_writable(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry = await _setup_on_account(hass, {CONF_READ_ONLY: True})
+    calendar = _renamed_by_the_server(principal)
+    er.async_get(hass).async_update_entity("calendar.personal", name="Mine only")
+    await hass.async_block_till_done()
+
+    hass.config_entries.async_update_entry(entry, options={CONF_READ_ONLY: False})
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    calendar.set_properties.assert_not_called()
+    assert hass.states.get("calendar.personal").name == "Mine only"
+
+
+async def test_a_rename_the_server_refused_is_not_tried_again_at_the_next_load(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry = await _setup_on_account(hass)
+    calendar = principal.calendars.return_value[0]
+    calendar.set_properties.side_effect = OSError("forbidden")
+    er.async_get(hass).async_update_entity("calendar.personal", name="Private")
+    await hass.async_block_till_done()
+    _rename_on_server(principal, "Team")
+    calendar = _renamed_by_the_server(principal)
+    calendar.set_properties.reset_mock()
+
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    calendar.set_properties.assert_not_called()
+    assert hass.states.get("calendar.personal").name == "Private"
+
+
+@pytest.mark.parametrize("entity_id", ["calendar.personal", "todo.personal"])
+async def test_a_rename_while_the_account_waits_for_its_server_reaches_it_later(
+    hass: HomeAssistant, principal: Mock, entity_id: str
+) -> None:
+    entry = await _setup_on_account(hass)
+    calendar = _renamed_by_the_server(principal)
+    listed = principal.calendars.return_value
+    principal.calendars.side_effect = requests.ConnectionError("down")
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+
+    er.async_get(hass).async_update_entity(entity_id, name="Errands")
+    await hass.async_block_till_done()
+    principal.calendars.side_effect = None
+    principal.calendars.return_value = listed
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    calendar.set_properties.assert_called_once()
+    assert calendar.set_properties.call_args.args[0][0].value == "Errands"
+    assert er.async_get(hass).async_get(entity_id).name is None
+    assert hass.states.get("calendar.personal").name == "Errands"
+    assert hass.states.get("todo.personal").name == "Errands"
+
+
+async def test_a_rename_of_a_read_only_calendar_while_unloaded_stays_local(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry = await _setup_on_account(hass, {CONF_READ_ONLY: True})
+    calendar = _renamed_by_the_server(principal)
+    await hass.config_entries.async_unload(entry.entry_id)
+
+    er.async_get(hass).async_update_entity("calendar.personal", name="Private")
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    calendar.set_properties.assert_not_called()
+    assert hass.states.get("calendar.personal").name == "Private"
+
+
 async def test_a_name_given_before_the_update_is_not_written_to_the_server(
     hass: HomeAssistant, principal: Mock
 ) -> None:
@@ -1586,6 +1670,58 @@ async def test_a_delegation_missed_at_setup_comes_back_once_the_server_answers(
             await _next_poll(hass)
 
     assert hass.states.get("calendar.anna_work").state != "unavailable"
+
+
+@pytest.mark.parametrize("older", ["delegated", "share"])
+async def test_the_older_entity_follows_a_share_kept_in_place_of_a_delegated_calendar(
+    hass: HomeAssistant, principal: Mock, older: str
+) -> None:
+    personal, share = _calendar("Personal"), _calendar("team_shared_by_admin")
+    principal.calendars.return_value = [personal, share]
+    _home_set(principal)
+    theirs = _calendar("admin/team")
+    delegation = Delegation(
+        Mock(url="https://cloud.example.com/remote.php/dav/admin/"),
+        ["mailto:admin@example.com"],
+        "admin",
+        copies={calendar_key(theirs.url): calendar_key(share.url)},
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="iven",
+        data=ENTRY_DATA,
+        unique_id="x",
+        minor_version=2,
+        options={CONF_CALENDAR_OPTIONS: {calendar_key(theirs.url): {CONF_DAYS: 3}}},
+    )
+    entry.add_to_hass(hass)
+    first, second = (theirs, share) if older == "delegated" else (share, theirs)
+    for calendar, object_id in ((first, "team"), (second, "team_2")):
+        er.async_get(hass).async_get_or_create(
+            "calendar",
+            DOMAIN,
+            f"{entry.entry_id}-{calendar_key(calendar.url)}",
+            suggested_object_id=object_id,
+            config_entry=entry,
+        )
+    with (
+        patch("custom_components.ha_caldav.fetch_capabilities", return_value={}),
+        patch(
+            "custom_components.ha_caldav.account_calendars",
+            return_value=([personal, share], [delegation]),
+        ),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    registry = er.async_get(hass)
+    assert registry.async_get("calendar.team").unique_id == (
+        f"{entry.entry_id}-{calendar_key(share.url)}"
+    )
+    assert registry.async_get("calendar.team_2") is None
+    assert entry.options[CONF_CALENDAR_OPTIONS] == {
+        calendar_key(share.url): {CONF_DAYS: 3}
+    }
 
 
 async def test_the_entity_of_sogos_copy_survives_the_upgrade(
@@ -1833,3 +1969,111 @@ async def test_the_options_of_sogos_copy_move_to_the_calendar_it_copies(
         calendar_key(theirs.url): {CONF_READ_ONLY: True}
     }
     assert hass.states.get("calendar.admin_personal") is not None
+
+
+async def test_sogos_copy_listed_once_without_delegations_keeps_the_migrated_entity(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    personal, copied = _calendar("Personal"), _calendar("admin_personal")
+    principal.calendars.return_value = [personal, copied]
+    _home_set(principal)
+    theirs = _calendar("admin/personal")
+    home = Mock(url="https://cloud.example.com/remote.php/dav/admin/")
+    home.get_properties.return_value = propfind_answer(
+        {
+            "/remote.php/dav/admin/personal/": {
+                dav.DisplayName.tag: Mock(text="personal"),
+                dav.ResourceType.tag: (dav.Collection.tag, cdav.Calendar.tag),
+            }
+        }
+    )
+    delegation = Delegation(
+        home,
+        ["mailto:admin@example.com"],
+        "admin",
+        copies={calendar_key(copied.url): calendar_key(theirs.url)},
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="iven", data=ENTRY_DATA, unique_id="x", minor_version=2
+    )
+    entry.add_to_hass(hass)
+    er.async_get(hass).async_get_or_create(
+        "calendar",
+        DOMAIN,
+        f"{entry.entry_id}-{calendar_key(copied.url)}",
+        suggested_object_id="used_in_automations",
+        config_entry=entry,
+    )
+    full = ([personal, theirs], [delegation])
+    listings = [full]
+    with (
+        patch("custom_components.ha_caldav.fetch_capabilities", return_value={}),
+        patch(
+            "custom_components.ha_caldav.account_calendars",
+            side_effect=lambda _client: listings[-1],
+        ),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        listings.append(([personal, copied], None))
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        listings.append(full)
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        for _ in range(3):
+            await _next_poll(hass)
+
+    kept = er.async_get(hass).async_get("calendar.used_in_automations")
+    assert kept is not None
+    assert kept.unique_id == f"{entry.entry_id}-{calendar_key(theirs.url)}"
+
+
+async def test_a_delegated_home_that_does_not_answer_keeps_its_calendars(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    own = principal.calendars.return_value
+    home = Mock(url="https://cloud.example.com/remote.php/dav/anna/")
+    home.get_properties.return_value = propfind_answer(
+        {
+            "/remote.php/dav/anna/work/": {
+                dav.DisplayName.tag: Mock(text="anna/work"),
+                dav.ResourceType.tag: (dav.Collection.tag, cdav.Calendar.tag),
+            }
+        }
+    )
+    delegation = Delegation(home, ["mailto:anna@example.com"], "anna")
+    listings = [([*own, _calendar("anna/work")], [delegation])]
+    with (
+        patch("custom_components.ha_caldav.fetch_capabilities", return_value={}),
+        patch(
+            "custom_components.ha_caldav.account_calendars",
+            side_effect=lambda _client: listings[-1],
+        ),
+    ):
+        entry = await _setup_on_account(hass)
+        listings.append((own, [delegation]))
+        home.get_properties.side_effect = NotFoundError("Notes")
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        for _ in range(3):
+            await _next_poll(hass)
+
+    assert er.async_get(hass).async_get("calendar.anna_work") is not None
+
+
+async def test_unloading_an_account_closes_its_connection(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, title="iven", data=ENTRY_DATA, unique_id="x")
+    entry.add_to_hass(hass)
+    with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
+        client.return_value.principal.return_value.calendars.return_value = [
+            _calendar("Personal")
+        ]
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        client.return_value.close.reset_mock()
+
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    client.return_value.close.assert_called_once()

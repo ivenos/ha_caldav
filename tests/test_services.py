@@ -428,6 +428,25 @@ async def test_export_returns_the_document(hass: HomeAssistant) -> None:
     assert export.call_args.args[1] == "uid-1"
 
 
+async def test_a_uid_a_template_rendered_empty_exports_the_whole_calendar(
+    hass: HomeAssistant,
+) -> None:
+    await _setup(hass, [_calendar("Personal")])
+
+    with patch(
+        "custom_components.ha_caldav.services.export_ics", return_value=ICS
+    ) as export:
+        await hass.services.async_call(
+            DOMAIN,
+            "export_ics",
+            {"entity_id": "calendar.personal", "uid": ""},
+            blocking=True,
+            return_response=True,
+        )
+
+    assert export.call_args.args[1] is None
+
+
 async def test_import_forwards_the_document(hass: HomeAssistant) -> None:
     await _setup(hass)
 

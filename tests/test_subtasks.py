@@ -452,6 +452,20 @@ def test_a_move_that_cannot_write_every_copy_takes_them_all_back() -> None:
     assert set(source.held()) == {"shop", "milk"}
 
 
+def test_a_copy_that_cannot_write_every_item_takes_them_back_quietly() -> None:
+    source, target = _two_lists(_task("shop"), _under("milk", "shop"))
+    source.client.fail_from = 1
+
+    with pytest.raises(PutError):
+        move_todo(source, target, "shop", keep_original=True)
+
+    assert target.held() == {}
+    assert source.client.delete_headers
+    assert {item.get("Schedule-Reply") for item in source.client.delete_headers} == {
+        "F"
+    }
+
+
 def test_moving_an_item_that_is_gone_is_reported() -> None:
     source, target = _two_lists(_task("shop"))
 

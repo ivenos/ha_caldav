@@ -2,7 +2,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "CalDAV-Konto",
+        "title": "Konto für CalDAV Complete",
         "description": "Gib die URL des CalDAV-Servers und deine Zugangsdaten ein.",
         "data": {
           "url": "Server-URL",
@@ -32,7 +32,7 @@
         }
       },
       "reconfigure": {
-        "title": "CalDAV-Verbindung ändern",
+        "title": "Verbindung von CalDAV Complete ändern",
         "description": "Server-URL, Passwort oder TLS-Einstellungen anpassen. Das Konto selbst bleibt, wie es ist.",
         "data": {
           "url": "Server-URL",
@@ -62,7 +62,7 @@
         }
       },
       "reauth_confirm": {
-        "title": "Bei CalDAV neu anmelden",
+        "title": "Bei CalDAV Complete neu anmelden",
         "description": "Das Passwort für {username} wird nicht mehr akzeptiert. Gib das aktuelle ein.",
         "data": {
           "password": "Passwort"
@@ -89,7 +89,7 @@
   "options": {
     "step": {
       "init": {
-        "title": "CalDAV-Optionen",
+        "title": "Optionen für CalDAV Complete",
         "menu_options": {
           "account": "Einstellungen für das ganze Konto",
           "pick": "Einstellungen für einen einzelnen Kalender"
@@ -174,8 +174,14 @@
     "alarm_needs_date": {
       "message": "Eine Erinnerung braucht ein Start- oder Fälligkeitsdatum, von dem aus sie zählt."
     },
+    "alarm_split": {
+      "message": "In einer Serie mit Teilnehmern lassen sich Erinnerungen nur für eine einzelne Wiederholung oder ab der ersten Wiederholung ändern, nicht ab einer späteren."
+    },
     "ambiguous_calendar": {
       "message": "Dieses Konto hat mehrere Kalender namens {name}; benenne zuerst einen davon um."
+    },
+    "attendees_copied": {
+      "message": "Der Termin hat Teilnehmer und lässt sich nur in einen anderen Kalender dieses Kontos verschieben, nicht kopieren."
     },
     "bad_recurrence_id": {
       "message": "{value} ist weder ein Datum noch ein Zeitpunkt."
@@ -216,8 +222,17 @@
     "delegated_share": {
       "message": "{name} gehört einem anderen Konto; nur dessen Besitzer kann ihn teilen."
     },
+    "shared_calendar": {
+      "message": "{name} wurde mit diesem Konto geteilt; nur sein Besitzer kann ihn teilen."
+    },
     "invitation_copied": {
       "message": "Der Termin ist eine Einladung von jemand anderem und lässt sich nur verschieben, nicht kopieren."
+    },
+    "invitation_split": {
+      "message": "Der Termin ist eine Einladung von jemand anderem und lässt sich nur für eine einzelne Wiederholung oder ab der ersten Wiederholung ändern, nicht ab einer späteren."
+    },
+    "invitation_shortened": {
+      "message": "Der Termin ist eine Einladung von jemand anderem und lässt sich nur für eine einzelne Wiederholung oder ab der ersten Wiederholung löschen, nicht ab einer späteren."
     },
     "mixed_start_and_due": {
       "message": "Start ({start}) und Fälligkeit einer Aufgabe müssen von derselben Art sein: beide ein Tag oder beide ein Tag mit Uhrzeit."
@@ -275,6 +290,9 @@
     },
     "rrule_needs_date": {
       "message": "Eine wiederkehrende Aufgabe braucht ein Start- oder Fälligkeitsdatum."
+    },
+    "exclusion_rule_not_kept": {
+      "message": "Diese wiederkehrende Aufgabe hat eine Ausschlussregel aus einer anderen App, die Home Assistant beim Erledigen oder Ändern nicht erhalten kann. Erledige oder ändere sie in der App, in der sie angelegt wurde."
     },
     "rrule_too_dense": {
       "message": "Die Wiederholungsregel erzeugt zu viele Wiederholungen, um sie durchzugehen."
@@ -710,7 +728,7 @@
         },
         "keep_original": {
           "name": "Original behalten",
-          "description": "Kopieren statt verschieben, der Termin bleibt im Quellkalender. Von der Kopie erfährt niemand, und eine Einladung von jemand anderem lässt sich nur verschieben."
+          "description": "Kopieren statt verschieben, der Termin bleibt im Quellkalender. Von der Kopie erfährt niemand, und ein Termin mit Teilnehmern lässt sich nur verschieben."
         }
       }
     },
@@ -1086,7 +1104,7 @@
       "fields": {
         "user": {
           "name": "Benutzer",
-          "description": "Der Benutzername des Kontos, bei sabre/dav auch seine E-Mail-Adresse."
+          "description": "Der Benutzername des Kontos oder seine E-Mail-Adresse."
         },
         "access": {
           "name": "Zugriff",

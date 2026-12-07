@@ -2,7 +2,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "Compte CalDAV",
+        "title": "Compte CalDAV Complete",
         "description": "Saisissez l'URL du serveur CalDAV et les identifiants du compte.",
         "data": {
           "url": "URL du serveur",
@@ -32,7 +32,7 @@
         }
       },
       "reconfigure": {
-        "title": "Modifier la connexion CalDAV",
+        "title": "Modifier la connexion CalDAV Complete",
         "description": "Mettez à jour l'URL du serveur, le mot de passe ou les paramètres TLS. Le compte lui-même ne change pas.",
         "data": {
           "url": "URL du serveur",
@@ -62,7 +62,7 @@
         }
       },
       "reauth_confirm": {
-        "title": "Réauthentifier CalDAV",
+        "title": "Réauthentifier CalDAV Complete",
         "description": "Le mot de passe de {username} n'est plus accepté. Saisissez le mot de passe actuel.",
         "data": {
           "password": "Mot de passe"
@@ -89,7 +89,7 @@
   "options": {
     "step": {
       "init": {
-        "title": "Options CalDAV",
+        "title": "Options de CalDAV Complete",
         "menu_options": {
           "account": "Paramètres pour tout le compte",
           "pick": "Paramètres pour un seul calendrier"
@@ -174,8 +174,14 @@
     "alarm_needs_date": {
       "message": "Un rappel a besoin d'une date de début ou d'échéance à partir de laquelle compter."
     },
+    "alarm_split": {
+      "message": "Dans une série avec des participants, les rappels peuvent seulement être modifiés pour une occurrence ou à partir de la première occurrence, pas à partir d'une occurrence suivante."
+    },
     "ambiguous_calendar": {
       "message": "Ce compte a plusieurs calendriers nommés {name} ; renommez-en un d'abord."
+    },
+    "attendees_copied": {
+      "message": "L'événement a des participants, il peut seulement être déplacé vers un autre calendrier de ce compte, pas copié."
     },
     "bad_recurrence_id": {
       "message": "{value} n'est ni une date ni une date avec heure."
@@ -216,8 +222,17 @@
     "delegated_share": {
       "message": "{name} appartient à un autre compte, seul son propriétaire peut le partager."
     },
+    "shared_calendar": {
+      "message": "{name} a été partagé avec ce compte, seul son propriétaire peut le partager."
+    },
     "invitation_copied": {
       "message": "L'événement est une invitation de quelqu'un d'autre, il peut seulement être déplacé, pas copié."
+    },
+    "invitation_split": {
+      "message": "L'événement est une invitation de quelqu'un d'autre, il peut seulement être modifié pour une occurrence ou à partir de la première occurrence, pas à partir d'une occurrence suivante."
+    },
+    "invitation_shortened": {
+      "message": "L'événement est une invitation de quelqu'un d'autre, il peut seulement être supprimé pour une occurrence ou à partir de la première occurrence, pas à partir d'une occurrence suivante."
     },
     "mixed_start_and_due": {
       "message": "Le début ({start}) et l'échéance d'une tâche doivent être de même nature : tous deux un jour, ou tous deux un jour avec heure."
@@ -275,6 +290,9 @@
     },
     "rrule_needs_date": {
       "message": "Une tâche récurrente a besoin d'une date de début ou d'échéance."
+    },
+    "exclusion_rule_not_kept": {
+      "message": "Cette tâche récurrente a une règle d'exclusion d'une autre application que Home Assistant ne peut pas conserver si elle est terminée ou modifiée ici. Terminez-la ou modifiez-la dans l'application qui l'a créée."
     },
     "rrule_too_dense": {
       "message": "La règle de récurrence produit trop d'occurrences pour pouvoir toutes les parcourir."
@@ -710,7 +728,7 @@
         },
         "keep_original": {
           "name": "Conserver l'original",
-          "description": "Copier au lieu de déplacer, l'événement reste dans le calendrier source. Personne n'est prévenu de la copie, et une invitation de quelqu'un d'autre peut seulement être déplacée."
+          "description": "Copier au lieu de déplacer, l'événement reste dans le calendrier source. Personne n'est prévenu de la copie, et un événement avec des participants peut seulement être déplacé."
         }
       }
     },
@@ -1086,7 +1104,7 @@
       "fields": {
         "user": {
           "name": "Utilisateur",
-          "description": "Le nom d'utilisateur du compte, ou son adresse e-mail avec sabre/dav."
+          "description": "Le nom d'utilisateur du compte, ou son adresse e-mail."
         },
         "access": {
           "name": "Accès",

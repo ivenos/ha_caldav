@@ -2099,3 +2099,19 @@ async def test_an_end_the_frontend_wrote_is_read_as_utc(
         await entity.async_update_event("uid-1", {**_event_fields(), "rrule": rule})
 
     assert update.call_args.args[2]["rrule"] == stored
+
+
+async def test_only_an_edit_from_the_dialog_is_read_as_the_rule_editor_wrote_it(
+    hass: HomeAssistant,
+) -> None:
+    await _setup(hass, [_calendar("Personal")])
+    entity = _entity(hass, "calendar.personal")
+
+    with patch("custom_components.ha_caldav.calendar.update_event") as update:
+        await entity.async_update_event("uid-1", _event_fields())
+        await entity.async_update_full_event("uid-1", {"summary": "x"})
+
+    assert [call.kwargs["from_editor"] for call in update.call_args_list] == [
+        True,
+        False,
+    ]

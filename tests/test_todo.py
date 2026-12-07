@@ -673,7 +673,9 @@ async def test_an_update_right_after_another_merges_into_what_that_one_wrote(
         )
         return [item]
 
-    def update(calendar, uid, data, expected_etag=None, addresses=None):
+    def update(calendar, uid, data, expected_etag=None, addresses=None, as_shown=True):
+        if not as_shown:
+            data = {"summary": server["summary"], "due": server["due"], **data}
         server.update(
             summary=data["summary"], due=data.get("due"), version=server["version"] + 1
         )
@@ -712,7 +714,7 @@ async def test_two_quick_edits_of_one_item_do_not_conflict_with_each_other(
     entity.coordinator.todo_etags = {"uid-1": '"e1"'}
     expected: list = []
 
-    def update(calendar, uid, data, expected_etag=None, addresses=None):
+    def update(calendar, uid, data, expected_etag=None, addresses=None, as_shown=True):
         expected.append(expected_etag)
         time.sleep(0.05)
 
@@ -851,3 +853,87 @@ async def test_a_drag_lands_where_dropped_in_the_list_with_subtasks_under_parent
         "dishes",
         "laundry",
     ]
+
+
+async def _setup_slow_list(hass: HomeAssistant, todos: TodoList) -> None:
+    calendar = _calendar("Personal")
+    calendar.search.side_effect = todos.search
+    calendar.todo_by_uid.side_effect = todos.todo_by_uid
+    calendar.objects_by_sync_token.side_effect = Exception("no sync")
+    entry = MockConfigEntry(domain=DOMAIN, title="iven", data=ENTRY_DATA, unique_id="x")
+    entry.add_to_hass(hass)
+    with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
+        client.return_value.principal.return_value.calendars.return_value = [calendar]
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    put = todos.client.put
+
+    def slow_put(*args, **kwargs):
+        time.sleep(0.1)
+        return put(*args, **kwargs)
+
+    todos.client.put = slow_put
+
+
+async def _update_at_once(hass: HomeAssistant, *changes: dict) -> None:
+    await asyncio.gather(
+        *(
+            hass.services.async_call(
+                "todo",
+                "update_item",
+                {"entity_id": "todo.personal", **change},
+                blocking=True,
+            )
+            for change in changes
+        )
+    )
+
+
+async def test_an_item_not_listed_yet_clears_what_the_call_left_out(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("shop"))
+    await _setup_slow_list(hass, todos)
+    todos.client.stored[f"{todos.url}milk.ics"] = (
+        _task("milk", "DESCRIPTION:2 l"),
+        '"milk-1"',
+    )
+
+    await _entity(hass).async_update_todo_item(
+        TodoItem(uid="milk", summary="Oat milk", status=TodoItemStatus.NEEDS_ACTION)
+    )
+
+    assert "DESCRIPTION" not in todos.held()["milk"]
+
+
+async def test_a_rename_queued_behind_a_tick_off_keeps_what_the_tick_off_closed(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("shop"), _task("milk", "RELATED-TO:shop"))
+    await _setup_slow_list(hass, todos)
+
+    await _update_at_once(
+        hass,
+        {"item": "shop", "status": "completed"},
+        {"item": "milk", "rename": "Oat milk"},
+    )
+
+    assert str(todos.held()["milk"]["SUMMARY"]) == "Oat milk"
+    assert todos.statuses() == {"shop": "COMPLETED", "milk": "COMPLETED"}
+
+
+async def test_a_due_date_queued_behind_a_rename_keeps_the_new_name(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk"))
+    await _setup_slow_list(hass, todos)
+
+    await _update_at_once(
+        hass,
+        {"item": "milk", "rename": "Oat milk"},
+        {"item": "milk", "due_date": "2026-12-24"},
+    )
+
+    held = todos.held()["milk"]
+    assert str(held["SUMMARY"]) == "Oat milk"
+    assert held["DUE"].dt == date(2026, 12, 24)

@@ -64,7 +64,7 @@ _BY_RANGES = {
 }
 
 
-_TOO_DENSE = frozenset({"SECONDLY", "MINUTELY"})
+_MONTH_DAYS = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 _MAX_PER_DAY = 24
 
 
@@ -74,8 +74,6 @@ def check_expandable(recur: Any, dtstart: datetime | date) -> None:
     Each poll window is expanded in memory, a week of a minutely rule to 10,080.
     """
     freq = str((recur.get("FREQ") or [""])[0]).upper()
-    if freq in _TOO_DENSE:
-        raise Refused("rrule_too_dense")
     rule_from(recur, dtstart)
     if _per_day(recur, freq) > _MAX_PER_DAY:
         raise Refused("rrule_too_dense")
@@ -84,12 +82,18 @@ def check_expandable(recur: Any, dtstart: datetime | date) -> None:
 def _per_day(recur: Any, freq: str) -> int:
     """Return how many occurrences a rule can put on one day at most."""
 
-    def count(name: str) -> int:
-        return len(recur.get(name) or ()) or 1
+    def count(name: str, every: int = 1) -> int:
+        return len(recur.get(name) or ()) or every
 
+    interval = int((recur.get("INTERVAL") or [1])[0])
+    if freq == "SECONDLY":
+        return -(-86400 // interval)
+    if freq == "MINUTELY":
+        slots = count("BYHOUR", 24) * count("BYMINUTE", 60)
+        return min(-(-1440 // interval), slots) * count("BYSECOND")
     hours = count("BYHOUR")
     if freq == "HOURLY" and not recur.get("BYHOUR"):
-        hours = -(-24 // int((recur.get("INTERVAL") or [1])[0]))
+        hours = -(-24 // interval)
     return hours * count("BYMINUTE") * count("BYSECOND")
 
 
@@ -122,6 +126,10 @@ def _check_ranges(recur: Any) -> None:
         for value in recur.get(name) or ():
             if not low <= abs(int(value)) <= high:
                 raise Refused("invalid_rrule", reason=f"{name}={value}")
+    months = [abs(int(month)) for month in recur.get("BYMONTH") or ()]
+    days = [abs(int(day)) for day in recur.get("BYMONTHDAY") or ()]
+    if months and days and min(days) > max(_MONTH_DAYS[month - 1] for month in months):
+        raise Refused("invalid_rrule", reason=f"BYMONTHDAY={min(days)}")
 
 
 def _aligned(recur: Any, dtstart: datetime | date) -> str:
@@ -745,6 +753,22 @@ def mailto(address: str) -> str:
     if ":" in address or address.startswith("/"):
         return address
     return f"{_MAILTO}{address}" if "@" in address else address
+
+
+# Copies other clients keep beside a text: the HTML description of Outlook and
+# Thunderbird, RFC 9073's styled one, and Apple's map pin of the location.
+_COPIES = {
+    "DESCRIPTION": ("X-ALT-DESC", "STYLED-DESCRIPTION"),
+    "LOCATION": ("X-APPLE-STRUCTURED-LOCATION",),
+}
+
+
+def replace_text(component: Any, key: str, value: str | None) -> None:
+    """Overwrite a text property, dropping the copies of it that went stale."""
+    if str(component.get(key) or "") != (value or ""):
+        for copy in _COPIES.get(key.upper(), ()):
+            component.pop(copy, None)
+    replace(component, key, value)
 
 
 def replace(component: Any, key: str, value: Any) -> None:

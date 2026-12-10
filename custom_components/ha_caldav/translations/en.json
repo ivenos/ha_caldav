@@ -220,13 +220,13 @@
       "message": "{name} belongs to another account, so only its owner can delete it."
     },
     "delegated_share": {
-      "message": "{name} belongs to another account, so only its owner can share it."
+      "message": "{name} belongs to another account, so only its owner can change who it is shared with."
     },
     "shared_calendar": {
-      "message": "{name} was shared with this account, so only its owner can share it."
+      "message": "{name} was shared with this account, so only its owner can change who it is shared with."
     },
     "invitation_copied": {
-      "message": "The event is an invitation from someone else, so it can only be moved, not copied."
+      "message": "The event is an invitation from someone else, so it can only be moved to another calendar of this account, not copied."
     },
     "invitation_split": {
       "message": "The event is an invitation from someone else, so it can only be changed for one occurrence or from the first occurrence on, not from a later one."
@@ -359,6 +359,9 @@
     },
     "not_shared_with": {
       "message": "This calendar is not shared with {user}."
+    },
+    "sharee_unclear": {
+      "message": "The server cannot tell for sure which share belongs to {user}. Give the user as the list of shares names it."
     },
     "unknown_time_zone": {
       "message": "{time_zone} is not a time zone. Use a name such as America/New_York."

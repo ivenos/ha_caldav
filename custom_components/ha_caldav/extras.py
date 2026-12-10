@@ -756,18 +756,19 @@ def mailto(address: str) -> str:
 
 
 # Copies other clients keep beside a text: the HTML description of Outlook and
-# Thunderbird, RFC 9073's styled one, and Apple's map pin of the location.
+# Thunderbird, RFC 9073's styled one, and the map pin and GEO of the location.
 _COPIES = {
     "DESCRIPTION": ("X-ALT-DESC", "STYLED-DESCRIPTION"),
-    "LOCATION": ("X-APPLE-STRUCTURED-LOCATION",),
+    "LOCATION": ("X-APPLE-STRUCTURED-LOCATION", "GEO"),
 }
 
 
 def replace_text(component: Any, key: str, value: str | None) -> None:
     """Overwrite a text property, dropping the copies of it that went stale."""
-    if str(component.get(key) or "") != (value or ""):
-        for copy in _COPIES.get(key.upper(), ()):
-            component.pop(copy, None)
+    if str(component.get(key) or "") == (value or ""):
+        return
+    for copy in _COPIES.get(key.upper(), ()):
+        component.pop(copy, None)
     replace(component, key, value)
 
 

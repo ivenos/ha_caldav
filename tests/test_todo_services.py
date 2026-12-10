@@ -181,7 +181,8 @@ async def test_update_todo_finds_the_item_by_name_and_forwards_only_what_was_nam
 
     assert update.call_args.args[1] == "l1"
     assert update.call_args.args[2] == {"summary": "Washing"}
-    assert update.call_args.kwargs == {"as_shown": False, "addresses": []}
+    assert update.call_args.kwargs["as_shown"] is False
+    assert update.call_args.kwargs["addresses"] == []
 
 
 async def test_a_field_given_empty_is_cleared(hass: HomeAssistant) -> None:

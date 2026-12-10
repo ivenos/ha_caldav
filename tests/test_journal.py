@@ -104,6 +104,23 @@ def test_an_update_changes_what_it_names_and_keeps_the_rest() -> None:
     assert calendar.client.put_headers[-1]["If-Match"] == '"1"'
 
 
+def test_a_new_description_drops_the_html_copy_of_the_old_one() -> None:
+    calendar = dav_calendar()
+    _held(
+        calendar,
+        ENTRY.replace(
+            "DESCRIPTION:Rain\r\n",
+            "DESCRIPTION:Rain\r\nX-ALT-DESC;FMTTYPE=text/html:<p>Rain</p>\r\n",
+        ),
+    )
+
+    update_journal(calendar, "note-1", {"description": "Sun"})
+
+    entry = _journal(calendar.client.bodies[-1])
+    assert entry["DESCRIPTION"] == "Sun"
+    assert "X-ALT-DESC" not in entry
+
+
 def test_a_field_given_as_nothing_is_cleared() -> None:
     calendar = dav_calendar()
     _held(calendar)

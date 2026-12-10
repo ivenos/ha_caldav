@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from functools import partial
 from typing import Any
 
@@ -66,6 +67,7 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
             else TodoListEntityFeature(0)
         )
         self._attr_unique_id = todo_unique_id(entry.entry_id, managed.calendar.url)
+        self._moved_past: dict[str, tuple[int, tuple[date | datetime | None, ...]]] = {}
 
     @property
     def todo_items(self) -> list[TodoItem] | None:
@@ -75,6 +77,11 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
     @property
     def _own_address(self) -> str | None:
         return self.addresses[0] if self.addresses else None
+
+    def _listing(self) -> tuple[int, dict[str, TodoItem]]:
+        if (data := self.coordinator.data) is None:
+            return 0, {}
+        return data.todos_epoch, {each.uid: each for each in data.todos if each.uid}
 
     def every_etag(self) -> tuple[str, tuple[str, ...]]:
         """Return what a write that reaches subtasks and parents makes stale."""
@@ -117,6 +124,7 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
         held = next(
             (each for each in self.todo_items or [] if each.uid == item.uid), None
         )
+        listing = self._listing()
         if held is not None:
             before = _item_data(held)
             data = {
@@ -124,14 +132,15 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
                 for key in dict.fromkeys([*data, *before])
                 if data.get(key) != before.get(key)
             }
+            if not data:
+                return
         await self.async_write(
-            lambda: update_todo(
-                self.calendar,
+            lambda: self._update(
                 item.uid,
                 data,
+                listing,
                 self.coordinator.todo_etags.get(item.uid or ""),
                 as_shown=held is None,
-                addresses=self.addresses,
             ),
             "update",
             forget=self.every_etag(),
@@ -142,19 +151,59 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
 
         Only an edit of what the list showed is held to the version last read.
         """
+        listing = self._listing()
         await self.async_write(
-            lambda: update_todo(
-                self.calendar,
-                uid,
-                data,
-                None,
-                self._own_address,
-                as_shown=False,
-                addresses=self.addresses,
-            ),
+            lambda: self._update(uid, data, listing, None, self._own_address),
             "update",
             forget=self.every_etag(),
         )
+
+    def _update(
+        self,
+        uid: str,
+        data: dict[str, Any],
+        listing: tuple[int, dict[str, TodoItem]],
+        expected_etag: str | None,
+        own_address: str | None = None,
+        as_shown: bool = False,
+    ) -> None:
+        """Run update_todo under the write lock, from the listing the caller saw.
+
+        A tick from a listing read before a write moved on the occurrence it
+        shows would otherwise complete the next one too.
+        """
+        epoch, seen = listing
+        listed = self._listing()[1]
+        spared = {
+            each
+            for each, (written, past) in self._moved_past.items()
+            if (shown := seen.get(each)) is not None
+            and epoch <= written
+            and shown.due in past
+        }
+        moved: set[str] = set()
+        try:
+            update_todo(
+                self.calendar,
+                uid,
+                data,
+                expected_etag,
+                own_address=own_address,
+                as_shown=as_shown,
+                addresses=self.addresses,
+                spared=spared,
+                moved_on=moved,
+            )
+        finally:
+            for each in moved:
+                self._moved_past[each] = (
+                    self.coordinator.epoch,
+                    tuple(
+                        item.due
+                        for item in (listed.get(each), seen.get(each))
+                        if item is not None
+                    ),
+                )
 
     async def async_delete_todo_items(self, uids: list[str]) -> None:
         """Delete items from the list, their subtasks with them."""

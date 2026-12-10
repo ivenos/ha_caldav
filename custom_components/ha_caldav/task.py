@@ -308,8 +308,12 @@ def _retype_dates(vtodo: Any, old: Any, anchor: date) -> None:
             if timed and not isinstance(value, datetime):
                 value = datetime.combine(value, anchor.time(), tzinfo=anchor.tzinfo)
             elif not timed and isinstance(value, datetime):
-                if old.tzinfo is not None and value.tzinfo is not None:
-                    value = value.astimezone(old.tzinfo)
+                if value.tzinfo is not None:
+                    value = (
+                        value.astimezone(old.tzinfo)
+                        if old.tzinfo is not None
+                        else dt_util.as_local(value)
+                    )
                 value = value.date()
             retyped.append(value)
         vtodo.pop(key)

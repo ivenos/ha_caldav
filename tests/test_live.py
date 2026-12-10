@@ -731,6 +731,25 @@ def test_completing_a_todo_onto_an_added_date_keeps_the_weekday_of_its_rule(
     ]
 
 
+def test_a_date_added_between_the_days_of_an_interval_is_ticked_off_in_turn(
+    calendar,
+) -> None:
+    calendar.save_todo(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//test//EN\r\n"
+        "BEGIN:VTODO\r\nUID:rt-between\r\nDTSTAMP:20260101T000000Z\r\n"
+        "DUE;VALUE=DATE:20260706\r\nRRULE:FREQ=DAILY;INTERVAL=2\r\n"
+        "RDATE;VALUE=DATE:20260707\r\nSUMMARY:Plants\r\nEND:VTODO\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    dues = [stored_todos(calendar)["Plants"]["due"]]
+    for _ in range(3):
+        update_todo(calendar, "rt-between", {"status": "COMPLETED"}, as_shown=False)
+        dues.append(stored_todos(calendar)["Plants"]["due"])
+    delete_todos(calendar, ["rt-between"], {})
+
+    assert dues == ["2026-07-06", "2026-07-07", "2026-07-08", "2026-07-10"]
+
+
 def test_a_todo_without_a_title_or_a_status_reads_back(calendar) -> None:
     from homeassistant.components.todo import TodoItemStatus
 
@@ -1346,6 +1365,200 @@ def test_a_series_is_split_at_a_date_added_by_hand(calendar) -> None:
     assert len(calendar.events()) == 3
 
 
+FIRST_MOVED = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Mozilla.org/NONSGML Mozilla Calendar V1.1//EN
+BEGIN:VEVENT
+UID:live-first-moved
+DTSTAMP:20260101T000000Z
+DTSTART;TZID=Europe/Berlin:20260706T090000
+DTEND;TZID=Europe/Berlin:20260706T100000
+RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4
+SUMMARY:Standup
+END:VEVENT
+BEGIN:VEVENT
+UID:live-first-moved
+DTSTAMP:20260101T000000Z
+RECURRENCE-ID;TZID=Europe/Berlin:20260706T090000
+DTSTART;TZID=Europe/Berlin:20260707T090000
+DTEND;TZID=Europe/Berlin:20260707T100000
+SUMMARY:Standup
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+def test_a_new_time_from_a_first_occurrence_moved_to_another_day_keeps_the_weekday(
+    calendar,
+) -> None:
+    from zoneinfo import ZoneInfo
+
+    from custom_components.ha_caldav.api import import_ics
+
+    import_ics(calendar, FIRST_MOVED)
+    start = datetime(2026, 7, 7, 10, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+
+    update_event(
+        calendar,
+        "live-first-moved",
+        {
+            "summary": "Standup",
+            "dtstart": start,
+            "dtend": start.replace(hour=11),
+            "description": None,
+            "location": None,
+            "rrule": "FREQ=WEEKLY;COUNT=4;BYDAY=TU",
+        },
+        recurrence_id="2026-07-06 09:00:00+02:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert starts(calendar) == [
+        datetime(2026, 7, day, 8, 0, tzinfo=UTC) for day in (7, 13, 20, 27)
+    ]
+    assert len(calendar.events()) == 1
+
+
+def test_another_day_picked_from_a_first_occurrence_moved_off_its_day_is_the_series_day(
+    calendar,
+) -> None:
+    from zoneinfo import ZoneInfo
+
+    from custom_components.ha_caldav.api import import_ics
+
+    import_ics(calendar, FIRST_MOVED)
+    start = datetime(2026, 7, 8, 10, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+
+    update_event(
+        calendar,
+        "live-first-moved",
+        {
+            "summary": "Standup",
+            "dtstart": start,
+            "dtend": start.replace(hour=11),
+            "description": None,
+            "location": None,
+            "rrule": "FREQ=WEEKLY;COUNT=4;BYDAY=WE",
+        },
+        recurrence_id="2026-07-06 09:00:00+02:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert starts(calendar) == [
+        datetime(2026, 7, day, 8, 0, tzinfo=UTC) for day in (8, 15, 22, 29)
+    ]
+    assert len(calendar.events()) == 1
+
+
+def test_an_edit_from_the_first_occurrence_left_keeps_the_series_whole(
+    calendar,
+) -> None:
+    uid = series(calendar)
+    delete_event(calendar, uid, "2026-07-06 09:00:00+00:00")
+
+    update_event(
+        calendar,
+        uid,
+        {
+            "summary": "Later",
+            "dtstart": datetime(2026, 7, 13, 10, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 13, 11, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=4",
+        },
+        recurrence_id="2026-07-13 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert summaries(calendar) == {
+        datetime(2026, 7, day, 10, 0, tzinfo=UTC): "Later" for day in (13, 20, 27)
+    }
+    assert [str(e.icalendar_component["UID"]) for e in calendar.events()] == [uid]
+
+    delete_event(calendar, uid, "2026-07-13 10:00:00+00:00", this_and_future=True)
+
+    assert calendar.events() == []
+
+
+def test_a_new_rule_from_an_added_first_date_left_keeps_the_series_whole(
+    calendar,
+) -> None:
+    from custom_components.ha_caldav.api import import_ics
+
+    import_ics(calendar, DATED)
+    delete_event(calendar, "live-dated", "2026-07-06 09:00:00+00:00")
+
+    update_event(
+        calendar,
+        "live-dated",
+        {
+            "summary": "Daily",
+            "dtstart": datetime(2026, 7, 9, 9, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 9, 10, 0, tzinfo=UTC),
+            "rrule": "FREQ=DAILY;COUNT=3",
+        },
+        recurrence_id="2026-07-09 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert summaries(calendar) == {
+        datetime(2026, 7, day, 9, 0, tzinfo=UTC): "Daily" for day in (9, 10, 11)
+    }
+    assert [str(e.icalendar_component["UID"]) for e in calendar.events()] == [
+        "live-dated"
+    ]
+
+
+TEXTS_WITH_COPIES = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Apple Inc.//macOS 15.0//EN
+BEGIN:VEVENT
+UID:live-texts
+DTSTAMP:20260101T000000Z
+DTSTART:20260706T090000Z
+DTEND:20260706T100000Z
+SUMMARY:Lunch
+DESCRIPTION;LANGUAGE=de:Mittagessen
+LOCATION;ALTREP="https://example.com/room":Main St 1
+GEO:52.520008;13.404954
+X-ALT-DESC;FMTTYPE=text/html:<p>Mittagessen</p>
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+def test_a_rename_keeps_the_texts_and_a_new_location_drops_its_position(
+    calendar,
+) -> None:
+    from custom_components.ha_caldav.api import import_ics
+
+    import_ics(calendar, TEXTS_WITH_COPIES)
+    held = calendar.events()[0].icalendar_component
+    shown = {
+        "summary": "Lunch later",
+        "dtstart": datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+        "dtend": datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
+        "description": "Mittagessen",
+        "location": "Main St 1",
+    }
+
+    update_event(calendar, "live-texts", shown, from_editor=True)
+    renamed = calendar.events()[0].icalendar_component
+    update_event(
+        calendar, "live-texts", {**shown, "location": "Other St 9"}, from_editor=True
+    )
+    moved = calendar.events()[0].icalendar_component
+
+    for key in ("DESCRIPTION", "LOCATION"):
+        assert renamed[key].params == held[key].params
+    assert "GEO" in renamed
+    assert "GEO" not in moved
+    assert "X-ALT-DESC" in moved
+
+
 def test_one_occurrence_of_an_invitation_is_answered_alone(calendar) -> None:
     from custom_components.ha_caldav.recurrence import respond_to_invitation
 
@@ -1775,6 +1988,32 @@ def test_sharing_again_by_email_with_the_same_access_is_no_error(calendar) -> No
         assert share["access"] == "read"
     finally:
         unshare_calendar(calendar, OTHER)
+
+
+def test_a_share_made_by_name_is_changed_and_taken_back_by_email(calendar) -> None:
+    from custom_components.ha_caldav.capability import fetch_address_set
+    from custom_components.ha_caldav.sharing import (
+        read_shares,
+        share_calendar,
+        unshare_calendar,
+    )
+
+    other = _shared_with_other(calendar, write=False)
+    emails = [
+        address
+        for address in fetch_address_set(other)
+        if address.lower().startswith("mailto:")
+    ]
+    if not emails:
+        unshare_calendar(calendar, OTHER)
+        missing("email", "second account has no email address")
+
+    share_calendar(calendar, emails[0], write=True)
+    [share] = read_shares(calendar)
+    assert share["access"] == "read_write"
+    unshare_calendar(calendar, emails[0].removeprefix("mailto:"))
+
+    assert read_shares(calendar) == []
 
 
 def _invitee(calendar) -> tuple[list[str], str, object, list[str], str]:

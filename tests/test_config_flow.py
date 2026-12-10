@@ -21,6 +21,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, section
+from homeassistant.helpers import entity_registry as er
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 import urllib3
@@ -445,7 +446,10 @@ async def test_reconfigure_moves_the_account_to_a_new_url(
 
 
 async def _reconfigure_onto(
-    hass: HomeAssistant, options: dict, listing: tuple | None
+    hass: HomeAssistant,
+    options: dict,
+    listing: tuple | None,
+    noted: dict[str, list[str]] | None = None,
 ) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -454,6 +458,14 @@ async def _reconfigure_onto(
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
     )
     entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    for key, copies in (noted or {}).items():
+        record = registry.async_get_or_create(
+            "todo", DOMAIN, f"{entry.entry_id}-{key}-todo", config_entry=entry
+        )
+        registry.async_update_entity_options(
+            record.entity_id, f"{DOMAIN}.private", {"copies": copies}
+        )
     result = await entry.start_reconfigure_flow(hass)
     with (
         patch("custom_components.ha_caldav.config_flow.caldav.DAVClient"),
@@ -557,6 +569,47 @@ async def test_reconfigure_keeps_the_options_of_a_share_listed_through_its_origi
     )
 
     assert entry.options == options
+
+
+async def test_reconfigure_keeps_the_options_of_a_calendar_setup_moves_onto_its_copy(
+    hass: HomeAssistant,
+) -> None:
+    theirs, share = "/dav/boss/team", "/dav/iven/team_shared_by_boss"
+    options = {
+        CONF_CALENDARS: [theirs],
+        CONF_CALENDAR_OPTIONS: {theirs: {CONF_READ_ONLY: True}},
+    }
+
+    entry = await _reconfigure_onto(
+        hass,
+        options,
+        ([_on_new_server(share, "Team")], []),
+        {theirs: [share]},
+    )
+
+    assert entry.options == options
+
+
+async def test_reconfigure_drops_a_calendar_gone_along_with_its_copy(
+    hass: HomeAssistant,
+) -> None:
+    theirs, share = "/dav/boss/team", "/dav/iven/team_shared_by_boss"
+    options = {
+        CONF_CALENDARS: ["/dav/iven/personal", theirs],
+        CONF_CALENDAR_OPTIONS: {theirs: {CONF_READ_ONLY: True}},
+    }
+
+    entry = await _reconfigure_onto(
+        hass,
+        options,
+        ([_on_new_server("/dav/iven/personal")], []),
+        {theirs: [share]},
+    )
+
+    assert entry.options == {
+        CONF_CALENDARS: ["/dav/iven/personal"],
+        CONF_CALENDAR_OPTIONS: {},
+    }
 
 
 async def test_reconfigure_keeps_the_options_when_the_server_cannot_tell_its_calendars(

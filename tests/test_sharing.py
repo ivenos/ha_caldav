@@ -1,3 +1,4 @@
+import re
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -444,3 +445,248 @@ def test_a_share_made_by_email_address_is_taken_back_by_it() -> None:
     unshare_calendar(calendar, "ann@example.com")
 
     assert calendar.sharees == {}
+
+
+def test_nextcloud_finds_a_share_again_by_a_user_given_as_a_mailto_address() -> None:
+    calendar = SharedCalendar("oc")
+    share_calendar(calendar, "ann", write=False)
+
+    share_calendar(calendar, "mailto:ann@example.com", write=False)
+
+    assert calendar.sharees == {"principal:principals/users/ann": "read"}
+
+
+def test_nextcloud_is_sent_a_mailto_address_as_the_email_address_it_resolves() -> None:
+    calendar = SharedCalendar("oc")
+    share_calendar(calendar, "ann", write=False)
+
+    share_calendar(calendar, "mailto:ann@example.com", write=True)
+    assert calendar.sharees == {"principal:principals/users/ann": "read-write"}
+
+    unshare_calendar(calendar, "mailto:ann@example.com")
+    assert calendar.sharees == {}
+
+
+SABRE = "{http://sabredav.org/ns}"
+
+
+class Sabre(SharedCalendar):
+    """sabre/dav with email addresses on its accounts: it keeps one share per
+    account, answers 500 to another address of one, finds a principal by SQL
+    LIKE on its email address without showing the address, and finds none by
+    the full path it lists a principal under."""
+
+    def __init__(self, emails: dict[str, str] | None = None, **kwargs) -> None:
+        super().__init__("dav", **kwargs)
+        self.emails = {"ann@example.com": "ann"} if emails is None else emails
+        self.unresolved: dict[str, str] = {}
+
+    def _account(self, href: str) -> str | None:
+        if href.lower().startswith("mailto:"):
+            address = href.split(":", 1)[1].lower()
+            return next(
+                (user for held, user in self.emails.items() if held.lower() == address),
+                None,
+            )
+        name = href.rstrip("/").rsplit("/", 1)[-1]
+        return name if name in self.known else None
+
+    def _knows(self, href: str) -> bool:
+        return self._account(href) is not None
+
+    def _list(self, invite) -> None:
+        for href, access in self.unresolved.items():
+            sharee = etree.SubElement(invite, f"{D}sharee")
+            etree.SubElement(sharee, f"{D}href").text = href
+            etree.SubElement(
+                etree.SubElement(sharee, f"{D}share-access"), f"{D}{access}"
+            )
+            etree.SubElement(sharee, f"{D}invite-invalid")
+        super()._list(invite)
+
+    def request(self, url, method, body, headers):
+        sharee = etree.XML(body)[0]
+        href = sharee.findtext(f"{D}href")
+        granted = etree.QName(sharee.find(f"{D}share-access")[0]).localname
+        if href.startswith("/"):
+            self.posts.append((headers["Content-Type"], body))
+            if granted == "no-access":
+                self.unresolved.pop(href, None)
+            else:
+                self.unresolved[href] = granted
+            return SimpleNamespace(status=200, reason="", raw="")
+        href = f"/dav.php/{href}" if href.startswith("principals/") else href
+        account = self._account(href)
+        if (
+            granted != "no-access"
+            and href not in self.sharees
+            and account is not None
+            and any(self._account(held) == account for held in self.sharees)
+        ):
+            self.posts.append((headers["Content-Type"], body))
+            return SimpleNamespace(status=500, reason="Internal Server Error", raw="")
+        return super().request(url, method, body, headers)
+
+    def report(self, url, body, depth=0):
+        query = etree.XML(body)
+        root = etree.Element(f"{D}multistatus")
+        if query.find(f"{D}property-search/{D}prop/{SABRE}email-address") is None:
+            return SimpleNamespace(status=207, tree=root)
+        searched = query.findtext(f"{D}property-search/{D}match")
+        pattern = re.escape(searched).replace("_", ".").replace("%", ".*")
+        like = re.compile(f".*{pattern}.*", re.I)
+        for address, user in self.emails.items():
+            if not like.fullmatch(address):
+                continue
+            response = etree.SubElement(root, f"{D}response")
+            etree.SubElement(response, f"{D}href").text = f"/dav.php/principals/{user}/"
+            propstat = etree.SubElement(response, f"{D}propstat")
+            etree.SubElement(
+                etree.SubElement(propstat, f"{D}prop"), f"{SABRE}email-address"
+            )
+            etree.SubElement(propstat, f"{D}status").text = "HTTP/1.1 403 Forbidden"
+        return SimpleNamespace(status=207, tree=root)
+
+
+def test_sabre_changes_the_access_of_a_share_by_the_accounts_email_address() -> None:
+    calendar = Sabre()
+    share_calendar(calendar, "ann", write=False)
+
+    share_calendar(calendar, "ann@example.com", write=True)
+
+    assert calendar.sharees == {"/dav.php/principals/ann": "read-write"}
+    assert calendar.unresolved == {}
+
+
+def test_sabre_shares_again_by_email_address_with_the_same_access() -> None:
+    calendar = Sabre()
+    share_calendar(calendar, "ann", write=False)
+
+    share_calendar(calendar, "ann@example.com", write=False)
+
+    assert calendar.sharees == {"/dav.php/principals/ann": "read"}
+    assert calendar.unresolved == {}
+
+
+def test_sabre_changes_a_share_by_an_email_address_with_a_like_wildcard_in_it() -> None:
+    calendar = Sabre({"john_doe@example.com": "jd"}, known=("jd",))
+    share_calendar(calendar, "jd", write=False)
+
+    share_calendar(calendar, "john_doe@example.com", write=True)
+
+    assert calendar.sharees == {"/dav.php/principals/jd": "read-write"}
+
+
+def test_sabre_shares_again_by_name_an_account_shared_by_email_address() -> None:
+    calendar = Sabre()
+    share_calendar(calendar, "ann@example.com", write=True)
+
+    share_calendar(calendar, "ann", write=False)
+
+    assert calendar.sharees == {"mailto:ann@example.com": "read"}
+
+
+def test_sabre_changes_a_share_by_its_email_address_in_another_case() -> None:
+    calendar = Sabre({"Ann@Example.com": "ann"})
+    share_calendar(calendar, "Ann@Example.com", write=False)
+
+    share_calendar(calendar, "ann@example.com", write=True)
+
+    assert calendar.sharees == {"mailto:Ann@Example.com": "read-write"}
+
+
+@pytest.mark.parametrize(
+    ("shared", "named"),
+    [
+        ("ann", "ann@example.com"),
+        ("ann", "mailto:ann@example.com"),
+        ("ann@example.com", "ann"),
+    ],
+)
+def test_sabre_stops_sharing_by_the_other_name_of_the_account(
+    shared: str, named: str
+) -> None:
+    calendar = Sabre()
+    share_calendar(calendar, shared, write=False)
+
+    unshare_calendar(calendar, named)
+
+    assert calendar.sharees == {}
+
+
+def test_sabre_tells_an_address_from_a_longer_one_that_contains_it() -> None:
+    calendar = Sabre(
+        {"ann@example.com": "ann", "joann@example.com": "joann"}, known=("ann", "joann")
+    )
+    share_calendar(calendar, "ann", write=False)
+
+    share_calendar(calendar, "ann@example.com", write=True)
+    unshare_calendar(calendar, "ann@example.com")
+
+    assert calendar.sharees == {}
+
+
+@pytest.mark.parametrize(
+    ("held", "named"),
+    [("joann@example.com", "ann@example.com"), ("ann@example.com", "ann@example.co")],
+    ids=["a_longer_one_ends_with_it", "a_longer_one_starts_with_it"],
+)
+def test_sabre_does_not_stop_sharing_by_an_address_no_account_holds(
+    held: str, named: str
+) -> None:
+    calendar = Sabre({held: "other"}, known=("other",))
+    share_calendar(calendar, "other", write=False)
+
+    with pytest.raises(Refused, match="not_shared_with"):
+        unshare_calendar(calendar, named)
+
+    assert calendar.sharees == {"/dav.php/principals/other": "read"}
+
+
+@pytest.mark.parametrize("named", ["john_doe@example.com", "john%doe@example.com"])
+def test_sabre_does_not_stop_sharing_by_an_address_that_matches_only_as_a_pattern(
+    named: str,
+) -> None:
+    calendar = Sabre({"john.doe@example.com": "jd"}, known=("jd",))
+    share_calendar(calendar, "jd", write=False)
+
+    with pytest.raises(Refused, match="sharee_unclear"):
+        unshare_calendar(calendar, named)
+
+    assert calendar.sharees == {"/dav.php/principals/jd": "read"}
+
+
+@pytest.mark.parametrize("shared", ["ann", "ann@example.com"])
+def test_sabre_refuses_an_address_that_more_than_one_account_holds(
+    shared: str,
+) -> None:
+    calendar = Sabre(
+        {"ann@example.com": "ann", "ANN@example.com": "ann2"}, known=("ann", "ann2")
+    )
+    share_calendar(calendar, shared, write=False)
+    other = "ann" if "@" in shared else "ann@example.com"
+
+    with pytest.raises(Refused, match="sharee_unclear"):
+        share_calendar(calendar, other, write=True)
+    with pytest.raises(Refused, match="sharee_unclear"):
+        unshare_calendar(calendar, other)
+
+    assert list(calendar.sharees.values()) == ["read"]
+
+
+def test_sabre_takes_no_address_for_the_account_whose_address_contains_it() -> None:
+    calendar = Sabre({"joann@example.com": "joann"}, known=("joann",))
+    share_calendar(calendar, "joann", write=False)
+
+    with pytest.raises(Refused, match="sharee_not_found"):
+        share_calendar(calendar, "ann@example.com", write=True)
+
+    assert calendar.sharees == {"/dav.php/principals/joann": "read"}
+
+
+def test_sabre_still_reports_a_failure_no_other_address_explains() -> None:
+    calendar = Sabre()
+    calendar.status = 403
+
+    with pytest.raises(PutError):
+        share_calendar(calendar, "ann@example.com", write=False)

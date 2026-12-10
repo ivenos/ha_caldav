@@ -8,14 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- An event with attendees can no longer be copied, and one you organize can only be moved to another calendar of the same account.
+- An event with attendees, including an invitation from someone else, can no longer be copied and can only be moved to another calendar of the same account.
 - An invitation from someone else can be changed or deleted for the whole series or one occurrence, but no longer from a later occurrence on.
 - Changing only the reminders of a series with attendees from a later occurrence on is refused, as the attendees would later get those occurrences twice.
 - The setup and options dialogs say CalDAV Complete, so they're told apart from the built-in CalDAV integration.
 
 ### Fixed
 
-- A calendar you can reach more than once, such as one shared with you by someone who delegated their calendars to you, is listed once and its reminders fire once.
+- A calendar you can reach more than once, such as one shared with you by someone who delegated their calendars to you, is listed once, keeps its entities when one of the ways to it is taken back, and its reminders fire once.
 - After the connection is changed to a server with other calendar paths, the account no longer keeps the selection and settings of calendars that are gone.
 - Sharing or unsharing a calendar someone else shared with you gives a clear message instead of a server error.
 - On Nextcloud, sharing a calendar again by email with the same access no longer says the account is unknown.
@@ -24,9 +24,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Calendars that can't report what changed, such as Deck boards in Nextcloud, no longer cause an error in the server log on every poll (#97).
 - Moving a repeating event in the Home Assistant dialog keeps the parts of its rule the dialog can't show, such as every weekday.
 - Moving a repeating event of another time zone in the Home Assistant dialog keeps its weekday.
-- Other apps no longer show the old description or map pin after the description or location is changed in Home Assistant.
+- Other apps no longer show the old description, map pin or coordinates after the description or location is changed in Home Assistant.
+- Changing an event in Home Assistant keeps the language and links other apps stored with a description or location that wasn't changed.
+- Changing the description of a journal entry no longer leaves the old formatted description of other apps behind.
+- Changing the time of a repeating event in the Home Assistant dialog from an occurrence another app moved to another day keeps the series on its own weekday instead of moving it there, picking another day moves the series to the day picked, and neither shows that occurrence twice.
+- Moving a repeating event that another app set to several days of the month, such as the 7th and the 21st, by a day in the Home Assistant dialog is refused instead of dropping all but one of the days.
+- When the first date of a repeating event was canceled, changing or deleting it from the first date left applies to the whole series, so an invitation from someone else can be changed or deleted and renaming one you organize keeps the attendees' answers.
 - A repeating to-do with a day excluded or added by another app no longer skips an occurrence when ticked off, and can be renamed again.
 - Two changes to to-dos sent at the same time, such as ticking off a parent while renaming a subtask, no longer undo each other.
+- Ticking off a repeating to-do twice at once, in the list or by action, or together with its parent, no longer completes two occurrences.
+- A date another app added between the days of a repeating to-do with an interval is shown and ticked off in turn, instead of being skipped and dropped.
+- A repeating to-do whose first date is excluded shows the next date another app added in UTC at its own time, and keeps that time when it's changed.
+- `todo.update_item` with nothing to change no longer writes the to-do to the server.
 - Switching a repeating to-do between all-day and timed keeps the days excluded from it.
 - A repeating to-do whose exclusion rule has a count skips only those days after it's ticked off.
 - Completing or changing a repeating to-do whose exclusion rule from another app would then skip other days is refused instead of saving the wrong days.
@@ -37,6 +46,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - On SOGo, a calendar delegated to you keeps its entities when the server once fails to list the delegations at startup.
 - A to-do copy that fails part way is taken back without notifying the attendees.
 - `export_ics` with a `uid` that a template left empty exports the whole calendar.
+- `create_event` and `update_event` read a `time_zone` that a template left empty as left out.
+- `delete_calendar` finds a calendar by a name with spaces around it.
+- On Baikal, a calendar can be shared again and unshared under the other name of an account, its user name or its email address, without a server error.
+- On Nextcloud, sharing or unsharing with a user given as a `mailto:` address no longer does nothing.
 
 ### Added
 

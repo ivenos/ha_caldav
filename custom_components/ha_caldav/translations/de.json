@@ -220,13 +220,13 @@
       "message": "{name} gehört einem anderen Konto; nur dessen Besitzer kann ihn löschen."
     },
     "delegated_share": {
-      "message": "{name} gehört einem anderen Konto; nur dessen Besitzer kann ihn teilen."
+      "message": "{name} gehört einem anderen Konto; nur dessen Besitzer kann ändern, für wen er freigegeben ist."
     },
     "shared_calendar": {
-      "message": "{name} wurde mit diesem Konto geteilt; nur sein Besitzer kann ihn teilen."
+      "message": "{name} wurde für dieses Konto freigegeben; nur sein Besitzer kann ändern, für wen er freigegeben ist."
     },
     "invitation_copied": {
-      "message": "Der Termin ist eine Einladung von jemand anderem und lässt sich nur verschieben, nicht kopieren."
+      "message": "Der Termin ist eine Einladung von jemand anderem und lässt sich nur in einen anderen Kalender dieses Kontos verschieben, nicht kopieren."
     },
     "invitation_split": {
       "message": "Der Termin ist eine Einladung von jemand anderem und lässt sich nur für eine einzelne Wiederholung oder ab der ersten Wiederholung ändern, nicht ab einer späteren."
@@ -359,6 +359,9 @@
     },
     "not_shared_with": {
       "message": "Dieser Kalender ist nicht für {user} freigegeben."
+    },
+    "sharee_unclear": {
+      "message": "Der Server kann nicht sicher sagen, welche Freigabe zu {user} gehört. Gib den Benutzer so an, wie ihn die Liste der Freigaben nennt."
     },
     "unknown_time_zone": {
       "message": "{time_zone} ist keine Zeitzone. Verwende einen Namen wie America/New_York."

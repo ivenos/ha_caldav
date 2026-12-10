@@ -61,7 +61,7 @@ Setup asks for the server URL, username and password, and whether to verify the 
 
 The last four options can also be set per calendar, only Read-only for a to-do list or journal without events. Changing the connection drops the calendars the server doesn't have from the selection and the per-calendar settings. A selection with none left includes all calendars again.
 
-Renaming a calendar or to-do list in Home Assistant renames it on the server, and its other entities follow. A rename made while the account isn't loaded reaches the server once it is. A read-only calendar keeps its name there.
+Renaming a calendar or to-do list in Home Assistant renames it on the server, and its other entities follow. A rename made while the account isn't loaded reaches the server once it is. If the account then reaches the calendar another way, such as a share instead of a delegation, the name stays in Home Assistant. A read-only calendar keeps its name there.
 
 The calendar entity shows the upcoming event with its `url`, `status`, `transparency`, `classification`, `priority`, `categories`, `attendees`, `organizer`, `alarms` and `attachments` as attributes.
 
@@ -87,7 +87,7 @@ Called as `ha_caldav.<action>` on a calendar or to-do list, `create_calendar` an
 
 An alarm of an event in the next 35 days, or in the days ahead if that is longer, or of an open to-do fires the event `ha_caldav_reminder` with `entity_id`, `uid`, `summary`, `description`, `start` and the `alarm`, plus `recurrence_id`, `location` and `end` for an event or `due` for a to-do. Each calendar with events or to-dos also gets a reminder entity named after it, which gets the same fields except `entity_id`, with the event type `event` or `todo`, and can be picked as a trigger in the automation editor. Completing, canceling or deleting a to-do does the same to its subtasks, and reopening one reopens the to-dos above it. A subtask without a position of its own is listed right under its parent. When another app changed only the current occurrence of a recurring to-do, the list shows that occurrence, and an edit in Home Assistant changes it. When it deleted that occurrence, the list shows the next one. Home Assistant refuses to complete or change a recurring to-do when its exclusion rule (EXRULE) from another app would then skip other days.
 
-Changing only the alarms of an event or to-do, or the order of a to-do list, sends nothing to the attendees, and neither does copying a to-do to another list. Changing the time of an event you organize, or how it repeats, asks the attendees to answer again. An event with attendees can be moved to another calendar but not copied, and one you organize only to a calendar of the same account. An invitation from someone else can be changed or deleted for the whole series or one occurrence, but not from a later occurrence on. The same goes for changing only the alarms of a series with attendees.
+Changing only the alarms of an event or to-do, or the order of a to-do list, sends nothing to the attendees, and neither does copying a to-do to another list. Changing the time of an event you organize, or how it repeats, asks the attendees to answer again. An event with attendees can be moved to another calendar of the same account but not copied. An invitation from someone else can be changed or deleted for the whole series or one occurrence, but not from a later occurrence on. The same goes for changing only the alarms of a series with attendees.
 
 ## Compatibility
 

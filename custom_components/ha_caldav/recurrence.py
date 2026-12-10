@@ -93,21 +93,26 @@ def update_event(
     tag = held_etag(dav_event, expected_etag)
     ical = _collapsed(dav_event.icalendar_instance)
     master = _master(ical)
+    # Aligned once: to_utc reads a bare date as local midnight and an aware
+    # id as its own instant.
+    occurrence = (
+        None
+        if recurrence_id is None
+        else _align(master, parse_recurrence_id(recurrence_id))
+    )
+    if this_and_future and occurrence is not None:
+        _back_on_its_slot(ical, master, occurrence, data)
     if from_editor:
-        data = _editor_rule(master, data)
+        data = _editor_rule(master, data, _offset(ical, master, occurrence))
     quiet = only_personal(data)
     save = partial(_save, dav_event, ical, addresses=addresses, tag=tag, quiet=quiet)
 
-    if recurrence_id is None:
+    if occurrence is None:
         if data.get("rrule") and "RECURRENCE-ID" in master:
             # No series head here; a rule on a detached instance is inert.
             raise Refused("not_recurring")
         _update_series(ical, master, data, own_address, save, addresses)
         return
-
-    # Aligned once: to_utc reads a bare date as local midnight and an aware
-    # id as its own instant.
-    occurrence = _align(master, parse_recurrence_id(recurrence_id))
 
     if this_and_future and "RECURRENCE-ID" in master:
         raise Refused("not_recurring")
@@ -122,16 +127,23 @@ def update_event(
         save(target)
         return
 
-    if to_utc(occurrence) <= to_utc(master["DTSTART"].dt):
+    first = _first_shown(ical, master, occurrence)
+    if first and _rule_rewritten(master, data):
+        data = _advance(master, occurrence, data)
+        first = False
+    if first or to_utc(occurrence) <= to_utc(master["DTSTART"].dt):
         # From the first occurrence onwards is the whole series. The frontend
         # names the start of an exception there, the master sits on the slot.
-        if (split := _override(ical, occurrence)) is not None:
-            if _rule_rewritten(master, data) and not data["rrule"]:
-                data = {**_shown_span(split), **data}
-            else:
+        head = master["DTSTART"].dt if first else occurrence
+        split = _override(ical, occurrence)
+        if split is not None and _rule_rewritten(master, data) and not data["rrule"]:
+            data = {**_shown_span(split), **data}
+        else:
+            if split is not None:
                 _apply(split, _without_times(data), own_address)
                 stamp(split, addresses, quiet)
-                data = _rebased(master, data, occurrence, split["DTSTART"].dt)
+            shown = occurrence if split is None else split["DTSTART"].dt
+            data = _rebased(master, data, head, shown)
         _update_series(ical, master, data, own_address, save, addresses)
         return
 
@@ -280,6 +292,50 @@ def _update_series(
     save(master)
 
 
+def _first_shown(ical: Any, master: Any, occurrence: datetime | date) -> bool:
+    """Return whether an occurrence is the first left of a series without its start.
+
+    Home Assistant shows no excluded occurrence, so its dialog reaches such a
+    series as a whole only there.
+    """
+    if "RECURRENCE-ID" in master or ("RRULE" not in master and "RDATE" not in master):
+        return False
+    head, target = master["DTSTART"].dt, to_utc(occurrence)
+    excluded = {to_utc(value) for value in date_values(master, "EXDATE")}
+    if target <= to_utc(head) or to_utc(head) not in excluded:
+        return False
+    if any(to_utc(item["RECURRENCE-ID"].dt) < target for item in _overrides(ical)):
+        return False
+    if any(
+        to_utc(start_of(value)) < to_utc(head)
+        and to_utc(start_of(value)) not in excluded
+        for value in date_values(master, "RDATE")
+    ):
+        return False
+    shown = next(_slots_after(master, head), None)
+    return shown is not None and to_utc(shown) == target
+
+
+def _advance(
+    master: Any, occurrence: datetime | date, data: dict[str, Any]
+) -> dict[str, Any]:
+    """Start a series whose earlier occurrences are all excluded at this one.
+
+    Returns the edit with the COUNT the editor echoes for the whole series cut
+    down to what is left.
+    """
+    kept = _tail_rrule(master, occurrence)
+    if data.get("rrule"):
+        wanted = _wanted_rule(master, data, kept)
+        data = {**data, "rrule": wanted.to_ical().decode("utf-8")}
+    replace(master, "rrule", kept)
+    target = to_utc(occurrence)
+    _filter_dates(master, "RDATE", lambda value: to_utc(start_of(value)) > target)
+    _keep_dates(master, "EXDATE", occurrence, before=False)
+    _anchor_at(master, master, occurrence)
+    return data
+
+
 def _timing(component: Any) -> tuple[Any, ...]:
     """Return when a component starts and ends, as instants beside their value type."""
     start = component["DTSTART"].dt if "DTSTART" in component else None
@@ -311,27 +367,69 @@ _EDITOR_PARTS = frozenset({"FREQ", "INTERVAL", "COUNT", "UNTIL"})
 _WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 
 
-def _editor_rule(master: Any, data: dict[str, Any]) -> dict[str, Any]:
+def _offset(ical: Any, master: Any, occurrence: datetime | date | None) -> timedelta:
+    """Return how far the occurrence edited shows off its own slot."""
+    if occurrence is None or "RECURRENCE-ID" in master:
+        return timedelta(0)
+    shown = _override(ical, occurrence)
+    if shown is None:
+        shown = _governing(ical, master, occurrence)
+    if shown is None or "DTSTART" not in shown:
+        return timedelta(0)
+    return _wall(master, shown["DTSTART"].dt) - _wall(master, shown["RECURRENCE-ID"].dt)
+
+
+def _back_on_its_slot(
+    ical: Any, master: Any, occurrence: datetime | date, data: dict[str, Any]
+) -> None:
+    """Put an exception moved off its slot back on it once an edit picks another day.
+
+    The day picked is then the one the series is meant to take, and the
+    exception moves there with the series.
+    """
+    split = _override(ical, occurrence)
+    if split is None or "RECURRENCE-ID" in master or "dtstart" not in data:
+        return
+    start = split["DTSTART"].dt
+    if _day_shown(data["dtstart"]) == _day_shown(start):
+        return
+    back = _wall(master, split["RECURRENCE-ID"].dt) - _wall(master, start)
+    for key in ("DTSTART", "DTEND"):
+        if key in split:
+            replace(split, key.lower(), shifted(split[key].dt, back, _zone(master)))
+
+
+def _day_shown(value: datetime | date) -> date:
+    local = _local(value)
+    return local.date() if isinstance(local, datetime) else local
+
+
+def _editor_rule(
+    master: Any, data: dict[str, Any], offset: timedelta
+) -> dict[str, Any]:
     """Return the edit with the rule the Home Assistant editor meant.
 
     Once the start moves, ha-recurrence-rule-editor.ts rebuilds the rule from
     the parts it shows and takes a single day from the start as the browser's
-    time zone reads it.
+    time zone reads it, also from an occurrence moved off its slot.
     """
     sent, stored = data.get("rrule"), master.get("RRULE")
     if not sent or stored is None:
         return data
     new, held = parse_rule(sent), master["DTSTART"].dt
     start = data.get("dtstart", held)
-    shown, own = _local(start), _in_zone_of(start, held)
+    slot = shifted(start, -offset, _zone(master)) if offset else start
+    shown, own = _local(start), _in_zone_of(slot, held)
     if _hidden_from_editor(stored) and _parts(new) == _parts(_unchanged(stored, shown)):
         kept = vRecur({k: v for k, v in stored.items() if k not in ("COUNT", "UNTIL")})
         if _part(stored, "FREQ") == "WEEKLY" and len(stored.get("BYDAY", [])) == 1:
             kept["BYDAY"] = [_WEEKDAYS[own.weekday()]]
         kept.update({k: v for k, v in new.items() if k in ("COUNT", "UNTIL")})
-        if _first_is(kept, own):
+        if _first_is(kept, own) or not _first_is(new, own):
             return {**data, "rrule": kept.to_ical().decode("utf-8")}
-    if not isinstance(start, datetime) or getattr(held, "tzinfo", None) is None:
+    if not offset and (
+        not isinstance(start, datetime) or getattr(held, "tzinfo", None) is None
+    ):
         return data
     fixed = vRecur(dict(new))
     if (
@@ -478,7 +576,9 @@ def delete_event(
             # No series head, so which instance stands in for it is the
             # order the server listed them in.
             raise Refused("not_recurring")
-        if to_utc(occurrence) <= to_utc(master["DTSTART"].dt):
+        if to_utc(occurrence) <= to_utc(master["DTSTART"].dt) or _first_shown(
+            ical, master, occurrence
+        ):
             delete_components(dav_event, "VEVENT", tag)
             return
         if any(organized_elsewhere(item, addresses) for item in ical.walk("VEVENT")):

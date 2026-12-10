@@ -1,5 +1,6 @@
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from conftest import written_through
@@ -8,9 +9,10 @@ from icalendar import Calendar as ICalendar
 import pytest
 from test_subtasks import TodoList, _task, _under
 
-from custom_components.ha_caldav.api import update_todo
+from custom_components.ha_caldav.api import _occurrences, update_todo
 from custom_components.ha_caldav.coordinator import master_of, shown_occurrence, to_todo
 from custom_components.ha_caldav.errors import Refused
+from custom_components.ha_caldav.extras import rule_from
 
 
 def _vtodo(body: str) -> str:
@@ -73,6 +75,22 @@ class FakeTodoCalendar:
 
     def search(self, **kwargs) -> list[FakeTodo]:
         return [self.todo]
+
+
+@pytest.fixture
+def berlin():
+    previous = dt_util.get_default_time_zone()
+    dt_util.set_default_time_zone(ZoneInfo("Europe/Berlin"))
+    yield
+    dt_util.set_default_time_zone(previous)
+
+
+@pytest.fixture
+def ha_zone(request):
+    previous = dt_util.get_default_time_zone()
+    dt_util.set_default_time_zone(ZoneInfo(request.param))
+    yield
+    dt_util.set_default_time_zone(previous)
 
 
 COMPLETE = {
@@ -507,7 +525,8 @@ def test_an_added_date_in_a_week_an_interval_skips_leaves_the_rule_where_it_was(
         )
     )
 
-    assert _completed(calendar, 2) == [
+    assert _completed(calendar, 3) == [
+        datetime(2026, 7, 20, 9, 0, tzinfo=UTC),
         datetime(2026, 7, 20, 9, 0, tzinfo=UTC),
         datetime(2026, 8, 3, 9, 0, tzinfo=UTC),
     ]
@@ -1104,6 +1123,245 @@ def test_a_utc_excluded_day_keeps_its_local_day_when_made_all_day() -> None:
     assert "EXDATE;VALUE=DATE:20261110" in todos.held()["t"].to_ical().decode()
 
 
+def test_a_utc_excluded_day_of_a_floating_series_keeps_its_local_day(berlin) -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DUE:20261103T003000",
+            "RRULE:FREQ=WEEKLY",
+            "EXDATE:20261109T233000Z",
+        )
+    )
+
+    update_todo(todos, "t", {"summary": "t", "due": date(2026, 11, 3)})
+
+    assert "EXDATE;VALUE=DATE:20261110" in todos.held()["t"].to_ical().decode()
+
+
+def test_a_utc_added_date_after_an_excluded_start_shows_at_its_own_time() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DTSTART;TZID=Europe/Berlin:20261110T090000",
+            "DUE;TZID=Europe/Berlin:20261110T100000",
+            "RRULE:FREQ=WEEKLY",
+            "EXDATE;TZID=Europe/Berlin:20261110T090000",
+            "RDATE:20261111T120000Z",
+        )
+    )
+    shown = _shown_due(todos)
+
+    update_todo(todos, "t", {"summary": "Water"}, as_shown=False)
+
+    assert shown == _shown_due(todos) == datetime(2026, 11, 11, 13, 0, tzinfo=UTC)
+
+
+_ADDED_BETWEEN = {
+    "day": (
+        ("DUE;VALUE=DATE:20261110", "RDATE;VALUE=DATE:20261111"),
+        [date(2026, 11, day) for day in (10, 11, 12, 14)],
+    ),
+    "day_after_an_excluded_start": (
+        (
+            "DUE;VALUE=DATE:20261110",
+            "EXDATE;VALUE=DATE:20261110",
+            "RDATE;VALUE=DATE:20261111",
+        ),
+        [date(2026, 11, day) for day in (11, 12, 14)],
+    ),
+    "time": (
+        (
+            "DTSTART;TZID=Europe/Berlin:20261110T090000",
+            "DUE;TZID=Europe/Berlin:20261110T100000",
+            "RDATE;TZID=Europe/Berlin:20261111T090000",
+        ),
+        [
+            datetime(2026, 11, day, 10, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+            for day in (10, 11, 12, 14)
+        ],
+    ),
+    "utc_time_after_an_excluded_start": (
+        (
+            "DTSTART;TZID=Europe/Berlin:20261110T090000",
+            "DUE;TZID=Europe/Berlin:20261110T100000",
+            "EXDATE:20261110T080000Z",
+            "RDATE:20261111T120000Z",
+        ),
+        [
+            datetime(2026, 11, 11, 13, 0, tzinfo=UTC),
+            *(
+                datetime(2026, 11, day, 10, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+                for day in (12, 14)
+            ),
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize(("lines", "days"), _ADDED_BETWEEN.values(), ids=_ADDED_BETWEEN)
+def test_a_date_added_between_the_days_of_an_interval_is_ticked_off_in_turn(
+    lines: tuple[str, ...], days: list[Any]
+) -> None:
+    todos = TodoList(_task("t", "RRULE:FREQ=DAILY;INTERVAL=2", *lines))
+    shown = [_shown_due(todos)]
+
+    for _ in range(len(days) - 1):
+        update_todo(
+            todos, "t", {"summary": "t", "status": "COMPLETED", "due": shown[-1]}
+        )
+        shown.append(_shown_due(todos))
+
+    assert shown == days
+
+
+def _on_an_added_date(*lines: str) -> TodoList:
+    return TodoList(_task("t", "RRULE:FREQ=DAILY;INTERVAL=2", *lines))
+
+
+def test_renaming_a_series_shown_on_an_earlier_added_date_keeps_its_days() -> None:
+    todos = _on_an_added_date("DUE;VALUE=DATE:20261112", "RDATE;VALUE=DATE:20261111")
+
+    update_todo(todos, "t", {"summary": "Water", "due": date(2026, 11, 11)})
+    shown = [_shown_due(todos)]
+    for _ in range(2):
+        update_todo(
+            todos, "t", {"summary": "t", "status": "COMPLETED", "due": shown[-1]}
+        )
+        shown.append(_shown_due(todos))
+
+    assert shown == [date(2026, 11, day) for day in (11, 12, 14)]
+
+
+def test_a_new_due_time_on_an_earlier_added_date_moves_the_series_onto_it() -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    todos = _on_an_added_date(
+        "DTSTART;TZID=Europe/Berlin:20261112T090000",
+        "DUE;TZID=Europe/Berlin:20261112T100000",
+        "RDATE;TZID=Europe/Berlin:20261111T090000",
+    )
+
+    update_todo(
+        todos,
+        "t",
+        {"due": datetime(2026, 11, 11, 11, 0, tzinfo=berlin)},
+        as_shown=False,
+    )
+
+    vtodo = todos.held()["t"]
+    assert (vtodo["DTSTART"].dt, vtodo["DUE"].dt) == (
+        datetime(2026, 11, 11, 9, 0, tzinfo=berlin),
+        datetime(2026, 11, 11, 11, 0, tzinfo=berlin),
+    )
+    assert "RDATE" not in vtodo
+
+
+def test_ticking_off_an_earlier_added_date_changed_elsewhere_drops_both() -> None:
+    todos = _on_an_added_date("DUE;VALUE=DATE:20261112", "RDATE;VALUE=DATE:20261111")
+    url, (body, etag) = next(iter(todos.client.stored.items()))
+    todos.client.stored[url] = (
+        body.replace(
+            "END:VCALENDAR\r\n",
+            "BEGIN:VTODO\r\nUID:t\r\nDTSTAMP:20260101T000000Z\r\n"
+            "RECURRENCE-ID;VALUE=DATE:20261111\r\nDUE;VALUE=DATE:20261111\r\n"
+            "SUMMARY:Moved\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+        ),
+        etag,
+    )
+    item = todos.search(todo=True)[0]
+    shown = to_todo(shown_occurrence(item, master_of(item, "vtodo"))).summary
+
+    update_todo(todos, "t", {"status": "COMPLETED"}, as_shown=False)
+
+    document = str(todos.search(todo=True)[0].data)
+    assert shown == "Moved"
+    assert ("RDATE" in document, "RECURRENCE-ID" in document) == (False, False)
+    assert _shown_due(todos) == date(2026, 11, 12)
+
+
+def test_a_tick_off_drops_an_added_date_the_series_excluded() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DUE;VALUE=DATE:20261110",
+            "RRULE:FREQ=DAILY",
+            "EXRULE:FREQ=WEEKLY;BYDAY=WE",
+            "RDATE;VALUE=DATE:20261111",
+        )
+    )
+
+    update_todo(todos, "t", {"status": "COMPLETED"}, as_shown=False)
+
+    assert "RDATE" not in todos.held()["t"]
+    assert _shown_due(todos) == date(2026, 11, 12)
+
+
+def _ticked_in_turn(todos: TodoList, count: int) -> list[Any]:
+    shown = [_shown_due(todos)]
+    for _ in range(count - 1):
+        update_todo(
+            todos, "t", {"summary": "t", "status": "COMPLETED", "due": shown[-1]}
+        )
+        shown.append(_shown_due(todos))
+    return shown
+
+
+@pytest.mark.parametrize(
+    "ha_zone", ["America/New_York", "Europe/Berlin"], indirect=True
+)
+def test_an_all_day_added_date_before_a_zoned_start_is_ticked_off_in_any_zone(
+    ha_zone,
+) -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    todos = _on_an_added_date(
+        "DUE;TZID=Europe/Berlin:20261112T090000", "RDATE;VALUE=DATE:20261111"
+    )
+
+    assert _ticked_in_turn(todos, 3) == [
+        datetime(2026, 11, 11, 0, 0, tzinfo=berlin),
+        datetime(2026, 11, 12, 9, 0, tzinfo=berlin),
+        datetime(2026, 11, 14, 9, 0, tzinfo=berlin),
+    ]
+
+
+@pytest.mark.parametrize(
+    "ha_zone", ["Europe/Berlin", "America/New_York"], indirect=True
+)
+def test_an_all_day_added_date_still_ahead_outlasts_a_roll_in_any_zone(
+    ha_zone,
+) -> None:
+    new_york = ZoneInfo("America/New_York")
+    todos = _on_an_added_date(
+        "DUE;TZID=America/New_York:20261110T220000", "RDATE;VALUE=DATE:20261113"
+    )
+
+    assert _ticked_in_turn(todos, 4) == [
+        datetime(2026, 11, 10, 22, 0, tzinfo=new_york),
+        datetime(2026, 11, 12, 22, 0, tzinfo=new_york),
+        datetime(2026, 11, 13, 0, 0, tzinfo=new_york),
+        datetime(2026, 11, 14, 22, 0, tzinfo=new_york),
+    ]
+
+
+def test_the_days_excluded_by_date_cost_one_walk_of_the_rule() -> None:
+    start = datetime(2020, 1, 1, 9, 0, tzinfo=UTC)
+    vtodo = ICalendar.from_ical(
+        _task(
+            "t",
+            "DTSTART:20200101T090000Z",
+            "RRULE:FREQ=DAILY",
+            *(f"EXDATE;VALUE=DATE:2020{month:02}01" for month in range(2, 13)),
+        )
+    ).walk("VTODO")[0]
+    rule = rule_from(vtodo["RRULE"], start)
+
+    with patch.object(rule, "between", wraps=rule.between) as between:
+        occurrences = _occurrences(vtodo, rule, start)
+
+    assert between.call_count == 1
+    assert datetime(2020, 2, 1, 9, 0, tzinfo=UTC) not in occurrences
+    assert datetime(2020, 2, 2, 9, 0, tzinfo=UTC) in occurrences
+
+
 def test_a_series_due_at_the_end_of_time_that_excludes_its_start_still_shows() -> None:
     item = TodoList(
         _task(
@@ -1187,6 +1445,22 @@ def test_ticking_off_a_series_whose_exrule_would_take_other_days_writes_nothing(
 
 def test_renaming_a_series_whose_exrule_would_take_other_days_writes_nothing() -> None:
     todos = TodoList(_task("t", *_EXRULE_MOVED["daily_3"]))
+
+    with pytest.raises(Refused, match="exclusion_rule_not_kept"):
+        update_todo(todos, "t", {"summary": "Water plants"}, as_shown=False)
+
+    assert todos.client.puts == []
+
+
+def test_renaming_a_series_whose_next_day_its_move_would_exclude_is_refused() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            *_TIMED,
+            "RRULE:FREQ=DAILY",
+            "EXRULE:FREQ=DAILY;UNTIL=20261111",
+        )
+    )
 
     with pytest.raises(Refused, match="exclusion_rule_not_kept"):
         update_todo(todos, "t", {"summary": "Water plants"}, as_shown=False)
@@ -1295,6 +1569,17 @@ def test_renaming_a_series_with_an_exrule_period_past_the_last_date() -> None:
     update_todo(todos, "t", {"summary": "Water plants"}, as_shown=False)
 
     assert len(todos.client.puts) == 1
+
+
+def test_renaming_an_exrule_series_on_an_added_date_after_its_excluded_start() -> None:
+    todos = _on_an_added_date(
+        _DAY, "EXRULE:FREQ=YEARLY;INTERVAL=5000", "RDATE;VALUE=DATE:20261111"
+    )
+
+    update_todo(todos, "t", {"summary": "Water plants"}, as_shown=False)
+
+    assert str(todos.held()["t"]["SUMMARY"]) == "Water plants"
+    assert _shown_due(todos) == date(2026, 11, 11)
 
 
 _EXRULE_KEPT = {

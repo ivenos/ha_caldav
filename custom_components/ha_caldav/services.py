@@ -299,7 +299,7 @@ SPAN_FIELDS = {
     vol.Optional("end_date_time"): cv.datetime,
     vol.Optional("start_date"): _date_only,
     vol.Optional("end_date"): _date_only,
-    vol.Optional(ATTR_TIME_ZONE): cv.string,
+    vol.Optional(ATTR_TIME_ZONE): _blank_as_none(cv.string),
 }
 
 _ONE_START = cv.has_at_most_one_key("start_date_time", "start_date")
@@ -315,6 +315,13 @@ def _range_needs_occurrence(value: dict[str, Any]) -> dict[str, Any]:
     """Refuse a recurrence range with no occurrence for it to start at."""
     if value.get("recurrence_range") and value.get("recurrence_id") is None:
         raise vol.Invalid("recurrence_range needs recurrence_id")
+    return value
+
+
+def _without_blank_zone(value: dict[str, Any]) -> dict[str, Any]:
+    """Leave out a time zone a template rendered blank, which changes nothing."""
+    if ATTR_TIME_ZONE in value and value[ATTR_TIME_ZONE] is None:
+        return {key: item for key, item in value.items() if key != ATTR_TIME_ZONE}
     return value
 
 
@@ -354,6 +361,7 @@ UPDATE_EVENT_SCHEMA = vol.All(
     _ONE_START,
     _ONE_END,
     _range_needs_occurrence,
+    _without_blank_zone,
     # A PUT naming nothing still moves SEQUENCE, which a scheduling server
     # announces to every attendee.
     cv.has_at_least_one_key(
@@ -538,7 +546,7 @@ CREATE_CALENDAR_SCHEMA = vol.Schema(
 DELETE_CALENDAR_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_CONFIG_ENTRY_ID): cv.string,
-        vol.Required(ATTR_NAME): cv.string,
+        vol.Required(ATTR_NAME): vol.All(cv.string, vol.Match(r"\s*\S")),
     }
 )
 
@@ -1431,7 +1439,11 @@ async def _async_create_calendar(hass: HomeAssistant, call: ServiceCall) -> None
 async def _async_delete_calendar(hass: HomeAssistant, call: ServiceCall) -> None:
     entry = _loaded_entry(hass, call.data[ATTR_CONFIG_ENTRY_ID])
     name = call.data[ATTR_NAME]
-    matches = [item for item in entry.runtime_data.calendars if item.name == name]
+    matches = [item for item in entry.runtime_data.calendars if item.name == name] or [
+        item
+        for item in entry.runtime_data.calendars
+        if item.name.strip() == name.strip()
+    ]
     if not matches:
         raise ServiceValidationError(
             translation_domain=DOMAIN,

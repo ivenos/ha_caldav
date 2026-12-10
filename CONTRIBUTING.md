@@ -36,7 +36,7 @@ Everyone here follows the [Code of Conduct](.github/CODE_OF_CONDUCT.md).
 
 ### Build
 
-Python 3.14 in a virtual environment:
+[Python](https://www.python.org/) 3.14 in a virtual environment:
 
 ```bash
 python3.14 -m venv .venv
@@ -166,7 +166,7 @@ Fixed
 
 - [Renovate](https://docs.renovatebot.com/) opens the bumps and the fixes for known vulnerabilities. [Dependabot](https://docs.github.com/en/code-security/dependabot) stays off.
 - Renovate merges every update on its own once CI passes, except for these, which the maintainer merges:
-  - major updates, other than those of GitHub Actions and of tools that only build or test
+  - major updates, other than those of [GitHub Actions](https://docs.github.com/en/actions) and of tools that only build or test
   - updates of actions that only a release runs
   - a package that replaces another
 - From the first release on, Renovate adds the bumps that reach users to the changelog under `Changed`, not GitHub Actions or test tools. The release adds the numbers of their pull requests. Other pull requests don't bump dependencies.
@@ -174,4 +174,5 @@ Fixed
 - A dependency that Renovate doesn't track goes into the changelog with `sh .github/scripts/changelog.sh dependency NAME FROM TO`.
 - [hassfest](https://github.com/home-assistant/actions#hassfest) has no tagged release and runs from `master`.
 - [caldav](https://github.com/python-caldav/caldav), [icalendar](https://github.com/PyCalendar/icalendar) and [vobject](https://github.com/py-vobject/vobject) follow Home Assistant core. `manifest.json` lists them as minimum versions, the ones the oldest supported Home Assistant pins. `requirements_test.txt` pins the versions the newest Home Assistant pins, its beta included, and Renovate takes them from the `rc` branch of core. The minimums move by hand.
+- CI checks the pins in `requirements_test.txt` against the beta daily and on pushes to `main`, not when a release runs the tests.
 - [python-dateutil](https://github.com/dateutil/dateutil) and [recurring-ical-events](https://github.com/niccokunzmann/python-recurring-ical-events) are not listed in `manifest.json` or `requirements_test.txt`.

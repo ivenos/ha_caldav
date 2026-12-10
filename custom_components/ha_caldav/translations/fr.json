@@ -220,13 +220,13 @@
       "message": "{name} appartient à un autre compte, seul son propriétaire peut le supprimer."
     },
     "delegated_share": {
-      "message": "{name} appartient à un autre compte, seul son propriétaire peut le partager."
+      "message": "{name} appartient à un autre compte, seul son propriétaire peut en modifier le partage."
     },
     "shared_calendar": {
-      "message": "{name} a été partagé avec ce compte, seul son propriétaire peut le partager."
+      "message": "{name} a été partagé avec ce compte, seul son propriétaire peut en modifier le partage."
     },
     "invitation_copied": {
-      "message": "L'événement est une invitation de quelqu'un d'autre, il peut seulement être déplacé, pas copié."
+      "message": "L'événement est une invitation de quelqu'un d'autre, il peut seulement être déplacé vers un autre calendrier de ce compte, pas copié."
     },
     "invitation_split": {
       "message": "L'événement est une invitation de quelqu'un d'autre, il peut seulement être modifié pour une occurrence ou à partir de la première occurrence, pas à partir d'une occurrence suivante."
@@ -359,6 +359,9 @@
     },
     "not_shared_with": {
       "message": "Ce calendrier n'est pas partagé avec {user}."
+    },
+    "sharee_unclear": {
+      "message": "Le serveur ne peut pas dire avec certitude quel partage correspond à {user}. Indiquez l'utilisateur tel que la liste des partages le nomme."
     },
     "unknown_time_zone": {
       "message": "{time_zone} n'est pas un fuseau horaire. Utilisez un nom comme America/New_York."

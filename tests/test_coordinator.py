@@ -10,7 +10,7 @@ from conftest import stored
 from homeassistant.components.todo import TodoItemStatus
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
-from icalendar import vRecur
+from icalendar import Calendar as ICalCalendar, vRecur
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 import vobject
@@ -20,6 +20,7 @@ from custom_components.ha_caldav.const import DOMAIN
 from custom_components.ha_caldav.coordinator import (
     UNFILTERED,
     HaCaldavCoordinator,
+    _next_slot,
     calendar_unique_id,
     components_of,
     get_attr_value,
@@ -369,6 +370,48 @@ def test_the_series_of_a_todo_is_read_off_its_master() -> None:
 
     assert master_of(item, "vtodo").rrule.value == "FREQ=WEEKLY"
     assert master_of(item, "vevent") is None
+
+
+def _series_from_an_excluded_start(*parts: str) -> _Item:
+    series = (
+        "BEGIN:VTODO\nUID:t\nDTSTAMP:20260101T000000Z\nDUE;VALUE=DATE:20261110\n"
+        "RRULE:FREQ=DAILY\nEXDATE;VALUE=DATE:20261110\nSUMMARY:Pay rent\n"
+        "DESCRIPTION:Bank details\nATTACH;ENCODING=BASE64;VALUE=BINARY:bGVhc2U=\n"
+        "END:VTODO\n"
+    )
+    return _Item(
+        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//t//EN\n"
+        + "".join(parts).replace("{series}", series)
+        + "END:VCALENDAR\n"
+    )
+
+
+def test_the_next_slot_reads_only_the_lines_that_place_an_occurrence() -> None:
+    item = _series_from_an_excluded_start("{series}")
+    parsed: list[str] = []
+    read = ICalCalendar.from_ical
+
+    with patch("custom_components.ha_caldav.coordinator.ICalCalendar") as calendar:
+        calendar.from_ical.side_effect = lambda text: parsed.append(text) or read(text)
+        slot = _next_slot(item, master_of(item, "vtodo"), date(2026, 11, 10))
+
+    assert slot == datetime(2026, 11, 11)
+    assert "SUMMARY" not in parsed[0]
+    assert "DESCRIPTION" not in parsed[0]
+    assert "ATTACH" not in parsed[0]
+
+
+def test_an_override_listed_ahead_of_its_series_keeps_the_next_slot() -> None:
+    item = _series_from_an_excluded_start(
+        "BEGIN:VTODO\nUID:t\nDTSTAMP:20260101T000000Z\n"
+        "RECURRENCE-ID;VALUE=DATE:20261113\nDUE;VALUE=DATE:20261113\n"
+        "SUMMARY:Moved\nEND:VTODO\n",
+        "{series}",
+    )
+
+    slot = _next_slot(item, master_of(item, "vtodo"), date(2026, 11, 10))
+
+    assert slot == datetime(2026, 11, 11)
 
 
 def test_a_series_in_a_zone_of_its_own_keeps_it_through_the_expansion() -> None:
@@ -725,6 +768,24 @@ def test_a_rule_on_one_day_its_month_has_is_not_refused() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("rule", "first", "later"),
+    [
+        ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29", "20240229", "20280229"),
+        ("FREQ=YEARLY;BYMONTH=2,3;BYMONTHDAY=30", "20260330", "20270330"),
+    ],
+    ids=["leap_day", "a_day_only_the_later_month_has"],
+)
+async def test_a_yearly_rule_on_a_day_only_some_of_its_months_have_is_shown(
+    hass: HomeAssistant, rule: str, first: str, later: str
+) -> None:
+    lines = f"DTSTART:{first}T090000Z\nDTEND:{first}T100000Z\nRRULE:{rule}"
+    coordinator = _serving(hass, [(_object("a", "Birthday", lines), '"1"')])
+    start = datetime.strptime(later, "%Y%m%d").replace(tzinfo=UTC)
+
+    assert await _viewed(coordinator, start, days=1) == ["Birthday"]
+
+
 def _polled(hass: HomeAssistant, minutes: int) -> HaCaldavCoordinator:
     calendar = Mock()
     calendar.name = "Personal"
@@ -821,9 +882,9 @@ def _object(uid: str, summary: str, lines: str = WEDNESDAY) -> str:
 
 
 def _serving(
-    hass: HomeAssistant, objects: list[tuple[str, str]]
+    hass: HomeAssistant, objects: list[tuple[str, str]], minutes: int = 15
 ) -> HaCaldavCoordinator:
-    coordinator = _polled(hass, minutes=15)
+    coordinator = _polled(hass, minutes=minutes)
     coordinator.calendar.search.side_effect = lambda **kw: (
         [stored(text, etag) for text, etag in objects] if kw.get("event") else []
     )
@@ -1060,3 +1121,20 @@ async def test_keeping_a_view_drops_one_left_unread_for_two_poll_intervals(
 
     ends = [view[1] for view in coordinator._views]
     assert ends == [(WEEK + timedelta(days=7)).isoformat()]
+
+
+async def test_an_hourly_poll_drops_a_view_only_after_two_intervals_unread(
+    hass: HomeAssistant, freezer
+) -> None:
+    freezer.move_to(WEEK + timedelta(hours=12))
+    coordinator = _serving(hass, [(_object("a", "Dentist"), '"1"')], minutes=60)
+    await coordinator.async_refresh()
+    await _viewed(coordinator)
+    held = []
+
+    for _ in range(2):
+        freezer.tick(timedelta(minutes=61))
+        await coordinator.async_refresh()
+        held.append(len(coordinator._views))
+
+    assert held == [1, 0]

@@ -1580,20 +1580,70 @@ def test_a_copy_tells_no_one() -> None:
     assert source.client.deletes == []
 
 
-def test_an_invitation_from_someone_else_is_moved_but_not_copied() -> None:
-    invitation = EVENT.replace(
-        "SUMMARY:Standup\r\n",
-        "SUMMARY:Standup\r\nORGANIZER:mailto:boss@example.com\r\n"
-        "ATTENDEE:mailto:iven@example.com\r\n",
-    )
-    source, target, _ = _stored_move(invitation)
+INVITATION = EVENT.replace(
+    "SUMMARY:Standup\r\n",
+    "SUMMARY:Standup\r\nORGANIZER:mailto:boss@example.com\r\n"
+    "ATTENDEE:mailto:iven@example.com\r\n",
+)
+
+
+@pytest.mark.parametrize("keep_original", [True, False], ids=["copy", "move"])
+def test_an_invitation_from_someone_else_does_not_leave_its_account(
+    keep_original: bool,
+) -> None:
+    source, target, _ = _stored_move(INVITATION)
+
+    with pytest.raises(Refused, match="invitation_copied"):
+        move_event(source, target, "uid-1", keep_original, ["mailto:iven@example.com"])
+
+    assert target.client.puts == []
+    assert source.client.deletes == []
+
+
+def test_an_invitation_from_someone_else_is_moved_within_its_account() -> None:
+    source, target = _move_within_one_account(INVITATION)
 
     with pytest.raises(Refused, match="invitation_copied"):
         move_event(source, target, "uid-1", True, ["mailto:iven@example.com"])
+    move_event(source, target, "uid-1", False, ["mailto:iven@example.com"])
+
+    assert len(source.client.moves) == 1
+    assert source.client.puts == []
+
+
+def test_an_invitation_is_not_copied_though_its_exception_names_no_organizer() -> None:
+    series = INVITED_SERIES.replace("inv-1", "uid-1").replace(
+        "SUMMARY:Review moved\r\nORGANIZER:mailto:boss@example.com\r\n",
+        "SUMMARY:Review moved\r\n",
+    )
+    source, target, _ = _stored_move(series)
+
+    with pytest.raises(Refused, match="invitation_copied"):
+        move_event(source, target, "uid-1", True, ["mailto:iven@example.com"])
+
     assert target.client.puts == []
 
-    move_event(source, target, "uid-1", False, ["mailto:iven@example.com"])
-    assert len(target.client.puts) == 1
+
+EXCEPTION_WITH_ATTENDEES = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+    "BEGIN:VEVENT\r\nUID:uid-1\r\nDTSTAMP:20260101T000000Z\r\n"
+    "DTSTART:20260706T090000Z\r\nDTEND:20260706T100000Z\r\nRRULE:FREQ=WEEKLY\r\n"
+    "SUMMARY:Review\r\nEND:VEVENT\r\n"
+    "BEGIN:VEVENT\r\nUID:uid-1\r\nDTSTAMP:20260101T000000Z\r\n"
+    "RECURRENCE-ID:20260713T090000Z\r\nDTSTART:20260713T110000Z\r\n"
+    "DTEND:20260713T120000Z\r\nSUMMARY:Review with Bob\r\n"
+    "ORGANIZER:mailto:iven@example.com\r\nATTENDEE:mailto:bob@example.com\r\n"
+    "END:VEVENT\r\nEND:VCALENDAR\r\n"
+)
+
+
+def test_a_series_whose_exception_alone_has_attendees_is_not_copied() -> None:
+    source, target = _move_within_one_account(EXCEPTION_WITH_ATTENDEES)
+
+    with pytest.raises(Refused, match="attendees_copied"):
+        move_event(source, target, "uid-1", True, ["mailto:iven@example.com"])
+
+    assert source.client.puts == source.client.moves == []
 
 
 ORGANIZED = EVENT.replace(

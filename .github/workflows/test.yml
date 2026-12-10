@@ -136,8 +136,9 @@ jobs:
               assert Version(tested[minimum.name]) >= Version(version), (minimum.name, version)
           EOF
 
+      # A called workflow gets its caller's event and ref, a tag push for a release.
       - name: Check that the tested requirements cover the Home Assistant beta
-        if: matrix.homeassistant == 'pinned' && github.event_name != 'pull_request'
+        if: matrix.homeassistant == 'pinned' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

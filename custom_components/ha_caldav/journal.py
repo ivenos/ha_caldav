@@ -26,7 +26,7 @@ from .const import (
 )
 from .coordinator import UNFILTERED, get_attr_value, master_of, to_local
 from .errors import Refused
-from .extras import apply_extras, read_extras, replace
+from .extras import apply_extras, read_extras, replace, replace_text
 
 # What a journal entry shares with an event; STATUS has its own vocabulary.
 _SHARED = (
@@ -79,7 +79,7 @@ def _apply(entry: Any, data: dict[str, Any]) -> None:
     if "summary" in data:
         replace(entry, "summary", data["summary"])
     if "description" in data:
-        replace(entry, "description", data["description"] or None)
+        replace_text(entry, "description", data["description"] or None)
     if "start" in data:
         replace(entry, "dtstart", data["start"])
     apply_extras(entry, {key: data[key] for key in _SHARED if key in data})

@@ -23,6 +23,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _OC = "http://owncloud.org/ns"
 _DAV = "DAV:"
+_SABRE = "http://sabredav.org/ns"
 
 
 class _OwncloudInvite(BaseElement):
@@ -99,9 +100,23 @@ def share_calendar(calendar: caldav.Calendar, user: str, write: bool) -> None:
     dialect, _, props = _invite(calendar)
     _require_owned(calendar, props)
     href = _href(dialect, user)
+    access = "read-write" if write else "read"
     sharees = [href, *_principals(calendar.client, user)]
-    before = {(share["href"], share["access"]) for share in read_shares(calendar)}
-    _post(calendar, dialect, href, "read-write" if write else "read")
+    shares = read_shares(calendar)
+    before = {(share["href"], share["access"]) for share in shares}
+    try:
+        _post(calendar, dialect, href, access)
+    except PutError:
+        # sabre/dav keeps one share per account and answers 500 to another address.
+        if dialect == _OC:
+            raise
+        known = _listed_as(calendar.client, user, href, shares)
+        retry = _href(dialect, known[0]["user"]) if known else href
+        if retry == href:
+            raise
+        href = retry
+        sharees.append(href)
+        _post(calendar, dialect, href, access)
     after = read_shares(calendar)
     listed = [
         share
@@ -130,6 +145,8 @@ def unshare_calendar(calendar: caldav.Calendar, user: str) -> None:
         _post(calendar, dialect, href, None)
         if len(read_shares(calendar)) < len(before):
             return
+    if not listed and dialect == _DAV:
+        listed = _listed_as(calendar.client, user, href, before, posted=False)
     if not listed:
         raise Refused("not_shared_with", user=user)
     # sabre/dav lists a principal by its path and drops it by the address it
@@ -142,9 +159,12 @@ def _href(dialect: str, user: str) -> str:
     """Return the address a server knows an account by.
 
     Nextcloud names one by its principal, where sabre/dav takes that or an
-    email address. A value that already is an address is left alone.
+    email address. Any other value that already is an address is left alone.
     """
     user = user.strip()
+    if dialect == _OC and _email(user):
+        # Nextcloud drops a sharee sent as mailto: without a word.
+        user = user.split(":", 1)[1]
     if ":" in user or "/" in user:
         return user
     if dialect == _OC:
@@ -161,30 +181,8 @@ def _principals(client: caldav.DAVClient, user: str) -> list[str]:
     address = user.strip().removeprefix("mailto:")
     if "@" not in address or ":" in address or "/" in address:
         return []
-    root = etree.Element(
-        f"{{{_DAV}}}principal-property-search",
-        nsmap={"d": _DAV, "c": "urn:ietf:params:xml:ns:caldav"},
-    )
-    search = etree.SubElement(root, f"{{{_DAV}}}property-search")
-    etree.SubElement(
-        etree.SubElement(search, dav.Prop.tag), cdav.CalendarUserAddressSet.tag
-    )
     # Nextcloud finds no address searched for with its mailto: scheme.
-    etree.SubElement(search, f"{{{_DAV}}}match").text = address
-    etree.SubElement(
-        etree.SubElement(root, dav.Prop.tag), cdav.CalendarUserAddressSet.tag
-    )
-    etree.SubElement(root, f"{{{_DAV}}}apply-to-principal-collection-set")
-    try:
-        response = client.report(
-            str(client.principal().url),
-            etree.tostring(root, xml_declaration=True, encoding="utf-8"),
-            0,
-        )
-        found = objects_and_props(response, client.url)
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("Could not look up the principal of %s: %s", address, err)
-        return []
+    found = _search(client, cdav.CalendarUserAddressSet.tag, address)
     wanted = f"mailto:{address}".lower()
     return [
         key
@@ -195,6 +193,83 @@ def _principals(client: caldav.DAVClient, user: str) -> list[str]:
             for item in held.iter(dav.Href.tag)
         )
     ]
+
+
+def _listed_as(
+    client: caldav.DAVClient,
+    user: str,
+    href: str,
+    shares: list[dict[str, Any]],
+    *,
+    posted: bool = True,
+) -> list[dict[str, Any]]:
+    """Return the share of the account an address names, however sabre/dav lists it.
+
+    sabre/dav lists a share under the principal or the email address it was
+    made with, and hides the email address of a principal from other accounts.
+    """
+    found: dict[str, list[str]] = {}
+    unclear = False
+    for share in shares:
+        if _same(share["href"], href):
+            return [share]
+        if share.get("invalid") or _email(share["href"]) == _email(href):
+            continue
+        address, path = (href, share["href"]) if _email(href) else (share["href"], href)
+        if address not in found:
+            found[address] = _holders(client, address.split(":", 1)[1])
+        if any(_same(key, path) for key in found[address]):
+            # sabre/dav's LIKE takes _ and % as wildcards; only a 500 proves a match.
+            if len(found[address]) == 1 and (posted or not {"_", "%"} & set(address)):
+                return [share]
+            unclear = True
+    if unclear:
+        raise Refused("sharee_unclear", user=user)
+    return []
+
+
+def _holders(client: caldav.DAVClient, address: str) -> list[str]:
+    """Return the principals whose sabre/dav email address is the address.
+
+    sabre/dav searches the address with SQL LIKE, where _ stands for any one
+    character, so a principal it also finds with one more character holds a
+    longer address. It finds none searched for with the mailto: scheme.
+    """
+    tag = f"{{{_SABRE}}}email-address"
+    longer = {
+        *_search(client, tag, f"_{address}"),
+        *_search(client, tag, f"{address}_"),
+    }
+    return [key for key in _search(client, tag, address) if key not in longer]
+
+
+def _search(
+    client: caldav.DAVClient, tag: str, match: str
+) -> dict[str, dict[str, Any]]:
+    """Return principal key -> properties for the principals a property matches."""
+    root = etree.Element(
+        f"{{{_DAV}}}principal-property-search",
+        nsmap={"d": _DAV, "c": "urn:ietf:params:xml:ns:caldav", "s": _SABRE},
+    )
+    search = etree.SubElement(root, f"{{{_DAV}}}property-search")
+    etree.SubElement(etree.SubElement(search, dav.Prop.tag), tag)
+    etree.SubElement(search, f"{{{_DAV}}}match").text = match
+    etree.SubElement(etree.SubElement(root, dav.Prop.tag), tag)
+    etree.SubElement(root, f"{{{_DAV}}}apply-to-principal-collection-set")
+    try:
+        response = client.report(
+            str(client.principal().url),
+            etree.tostring(root, xml_declaration=True, encoding="utf-8"),
+            0,
+        )
+        return objects_and_props(response, client.url)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not look up the principal of %s: %s", match, err)
+        return {}
+
+
+def _email(href: str) -> bool:
+    return href.lower().startswith("mailto:")
 
 
 def _short(href: str) -> str:

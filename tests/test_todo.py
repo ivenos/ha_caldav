@@ -1,5 +1,7 @@
 import asyncio
+import dataclasses
 from datetime import UTC, date, datetime
+import threading
 import time
 from unittest.mock import Mock, patch
 
@@ -16,7 +18,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_component import EntityComponent
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
-from test_subtasks import TodoList, _task
+from test_subtasks import TodoList, _task, _under
 import vobject
 
 from custom_components.ha_caldav.const import CONF_READ_ONLY, DOMAIN
@@ -673,7 +675,7 @@ async def test_an_update_right_after_another_merges_into_what_that_one_wrote(
         )
         return [item]
 
-    def update(calendar, uid, data, expected_etag=None, addresses=None, as_shown=True):
+    def update(calendar, uid, data, expected_etag=None, as_shown=True, **_):
         if not as_shown:
             data = {"summary": server["summary"], "due": server["due"], **data}
         server.update(
@@ -714,7 +716,7 @@ async def test_two_quick_edits_of_one_item_do_not_conflict_with_each_other(
     entity.coordinator.todo_etags = {"uid-1": '"e1"'}
     expected: list = []
 
-    def update(calendar, uid, data, expected_etag=None, addresses=None, as_shown=True):
+    def update(calendar, uid, data, expected_etag=None, as_shown=True, **_):
         expected.append(expected_etag)
         time.sleep(0.05)
 
@@ -937,3 +939,284 @@ async def test_a_due_date_queued_behind_a_rename_keeps_the_new_name(
     held = todos.held()["milk"]
     assert str(held["SUMMARY"]) == "Oat milk"
     assert held["DUE"].dt == date(2026, 12, 24)
+
+
+async def test_an_update_that_changes_nothing_writes_nothing(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", "SEQUENCE:4"))
+    await _setup_slow_list(hass, todos)
+
+    await hass.services.async_call(
+        "todo",
+        "update_item",
+        {"entity_id": "todo.personal", "item": "milk", "status": "needs_action"},
+        blocking=True,
+    )
+
+    assert todos.client.puts == []
+
+
+async def test_clearing_the_description_and_due_of_a_listed_item_clears_them(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", "DESCRIPTION:2 l", "DUE;VALUE=DATE:20261224"))
+    await _setup_slow_list(hass, todos)
+
+    await hass.services.async_call(
+        "todo",
+        "update_item",
+        {
+            "entity_id": "todo.personal",
+            "item": "milk",
+            "description": None,
+            "due_date": None,
+        },
+        blocking=True,
+    )
+
+    held = todos.held()["milk"]
+    assert "DESCRIPTION" not in held
+    assert "DUE" not in held
+
+
+_WEEKLY = ("DUE;VALUE=DATE:20261110", "RRULE:FREQ=WEEKLY")
+
+
+@pytest.mark.parametrize("order", [("shop", "milk"), ("milk", "shop")])
+async def test_ticking_a_parent_and_its_repeating_subtask_at_once_ticks_once(
+    hass: HomeAssistant, order: tuple[str, str]
+) -> None:
+    todos = TodoList(_task("shop"), _under("milk", "shop", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    ticks = [{"item": uid, "status": "completed"} for uid in order]
+
+    await _update_at_once(hass, *ticks)
+
+    assert todos.statuses()["shop"] == "COMPLETED"
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
+
+
+@pytest.mark.parametrize("anchor", ["DUE", "DTSTART"])
+async def test_two_tick_offs_at_once_complete_one_occurrence_and_a_later_the_next(
+    hass: HomeAssistant, anchor: str
+) -> None:
+    todos = TodoList(
+        _task("milk", f"{anchor};VALUE=DATE:20261110", "RRULE:FREQ=WEEKLY")
+    )
+    await _setup_slow_list(hass, todos)
+    tick = {"item": "milk", "status": "completed"}
+
+    await _update_at_once(hass, tick, tick)
+    at_once = todos.held()["milk"][anchor].dt
+    await _update_at_once(hass, tick)
+
+    assert (at_once, todos.held()["milk"][anchor].dt) == (
+        date(2026, 11, 17),
+        date(2026, 11, 24),
+    )
+
+
+async def test_a_series_without_due_ticked_once_then_again_moves_on_twice(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", "DTSTART;VALUE=DATE:20261110", "RRULE:FREQ=WEEKLY"))
+    await _setup_slow_list(hass, todos)
+    tick = {"item": "milk", "status": "completed"}
+
+    await _update_at_once(hass, tick)
+    await _update_at_once(hass, tick)
+
+    assert todos.held()["milk"]["DTSTART"].dt == date(2026, 11, 24)
+
+
+async def test_tick_offs_queued_behind_a_due_change_complete_the_moved_occurrence(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    tick = {"item": "milk", "status": "completed"}
+
+    await _update_at_once(hass, {"item": "milk", "due_date": "2026-11-12"}, tick, tick)
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 19)
+
+
+async def test_a_tick_off_by_action_and_one_in_the_list_at_once_tick_once(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+
+    await asyncio.gather(
+        _entity(hass).async_update_full_item("milk", {"status": "COMPLETED"}),
+        _update_at_once(hass, {"item": "milk", "status": "completed"}),
+    )
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
+
+
+def _hold_first_put(
+    todos: TodoList, landed: bool = False
+) -> tuple[threading.Event, threading.Event]:
+    put = todos.client.put
+    held = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def holding_put(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1 and not landed:
+            held.set()
+            release.wait(5)
+        result = put(*args, **kwargs)
+        if len(calls) == 1 and landed:
+            held.set()
+            release.wait(5)
+        return result
+
+    todos.client.put = holding_put
+    return held, release
+
+
+def _tick_in_list(hass: HomeAssistant) -> asyncio.Task:
+    return hass.async_create_task(
+        _update_at_once(hass, {"item": "milk", "status": "completed"})
+    )
+
+
+async def test_a_tick_off_by_action_queued_behind_one_in_the_list_ticks_once(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    held, release = _hold_first_put(todos)
+
+    in_list = _tick_in_list(hass)
+    await hass.async_add_executor_job(held.wait, 5)
+    by_action = hass.async_create_task(
+        hass.services.async_call(
+            DOMAIN,
+            "update_todo",
+            {"entity_id": "todo.personal", "item": "milk", "status": "completed"},
+            blocking=True,
+        )
+    )
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.gather(in_list, by_action)
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
+
+
+@pytest.mark.parametrize(
+    ("landed", "due"),
+    [(False, date(2026, 11, 17)), (True, date(2026, 11, 24))],
+    ids=["before_the_first_landed", "after_the_first_landed"],
+)
+async def test_a_tick_off_from_a_poll_during_another_completes_what_the_poll_read(
+    hass: HomeAssistant, landed: bool, due: date
+) -> None:
+    todos = TodoList(_task("milk", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    held, release = _hold_first_put(todos, landed)
+
+    first = _tick_in_list(hass)
+    await hass.async_add_executor_job(held.wait, 5)
+    await _entity(hass).coordinator.async_refresh()
+    second = _tick_in_list(hass)
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.gather(first, second)
+
+    assert todos.held()["milk"]["DUE"].dt == due
+
+
+def _gate_polls(
+    entity, todos: TodoList
+) -> tuple[dict[str, bool], threading.Event, threading.Event]:
+    search = entity.coordinator.calendar.search
+    state = {"armed": False, "failing": False}
+    read = threading.Event()
+    release = threading.Event()
+
+    def gated(**kwargs):
+        if kwargs.get("todo") and "props" in kwargs:
+            if state["failing"]:
+                raise OSError("poll failed")
+            if state["armed"]:
+                state["armed"] = False
+                found = todos.search(**kwargs)
+                read.set()
+                release.wait(5)
+                return found
+        return todos.search(**kwargs)
+
+    search.side_effect = gated
+    return state, read, release
+
+
+async def test_a_poll_read_before_the_write_landed_and_kept_after_it_spares_a_tick(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    entity = _entity(hass)
+    coordinator = entity.coordinator
+    state, read, release_poll = _gate_polls(entity, todos)
+    held, release_put = _hold_first_put(todos)
+
+    first = _tick_in_list(hass)
+    await hass.async_add_executor_job(held.wait, 5)
+    state["armed"] = True
+    poll = hass.async_create_task(coordinator.async_refresh())
+    await hass.async_add_executor_job(read.wait, 5)
+    notify = coordinator.async_update_listeners
+    shown, second = [], []
+
+    def tick_on_the_poll_result():
+        notify()
+        if state.pop("fire", False):
+            shown.append(entity.todo_items[0])
+            second.append(
+                hass.async_create_task(
+                    entity.async_update_todo_item(
+                        dataclasses.replace(shown[0], status=TodoItemStatus.COMPLETED)
+                    )
+                )
+            )
+
+    coordinator.async_update_listeners = tick_on_the_poll_result
+    release_put.set()
+    while coordinator.epoch == 0:
+        await asyncio.sleep(0.01)
+    state["fire"] = True
+    release_poll.set()
+    await poll
+    await asyncio.gather(first, *second)
+
+    assert shown[0].due == date(2026, 11, 10)
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
+
+
+async def test_a_tick_from_a_list_a_failed_refresh_left_stale_ticks_once(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    entity = _entity(hass)
+    state, _, _ = _gate_polls(entity, todos)
+    put = todos.client.put
+
+    def failing_after(*args, **kwargs):
+        result = put(*args, **kwargs)
+        state["failing"] = True
+        return result
+
+    todos.client.put = failing_after
+    await _update_at_once(hass, {"item": "milk", "status": "completed"})
+    assert entity.todo_items[0].due == date(2026, 11, 10)
+
+    await _update_at_once(hass, {"item": "milk", "status": "completed"})
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)

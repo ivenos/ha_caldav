@@ -110,6 +110,7 @@ class CalendarSnapshot:
     next_event: CalendarEvent | None = None
     extras: dict[str, Any] = field(default_factory=dict)
     todos: list[TodoItem] = field(default_factory=list)
+    todos_epoch: int = 0
 
 
 @dataclass
@@ -273,6 +274,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         # before the write can be told from one that started after it.
         self._etag_epoch = 0
         self._epoch_read = 0
+        self._todos_epoch = 0
         self._etag_window: set[str] = set()
         self.rrules: dict[str, str] = {}
         self._views: dict[tuple[Any, ...], tuple[datetime, dict[str, _Parsed]]] = {}
@@ -391,6 +393,11 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
             if (event := to_event(vevent, self._rule_for(vevent))) is not None
         ]
 
+    @property
+    def epoch(self) -> int:
+        """Return the count of writes that made etags stale so far."""
+        return self._etag_epoch
+
     def forget_etags(self, name: str, keys: tuple[str, ...]) -> None:
         """Drop the etags a write has just made stale, and move the epoch.
 
@@ -467,6 +474,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
             next_event=upcoming[1] if upcoming is not None else None,
             extras=read_extras(upcoming[0]) if upcoming is not None else {},
             todos=list(self.halves["todos"].cached or []),
+            todos_epoch=self._todos_epoch,
         )
 
     async def _async_fetch(self, start: datetime, end: datetime) -> bool:
@@ -538,6 +546,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
 
     def _commit_todos(self, read: _TodoRead) -> None:
         self.halves["todos"].cached = read.items
+        self._todos_epoch = read.epoch
         self.reminders["todos"] = read.reminders
         with self.etag_lock:
             if read.etags is None or read.epoch != self._etag_epoch:
@@ -881,7 +890,7 @@ def shown_occurrence(item: Any, master: Any) -> Any:
     or at its DUE without one. One they closed while the series goes on is an
     occurrence done there, which the series does not wait on. Where the series
     excludes its own start, as Thunderbird deletes an occurrence, the next one
-    is the current one.
+    is the current one. An RDATE before the start comes before all of them.
     """
     anchor = get_attr_value(master, "dtstart")
     if not isinstance(anchor, date):
@@ -906,15 +915,25 @@ def shown_occurrence(item: Any, master: Any) -> Any:
         return master
 
 
+_SLOT_LINES = frozenset(
+    {"uid", "dtstamp", "recurrence-id", "status", "dtstart", "due"}
+    | {"rrule", "rdate", "exdate", "exrule"}
+)
+
+
 def _next_slot(item: Any, master: Any, anchor: date | None) -> datetime | None:
-    """Return the first occurrence of a series that excludes its start, else None.
+    """Return the occurrence a series is on when that is not its start, else None.
 
     Read as the write path reads it, which rolls the series there first.
     """
     if anchor is None or not hasattr(master, "rrule"):
         return None
     try:
-        document = ICalCalendar.from_ical(deepcopy(item.vobject_instance).serialize())
+        copy = deepcopy(item.vobject_instance)
+        for component in copy.contents.get("vtodo", []):
+            for name in set(component.contents) - _SLOT_LINES:
+                del component.contents[name]
+        document = ICalCalendar.from_ical(copy.serialize())
         vtodo = collapse_repeated(series_vtodo(document))
         return first_slot(vtodo)
     except Exception as err:  # noqa: BLE001
@@ -925,7 +944,10 @@ def _next_slot(item: Any, master: Any, anchor: date | None) -> datetime | None:
 def _moved_on(master: Any, anchor: date, slot: datetime) -> Any:
     """Return a copy of the master on the occurrence given, as the list shows it."""
     moved = deepcopy(master)
-    delta = slot.replace(tzinfo=None) - as_datetime(anchor).replace(tzinfo=None)
+    start = as_datetime(anchor)
+    if start.tzinfo is not None and slot.tzinfo is not None:
+        slot = slot.astimezone(start.tzinfo)
+    delta = slot.replace(tzinfo=None) - start.replace(tzinfo=None)
     zone = anchor.tzinfo if isinstance(anchor, datetime) else None
     for name in ("dtstart", "due"):
         if (line := getattr(moved, name, None)) is not None:

@@ -650,10 +650,65 @@ async def test_deleting_a_calendar_removes_it_and_its_entities(
     assert registry.async_get("todo.personal") is None
 
 
-async def test_deleting_an_ambiguous_calendar_is_refused(
+async def test_deleting_a_calendar_by_a_name_a_template_left_a_space_on_finds_it(
     hass: HomeAssistant,
 ) -> None:
-    first, second = _calendar("Personal"), _calendar("Personal")
+    calendar = _calendar("Personal")
+    entry = await _setup(hass, [calendar])
+
+    with (
+        patch("custom_components.ha_caldav.services.delete_calendar") as delete,
+        patch("custom_components.ha_caldav.caldav.DAVClient") as client,
+    ):
+        client.return_value.principal.return_value.calendars.return_value = []
+        await hass.services.async_call(
+            DOMAIN,
+            "delete_calendar",
+            {"config_entry_id": entry.entry_id, "name": " Personal "},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+
+    assert delete.call_args.args[0] is calendar
+
+
+@pytest.mark.parametrize(
+    "names",
+    [("Personal ",), ("Personal", "Personal ")],
+    ids=["alone", "beside_one_without_the_space"],
+)
+async def test_a_calendar_whose_own_name_ends_in_a_space_is_deleted_by_that_name(
+    hass: HomeAssistant, names: tuple[str, ...]
+) -> None:
+    calendars = [_calendar(name) for name in names]
+    calendars[-1].url = "https://cloud.example.com/remote.php/dav/spaced"
+    entry = await _setup(hass, calendars)
+
+    with (
+        patch("custom_components.ha_caldav.services.delete_calendar") as delete,
+        patch("custom_components.ha_caldav.caldav.DAVClient") as client,
+    ):
+        client.return_value.principal.return_value.calendars.return_value = []
+        await hass.services.async_call(
+            DOMAIN,
+            "delete_calendar",
+            {"config_entry_id": entry.entry_id, "name": "Personal "},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+
+    assert delete.call_args.args[0] is calendars[-1]
+
+
+@pytest.mark.parametrize(
+    ("names", "named"),
+    [(("Personal", "Personal"), "Personal"), (("Personal", "Personal "), " Personal")],
+    ids=["same_name", "same_name_without_spaces"],
+)
+async def test_deleting_an_ambiguous_calendar_is_refused(
+    hass: HomeAssistant, names: tuple[str, str], named: str
+) -> None:
+    first, second = (_calendar(name) for name in names)
     second.url = "https://cloud.example.com/remote.php/dav/Personal-2"
     entry = await _setup(hass, [first, second])
 
@@ -664,7 +719,7 @@ async def test_deleting_an_ambiguous_calendar_is_refused(
         await hass.services.async_call(
             DOMAIN,
             "delete_calendar",
-            {"config_entry_id": entry.entry_id, "name": "Personal"},
+            {"config_entry_id": entry.entry_id, "name": named},
             blocking=True,
         )
 
@@ -2344,6 +2399,31 @@ async def test_an_event_is_created_in_the_zone_it_names(hass: HomeAssistant) -> 
     assert "TZID:America/New_York" in body
 
 
+@pytest.mark.parametrize("blank", ["", " "])
+async def test_an_event_created_with_a_blank_time_zone_lands_in_the_local_zone(
+    hass: HomeAssistant, blank: str
+) -> None:
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    calendar = _calendar("Personal")
+    _record_writes(calendar)
+    await _setup(hass, [calendar])
+
+    await hass.services.async_call(
+        DOMAIN,
+        "create_event",
+        {
+            "entity_id": "calendar.personal",
+            "summary": "Standup",
+            "start_date_time": "2026-07-06 09:00:00",
+            "end_date_time": "2026-07-06 10:00:00",
+            "time_zone": blank,
+        },
+        blocking=True,
+    )
+
+    assert "DTSTART;TZID=Europe/Berlin:20260706T090000" in calendar.client.bodies[-1]
+
+
 async def test_an_update_hands_the_zone_it_names_to_the_write(
     hass: HomeAssistant,
 ) -> None:
@@ -2384,6 +2464,48 @@ async def test_a_zone_nobody_knows_is_refused(hass: HomeAssistant) -> None:
         )
 
     assert refusal.value.translation_key == "unknown_time_zone"
+
+
+@pytest.mark.parametrize("blank", ["", " "])
+async def test_a_time_zone_a_template_rendered_blank_reads_as_left_out(
+    hass: HomeAssistant, blank: str
+) -> None:
+    await _setup(hass)
+
+    with patch("custom_components.ha_caldav.calendar.update_event") as update:
+        await hass.services.async_call(
+            DOMAIN,
+            "update_event",
+            {
+                "entity_id": "calendar.personal",
+                "uid": "uid-1",
+                "start_date_time": "2026-07-06 09:00:00",
+                "time_zone": blank,
+            },
+            blocking=True,
+        )
+
+    assert "time_zone" not in update.call_args.args[2]
+
+
+@pytest.mark.parametrize("blank", ["", " "])
+async def test_an_update_naming_only_a_blank_time_zone_is_refused(
+    hass: HomeAssistant, blank: str
+) -> None:
+    await _setup(hass)
+
+    with (
+        patch("custom_components.ha_caldav.calendar.update_event") as update,
+        pytest.raises(vol.Invalid),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            "update_event",
+            {"entity_id": "calendar.personal", "uid": "uid-1", "time_zone": blank},
+            blocking=True,
+        )
+
+    update.assert_not_called()
 
 
 async def test_an_alarm_takes_a_fixed_time_instead_of_an_offset(

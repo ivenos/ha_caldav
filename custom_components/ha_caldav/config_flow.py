@@ -40,6 +40,7 @@ from homeassistant.helpers.selector import (
 )
 import voluptuous as vol
 
+from . import async_noted_copies
 from .capability import Delegation, account_calendars
 from .connection import (
     UNREACHABLE,
@@ -189,7 +190,9 @@ class HaCaldavConfigFlow(ConfigFlow, domain=DOMAIN):
                     unique_id=unique_id,
                     title=title,
                     data={**cleaned, CONF_URL: url, CONF_PRINCIPAL: principal},
-                    options=_options_on(entry.options, listing),
+                    options=_options_on(
+                        entry.options, listing, async_noted_copies(self.hass, entry)
+                    ),
                 )
             errors["base"] = error
             suggested = cleaned
@@ -565,12 +568,14 @@ def _listing(
 def _options_on(
     options: Mapping[str, Any],
     listing: tuple[list[caldav.Calendar], list[Delegation]] | None,
+    noted: Mapping[str, list[str]],
 ) -> dict[str, Any]:
     """Return the options without the calendars the account does not hold.
 
     A selection with nothing left falls back to every calendar. A delegated
     home that did not answer may still hold what it is not listed with, and
-    setup moves what a calendar left out for its copy holds.
+    setup moves what a calendar left out for its copy holds, and what a
+    calendar no longer listed holds onto a copy its entities note.
     """
     kept = dict(options)
     if listing is None:
@@ -582,7 +587,11 @@ def _options_on(
     names = {display_name(calendar) for calendar in calendars}
 
     def there(key: str) -> bool:
-        return key in held or key.startswith(homes)
+        return (
+            key in held
+            or key.startswith(homes)
+            or any(copy in held for copy in noted.get(key, ()))
+        )
 
     if selected := options.get(CONF_CALENDARS):
         if rest := [item for item in selected if there(item) or item in names]:

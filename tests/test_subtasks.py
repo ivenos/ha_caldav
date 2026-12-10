@@ -159,6 +159,56 @@ def test_a_recurring_parent_closes_its_subtasks_and_moves_on() -> None:
     assert todos.held()["shop"]["DUE"].dt.isoformat() == "2026-07-17"
 
 
+def test_a_tick_names_every_repeating_item_it_moved_on() -> None:
+    todos = TodoList(
+        _task("shop", "DUE;VALUE=DATE:20260710", "RRULE:FREQ=WEEKLY"),
+        _under("milk", "shop", "DUE;VALUE=DATE:20260710", "RRULE:FREQ=WEEKLY"),
+        _under("eggs", "shop"),
+    )
+    moved: set[str] = set()
+
+    update_todo(todos, "shop", {"status": "COMPLETED"}, as_shown=False, moved_on=moved)
+
+    assert moved == {"shop", "milk"}
+
+
+def test_a_parent_tick_leaves_a_subtask_whose_occurrence_was_done_already() -> None:
+    todos = TodoList(
+        _task("shop"),
+        _under("milk", "shop", "DUE;VALUE=DATE:20260717", "RRULE:FREQ=WEEKLY"),
+        _under("oat", "milk"),
+    )
+
+    update_todo(todos, "shop", {"status": "COMPLETED"}, as_shown=False, spared={"milk"})
+
+    assert todos.statuses() == {
+        "shop": "COMPLETED",
+        "milk": "NEEDS-ACTION",
+        "oat": "NEEDS-ACTION",
+    }
+    assert todos.held()["milk"]["DUE"].dt.isoformat() == "2026-07-17"
+
+
+def test_a_tick_of_an_occurrence_done_already_writes_only_the_rest() -> None:
+    todos = TodoList(_task("milk", "DUE;VALUE=DATE:20260717", "RRULE:FREQ=WEEKLY"))
+
+    update_todo(todos, "milk", {"status": "COMPLETED"}, as_shown=False, spared={"milk"})
+    update_todo(
+        todos,
+        "milk",
+        {"status": "COMPLETED", "summary": "Oat milk"},
+        as_shown=False,
+        spared={"milk"},
+    )
+
+    milk = todos.held()["milk"]
+    assert len(todos.client.puts) == 1
+    assert (str(milk["SUMMARY"]), milk["DUE"].dt.isoformat()) == (
+        "Oat milk",
+        "2026-07-17",
+    )
+
+
 def test_a_parent_stays_open_when_a_subtask_could_not_be_closed() -> None:
     todos = TodoList(_task("shop"), _under("milk", "shop"))
     todos.client.fail_from = 0

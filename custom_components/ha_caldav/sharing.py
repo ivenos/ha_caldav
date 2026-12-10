@@ -162,9 +162,10 @@ def _href(dialect: str, user: str) -> str:
     email address. Any other value that already is an address is left alone.
     """
     user = user.strip()
-    if dialect == _OC and _email(user):
+    if _email(user):
+        address = user[len("mailto:") :]
         # Nextcloud drops a sharee sent as mailto: without a word.
-        user = user.split(":", 1)[1]
+        user = address if dialect == _OC else f"mailto:{address}"
     if ":" in user or "/" in user:
         return user
     if dialect == _OC:
@@ -178,7 +179,9 @@ def _principals(client: caldav.DAVClient, user: str) -> list[str]:
     Nextcloud lists a share made by address under the principal. RFC 3744
     matches a search by substring, so each answer is checked whole.
     """
-    address = user.strip().removeprefix("mailto:")
+    address = user.strip()
+    if _email(address):
+        address = address[len("mailto:") :]
     if "@" not in address or ":" in address or "/" in address:
         return []
     # Nextcloud finds no address searched for with its mailto: scheme.

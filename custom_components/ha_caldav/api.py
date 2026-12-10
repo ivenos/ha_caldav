@@ -1583,22 +1583,36 @@ def _added_before(vtodo: Any) -> datetime | None:
 def _dated_from(vtodo: Any, early: datetime, data: dict[str, Any]) -> dict[str, Any]:
     """Return the fields as meant for a series the list shows on an earlier RDATE.
 
-    A date the list showed is left as it is. Another one moves the series onto
-    that RDATE first, which the series then starts from.
+    A date the list showed is left as it is. A new time on the same day is one
+    for the series, and the RDATE takes it too. Another day moves the series
+    onto that RDATE first, which the series then starts from.
     """
-    anchor = vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt
+    anchor_key = "DTSTART" if "DTSTART" in vtodo else "DUE"
+    anchor = vtodo[anchor_key].dt
     zone = anchor.tzinfo if isinstance(anchor, datetime) else None
     delta = _wall_delta(as_datetime(anchor), early)
     kept = dict(data)
+    shown: dict[str, Any] = {}
     for name, key in (("start", "DTSTART"), ("due", "DUE")):
         wanted = kept.get(name)
         if key in vtodo and isinstance(wanted, date):
-            shown = shifted(vtodo[key].dt, delta, zone)
-            if isinstance(wanted, datetime) == isinstance(shown, datetime) and (
-                to_utc(wanted) == to_utc(shown)
+            shown[name] = shifted(vtodo[key].dt, delta, zone)
+            if isinstance(wanted, datetime) == isinstance(shown[name], datetime) and (
+                to_utc(wanted) == to_utc(shown[name])
             ):
                 del kept[name]
-    if "start" in kept or "due" in kept:
+    changed = [name for name in ("start", "due") if name in kept]
+    if changed and all(
+        name in shown and _same_day(kept[name], shown[name], zone) for name in changed
+    ):
+        if (own := "start" if anchor_key == "DTSTART" else "due") in kept:
+            _retime_added(
+                vtodo, early, _wall(kept[own], zone) - _wall(shown[own], zone), zone
+            )
+        for name in changed:
+            kept[name] = shifted(kept[name], -delta, zone)
+        return kept
+    if changed:
         for key in ("DTSTART", "DUE"):
             if key in vtodo:
                 replace(vtodo, key.lower(), shifted(vtodo[key].dt, delta, zone))
@@ -1606,6 +1620,44 @@ def _dated_from(vtodo: Any, early: datetime, data: dict[str, Any]) -> dict[str, 
         replace(vtodo, "rrule", framed_rule(vtodo["RRULE"], moved))
         _drop_dates_through(vtodo, early)
     return kept
+
+
+def _wall(value: datetime, zone: Any) -> datetime:
+    """Return a moment as the series' wall clock reads it, without a zone."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(zone or dt_util.get_default_time_zone()).replace(
+        tzinfo=None
+    )
+
+
+def _same_day(wanted: Any, shown: Any, zone: Any) -> bool:
+    """Return whether both are times on the same day of the series' wall clock."""
+    if not isinstance(wanted, datetime) or not isinstance(shown, datetime):
+        return False
+    return _wall(wanted, zone).date() == _wall(shown, zone).date()
+
+
+def _retime_added(vtodo: Any, moment: datetime, change: timedelta, zone: Any) -> None:
+    """Move the RDATE value at the moment by a change of its wall clock."""
+    start = as_datetime(vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt)
+    limit = to_utc(moment)
+    entries = vtodo["RDATE"] if isinstance(vtodo["RDATE"], list) else [vtodo["RDATE"]]
+    kept = []
+    for entry in entries:
+        values = [
+            shifted(item.dt, change, zone)
+            if to_utc(_like(as_datetime(start_of(item.dt)), start)) == limit
+            else item.dt
+            for item in holders(entry)
+        ]
+        if values == [item.dt for item in holders(entry)]:
+            kept.append(entry)
+            continue
+        rebuilt = vDDDLists(values)
+        rebuilt.params = entry.params
+        kept.append(rebuilt)
+    vtodo["RDATE"] = kept if len(kept) > 1 else kept[0]
 
 
 def _upcoming(vtodo: Any, until: datetime | None = None) -> list[Any] | None:

@@ -10,7 +10,9 @@ from homeassistant.util import dt as dt_util
 from icalendar import Calendar as ICalendar
 import pytest
 import recurring_ical_events
+import vobject
 
+from custom_components.ha_caldav.coordinator import to_event
 from custom_components.ha_caldav.errors import Refused
 from custom_components.ha_caldav.recurrence import (
     delete_event,
@@ -6297,3 +6299,126 @@ def test_an_edit_from_an_added_date_reaches_past_the_next_changed_occurrence() -
         "08-03 11": "New",
         "08-10 11": "New",
     }
+
+
+ADDED_FIRST_DATE_LEFT = EXCLUDED_START_SERIES.replace(
+    "RRULE:FREQ=WEEKLY\n", "RRULE:FREQ=WEEKLY;COUNT=4\nRDATE:20260708T090000Z\n"
+)
+
+
+def test_a_new_time_from_an_added_first_date_left_keeps_the_day_of_the_series() -> None:
+    calendar = FakeCalendar(ADDED_FIRST_DATE_LEFT)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, 8, 10, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 8, 11, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=4;BYDAY=WE",
+        },
+        recurrence_id="2026-07-08 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, day, 10, 0, tzinfo=UTC) for day in (8, 13, 20, 27)
+    ]
+
+
+def test_a_new_time_from_an_added_date_keeps_the_day_of_the_series() -> None:
+    calendar = FakeCalendar(
+        TIMED_SERIES.replace(
+            "RRULE:FREQ=WEEKLY\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4\nRDATE:20260715T090000Z\n",
+        )
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, 15, 10, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 15, 11, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=4;BYDAY=WE",
+        },
+        recurrence_id="2026-07-15 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 13, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 15, 10, 0, tzinfo=UTC),
+        datetime(2026, 7, 20, 10, 0, tzinfo=UTC),
+        datetime(2026, 7, 27, 10, 0, tzinfo=UTC),
+    ]
+
+
+START_CANCELED_INVITATION = EXCLUDED_START_INVITATION.replace(
+    "EXDATE:20260706T090000Z\n", ""
+).replace(
+    "END:VCALENDAR",
+    "BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
+    "RECURRENCE-ID:20260706T090000Z\nDTSTART:20260706T090000Z\n"
+    "DTEND:20260706T100000Z\nSTATUS:CANCELLED\n"
+    "ORGANIZER:mailto:boss@example.com\n"
+    "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\nSUMMARY:Standup\n"
+    "END:VEVENT\nEND:VCALENDAR",
+)
+
+
+def test_a_canceled_start_lets_an_invitation_be_deleted_whole_from_the_next() -> None:
+    calendar = FakeCalendar(START_CANCELED_INVITATION)
+
+    delete_event(
+        calendar,
+        "timed-1",
+        recurrence_id=SECOND_OCCURRENCE,
+        this_and_future=True,
+        addresses=ME,
+    )
+
+    assert calendar.event.deleted
+
+
+def test_a_canceled_start_lets_an_invitation_be_renamed_whole_from_the_next() -> None:
+    calendar = FakeCalendar(START_CANCELED_INVITATION)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Renamed",
+            "dtstart": datetime(2026, 7, 13, 9, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 13, 10, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY",
+        },
+        recurrence_id=SECOND_OCCURRENCE,
+        this_and_future=True,
+        addresses=ME,
+        from_editor=True,
+    )
+
+    assert calendar.created == []
+    assert str(_master(calendar.event.stored())["SUMMARY"]) == "Renamed"
+
+
+def test_a_rename_in_the_dialog_keeps_a_location_with_an_unescaped_comma() -> None:
+    ics = TIMED_SERIES.replace(
+        "SUMMARY:Standup\n", "SUMMARY:Standup\nLOCATION:Main St 1, Berlin\n"
+    ).replace("RRULE:FREQ=WEEKLY\n", "")
+    calendar = FakeCalendar(ics)
+    shown = to_event(vobject.readOne(ics).vevent)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {"summary": "Renamed", "location": shown.location},
+    )
+
+    assert str(_master(calendar.event.stored())["LOCATION"]) == "Main St 1, Berlin"

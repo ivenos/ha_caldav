@@ -1999,21 +1999,24 @@ def test_a_share_made_by_name_is_changed_and_taken_back_by_email(calendar) -> No
     )
 
     other = _shared_with_other(calendar, write=False)
-    emails = [
-        address
-        for address in fetch_address_set(other)
-        if address.lower().startswith("mailto:")
-    ]
-    if not emails:
-        unshare_calendar(calendar, OTHER)
-        missing("email", "second account has no email address")
+    try:
+        emails = [
+            address
+            for address in fetch_address_set(other)
+            if address.lower().startswith("mailto:")
+        ]
+        if not emails:
+            missing("email", "second account has no email address")
 
-    share_calendar(calendar, emails[0], write=True)
-    [share] = read_shares(calendar)
-    assert share["access"] == "read_write"
-    unshare_calendar(calendar, emails[0].removeprefix("mailto:"))
+        share_calendar(calendar, emails[0], write=True)
+        [share] = read_shares(calendar)
+        assert share["access"] == "read_write"
+        unshare_calendar(calendar, emails[0].removeprefix("mailto:"))
 
-    assert read_shares(calendar) == []
+        assert read_shares(calendar) == []
+    finally:
+        if read_shares(calendar):
+            unshare_calendar(calendar, OTHER)
 
 
 def _invitee(calendar) -> tuple[list[str], str, object, list[str], str]:
@@ -2059,7 +2062,10 @@ def _answer_of(text: str, address: str) -> str:
 
 
 def _forget_copies(client, uid: str) -> None:
+    deleted = set()
     while (found := _copy_of(client, uid)) is not None:
+        assert str(found[1].url) not in deleted, f"{found[1].url} outlived its delete"
+        deleted.add(str(found[1].url))
         found[1].delete()
 
 

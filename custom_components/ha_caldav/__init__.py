@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import logging
+from typing import Any
 from urllib.parse import urlparse
 
 import caldav
@@ -246,7 +248,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
     _async_prune_entities(hass, entry, managed, calendars)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     if told is not None:
-        _async_note_listed_copies(hass, entry, calendars, told)
+        _async_note_listed_copies(hass, entry, calendars, told, colors.data or {})
     entry.async_on_unload(
         _async_follow_the_server(
             hass,
@@ -478,21 +480,31 @@ def _async_note_listed_copies(
     entry: HaCaldavConfigEntry,
     calendars: list[caldav.Calendar],
     delegations: list[Delegation],
+    found: Mapping[str, Any],
 ) -> None:
     """Note on the entities of each calendar listed the copies left out for it.
 
     A copy is what its entities move onto once the calendar is no longer listed.
+    One noted in a delegated home that did not answer stays noted.
     """
     copies: dict[str, list[str]] = {}
     for delegation in delegations:
         for copy, kept in delegation.copies.items():
             copies.setdefault(kept, []).append(copy)
     listed = {calendar_key(calendar.url) for calendar in calendars}
+    answered = {key.rpartition("/")[0] for key in found}
     registry = er.async_get(hass)
     for record in er.async_entries_for_config_entry(registry, entry.entry_id):
         key = _registered_key(entry.entry_id, record.unique_id, record.domain)
         if key in listed:
-            async_note_copies(registry, record.entity_id, sorted(copies.get(key, ())))
+            unread = {
+                copy
+                for copy in noted_copies(record)
+                if copy not in listed and copy.rpartition("/")[0] not in answered
+            }
+            async_note_copies(
+                registry, record.entity_id, sorted({*copies.get(key, ()), *unread})
+            )
 
 
 def _is_selected(calendar: caldav.Calendar, selected: list[str]) -> bool:
@@ -547,14 +559,18 @@ def _async_follow_the_server(
 
     It reloads once a loaded calendar is renamed or gone, and once the poll
     finds a calendar the entry should load that the listing left out. One
-    whose entities setup moved onto a copy counts, selected or not. The
-    entities of a calendar missing from _GONE_POLLS polls in a row go. The
+    whose entities setup moved onto a copy counts, selected or not, and so
+    does a copy noted for a calendar no longer listed. The entities of a
+    calendar missing from _GONE_POLLS polls in a row go, not while a copy
+    noted for it is found or its home did not answer. The
     delegated homes are None when the server could not tell them; until it
     does, the listing is asked again for a calendar of a home the poll skips.
     """
     selected = entry.options.get(CONF_CALENDARS)
     previous = colors.data
     missing = dict.fromkeys(_unlisted_keys(hass, entry, listed), 0)
+    noted = async_noted_copies(hass, entry)
+    standins = {copy for key in missing for copy in noted.get(key, ())}
 
     @callback
     def check() -> None:
@@ -580,7 +596,7 @@ def _async_follow_the_server(
             for key, item in found.items()
             if item.calendar
             and key not in listed
-            and (not selected or key in selected or key in left)
+            and (not selected or key in selected or key in left or key in standins)
         }
         if delegated is None:
             wanted |= unread
@@ -588,9 +604,13 @@ def _async_follow_the_server(
             entry.async_create_task(
                 hass, _async_reload_once_listed(hass, entry, client, wanted)
             )
+        answered = {key.rpartition("/")[0] for key in found}
         for key in missing:
-            if key in calendars:
+            copies = noted.get(key, ())
+            if key in calendars or wanted.intersection(copies):
                 missing[key] = 0
+            elif any(copy.rpartition("/")[0] not in answered for copy in copies):
+                continue
             # A delegated home that did not answer this poll may still hold it.
             elif key not in unread or (
                 delegated is not None and key.rpartition("/")[0] not in delegated

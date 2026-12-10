@@ -1232,7 +1232,7 @@ def test_renaming_a_series_shown_on_an_earlier_added_date_keeps_its_days() -> No
     assert shown == [date(2026, 11, day) for day in (11, 12, 14)]
 
 
-def test_a_new_due_time_on_an_earlier_added_date_moves_the_series_onto_it() -> None:
+def test_a_new_due_time_on_an_earlier_added_date_keeps_the_days_of_the_series() -> None:
     berlin = ZoneInfo("Europe/Berlin")
     todos = _on_an_added_date(
         "DTSTART;TZID=Europe/Berlin:20261112T090000",
@@ -1249,10 +1249,35 @@ def test_a_new_due_time_on_an_earlier_added_date_moves_the_series_onto_it() -> N
 
     vtodo = todos.held()["t"]
     assert (vtodo["DTSTART"].dt, vtodo["DUE"].dt) == (
-        datetime(2026, 11, 11, 9, 0, tzinfo=berlin),
-        datetime(2026, 11, 11, 11, 0, tzinfo=berlin),
+        datetime(2026, 11, 12, 9, 0, tzinfo=berlin),
+        datetime(2026, 11, 12, 11, 0, tzinfo=berlin),
     )
-    assert "RDATE" not in vtodo
+    assert [value.dt for value in vtodo["RDATE"].dts] == [
+        datetime(2026, 11, 11, 9, 0, tzinfo=berlin)
+    ]
+    assert _shown_due(todos) == datetime(2026, 11, 11, 11, 0, tzinfo=berlin)
+
+
+def test_a_new_time_on_an_earlier_added_date_moves_it_and_keeps_the_weekday() -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    todos = TodoList(
+        _task(
+            "t",
+            "DUE;TZID=Europe/Berlin:20261110T100000",
+            "RRULE:FREQ=WEEKLY",
+            "RDATE;TZID=Europe/Berlin:20261108T100000",
+        )
+    )
+
+    update_todo(
+        todos, "t", {"due": datetime(2026, 11, 8, 11, tzinfo=berlin)}, as_shown=False
+    )
+    shown = []
+    for _ in range(3):
+        shown.append(_shown_due(todos))
+        update_todo(todos, "t", {"status": "COMPLETED"}, as_shown=False)
+
+    assert shown == [datetime(2026, 11, day, 11, tzinfo=berlin) for day in (8, 10, 17)]
 
 
 def test_ticking_off_an_earlier_added_date_changed_elsewhere_drops_both() -> None:

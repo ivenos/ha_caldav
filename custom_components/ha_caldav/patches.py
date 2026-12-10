@@ -13,6 +13,7 @@ from caldav.lib import vcal
 from caldav.lib.python_utilities import to_normal_str
 from caldav.lib.url import URL
 from vobject import icalendar as vobject_icalendar
+from vobject.base import ContentLine
 
 # caldav's own rule for this eats the line break behind the date, as SOGo writes it.
 _DATE_COMPLETED = re.compile(r"^COMPLETED(?:;VALUE=DATE)?:(\d{8})$", re.MULTILINE)
@@ -38,6 +39,9 @@ def apply() -> None:
         vcal.fix = _dated_completion_fixed(vcal.fix)
     if not getattr(vobject_icalendar.getTzid, "ha_caldav", False):
         vobject_icalendar.getTzid = _named_zones_first(vobject_icalendar.getTzid)
+    text = vobject_icalendar.TextBehavior
+    if not getattr(text.decode, "ha_caldav", False) and _cuts_at_commas(text):
+        text.decode = _read_whole(text.decode)
     report = caldav.Calendar._request_report_build_resultlist
     if not getattr(report, "ha_caldav", False):
         caldav.Calendar._request_report_build_resultlist = _members_as_named(report)
@@ -79,6 +83,33 @@ def _named_zones_first(original: Any) -> Any:
 
     get_tzid.ha_caldav = True  # type: ignore[attr-defined]
     return get_tzid
+
+
+def _cuts_at_commas(behavior: Any) -> bool:
+    """Return whether vobject keeps only the text before an unescaped comma."""
+    line = ContentLine("SUMMARY", [], "a,b", encoded=True)
+    behavior.decode(line)
+    return line.value != "a,b"
+
+
+def _read_whole(original: Any) -> Any:
+    """Return vobject's text decoding with a single value read whole.
+
+    vobject 0.9.9 reads it as a list and keeps the first item, 0.9.10 reads it whole.
+    """
+
+    def decode(cls: Any, line: Any) -> None:
+        encoding = str(getattr(line, "encoding_param", "") or "")
+        if not line.encoded or encoding.upper() == cls.base64string:
+            original.__func__(cls, line)
+            return
+        line.value = vobject_icalendar.stringToTextValues(
+            line.value, listSeparator=None
+        )[0]
+        line.encoded = False
+
+    decode.ha_caldav = True  # type: ignore[attr-defined]
+    return classmethod(decode)
 
 
 def _members_as_named(original: Any) -> Any:

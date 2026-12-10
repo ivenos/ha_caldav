@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
 from functools import partial
 from typing import Any
 
@@ -67,7 +66,7 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
             else TodoListEntityFeature(0)
         )
         self._attr_unique_id = todo_unique_id(entry.entry_id, managed.calendar.url)
-        self._moved_past: dict[str, tuple[int, tuple[date | datetime | None, ...]]] = {}
+        self._moved_past: dict[str, tuple[int, tuple[tuple[Any, Any], ...]]] = {}
 
     @property
     def todo_items(self) -> list[TodoItem] | None:
@@ -78,10 +77,14 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
     def _own_address(self) -> str | None:
         return self.addresses[0] if self.addresses else None
 
-    def _listing(self) -> tuple[int, dict[str, TodoItem]]:
+    def _listing(self) -> tuple[int, dict[str, tuple[Any, Any]]]:
         if (data := self.coordinator.data) is None:
             return 0, {}
-        return data.todos_epoch, {each.uid: each for each in data.todos if each.uid}
+        return data.todos_epoch, {
+            each.uid: (each.due, data.todo_slots.get(each.uid))
+            for each in data.todos
+            if each.uid
+        }
 
     def every_etag(self) -> tuple[str, tuple[str, ...]]:
         """Return what a write that reaches subtasks and parents makes stale."""
@@ -162,7 +165,7 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
         self,
         uid: str,
         data: dict[str, Any],
-        listing: tuple[int, dict[str, TodoItem]],
+        listing: tuple[int, dict[str, tuple[Any, Any]]],
         expected_etag: str | None,
         own_address: str | None = None,
         as_shown: bool = False,
@@ -179,7 +182,7 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
             for each, (written, past) in self._moved_past.items()
             if (shown := seen.get(each)) is not None
             and epoch <= written
-            and shown.due in past
+            and shown in past
         }
         moved: set[str] = set()
         try:
@@ -199,9 +202,9 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
                 self._moved_past[each] = (
                     self.coordinator.epoch,
                     tuple(
-                        item.due
-                        for item in (listed.get(each), seen.get(each))
-                        if item is not None
+                        shown
+                        for shown in (listed.get(each), seen.get(each))
+                        if shown is not None
                     ),
                 )
 

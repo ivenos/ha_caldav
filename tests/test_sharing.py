@@ -690,3 +690,20 @@ def test_sabre_still_reports_a_failure_no_other_address_explains() -> None:
 
     with pytest.raises(PutError):
         share_calendar(calendar, "ann@example.com", write=False)
+
+
+def test_nextcloud_finds_a_share_again_by_an_upper_case_mailto_address() -> None:
+    calendar = SharedCalendar("oc")
+    share_calendar(calendar, "ann", write=False)
+
+    share_calendar(calendar, "MAILTO:ann@example.com", write=False)
+
+    assert calendar.sharees == {"principal:principals/users/ann": "read"}
+
+
+def test_sabre_is_sent_an_upper_case_mailto_scheme_in_lower_case() -> None:
+    calendar = Sabre()
+
+    share_calendar(calendar, "MAILTO:ann@example.com", write=False)
+
+    assert calendar.sharees == {"mailto:ann@example.com": "read"}

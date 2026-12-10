@@ -84,11 +84,13 @@ def test_the_fixes_go_in_once_however_often_the_integration_is_set_up() -> None:
     apply()
     fix = caldav.lib.vcal.fix
     lookup = vobject.icalendar.getTzid
+    decode = vobject.icalendar.TextBehavior.decode.__func__
 
     apply()
 
     assert caldav.lib.vcal.fix is fix
     assert vobject.icalendar.getTzid is lookup
+    assert vobject.icalendar.TextBehavior.decode.__func__ is decode
     assert len(logging.getLogger("caldav").filters) == 1
 
 
@@ -127,3 +129,19 @@ def test_a_slash_in_a_resource_name_survives_the_report(href: str) -> None:
         "https://dav.test/cal/a%2Fb.ics",
         "https://dav.test/cal/plain%20name.ics",
     ]
+
+
+def test_a_text_with_an_unescaped_comma_is_read_whole() -> None:
+    apply()
+
+    vevent = vobject.readOne(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\n"
+        "UID:e-1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260706T090000Z\r\n"
+        "SUMMARY:Lunch\\, then review\r\nLOCATION:Main St 1, Berlin\r\n"
+        "DESCRIPTION:Bring laptop, charger\\nand notes\r\nEND:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    ).vevent
+
+    assert vevent.summary.value == "Lunch, then review"
+    assert vevent.location.value == "Main St 1, Berlin"
+    assert vevent.description.value == "Bring laptop, charger\nand notes"

@@ -70,6 +70,9 @@ nextcloud)
   other="other"
   docker exec -u www-data -e OC_PASS="$password" "$name" \
     php occ user:add --password-from-env "$other" >/dev/null
+  # Nextcloud 34 allows 20 shares an hour, fewer than the tests make
+  docker exec -u www-data "$name" \
+    php occ config:app:set dav rateLimitShareAddressbookOrCalendar --value=1000 --type=integer >/dev/null
   for account in "$username" "$other"; do
     docker exec -u www-data "$name" \
       php occ user:setting "$account" settings email "$account@example.com" >/dev/null
@@ -101,7 +104,7 @@ baikal)
   docker run -d --name "$name" -p 127.0.0.1:8082:80 "ckulka/baikal:$tag" >/dev/null
   wait_for http://localhost:8082/ 40 2
   # Baikal has only an install wizard, so this seeds it through php; only the nginx image has sqlite3.
-  # No email on the account, or sabre/dav answers 500 when deleting an event with it as attendee but no organizer.
+  # Only the second account has an email: with one on the account, sabre/dav answers 500 when deleting an event with it as attendee but no organizer.
   other="other"
   docker exec -i -e BAIKAL_USER="$username" -e BAIKAL_OTHER="$other" \
     -e BAIKAL_PASSWORD="$password" "$name" php >/dev/null <<'PHP'
@@ -128,8 +131,10 @@ foreach ([$user, getenv("BAIKAL_OTHER")] as $account) {
     $db->prepare("INSERT INTO users (username, digesta1) VALUES (?, ?)")
         ->execute([$account, md5("$account:BaikalDAV:$password")]);
     foreach (["", "/calendar-proxy-read", "/calendar-proxy-write"] as $suffix) {
-        $db->prepare("INSERT INTO principals (uri, displayname) VALUES (?, ?)")
-            ->execute(["principals/$account$suffix", $suffix === "" ? $account : null]);
+        $main = $suffix === "";
+        $email = $main && $account === getenv("BAIKAL_OTHER") ? "$account@example.com" : null;
+        $db->prepare("INSERT INTO principals (uri, displayname, email) VALUES (?, ?, ?)")
+            ->execute(["principals/$account$suffix", $main ? $account : null, $email]);
     }
 }
 

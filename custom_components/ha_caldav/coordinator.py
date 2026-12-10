@@ -111,6 +111,7 @@ class CalendarSnapshot:
     extras: dict[str, Any] = field(default_factory=dict)
     todos: list[TodoItem] = field(default_factory=list)
     todos_epoch: int = 0
+    todo_slots: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -195,6 +196,7 @@ class _TodoRead:
     etags: dict[str, str] | None
     epoch: int = 0
     reminders: list[Reminder] = field(default_factory=list)
+    slots: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -275,6 +277,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         self._etag_epoch = 0
         self._epoch_read = 0
         self._todos_epoch = 0
+        self._todo_slots: dict[str, Any] = {}
         self._etag_window: set[str] = set()
         self.rrules: dict[str, str] = {}
         self._views: dict[tuple[Any, ...], tuple[datetime, dict[str, _Parsed]]] = {}
@@ -475,6 +478,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
             extras=read_extras(upcoming[0]) if upcoming is not None else {},
             todos=list(self.halves["todos"].cached or []),
             todos_epoch=self._todos_epoch,
+            todo_slots=self._todo_slots,
         )
 
     async def _async_fetch(self, start: datetime, end: datetime) -> bool:
@@ -547,6 +551,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
     def _commit_todos(self, read: _TodoRead) -> None:
         self.halves["todos"].cached = read.items
         self._todos_epoch = read.epoch
+        self._todo_slots = read.slots
         self.reminders["todos"] = read.reminders
         with self.etag_lock:
             if read.etags is None or read.epoch != self._etag_epoch:
@@ -720,6 +725,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         found = []
         etags: dict[str, str] = {}
         reminders: list[Reminder] = []
+        slots: dict[str, Any] = {}
         for resource in results:
             master = master_of(resource, "vtodo")
             if master is None:
@@ -734,6 +740,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
                 _LOGGER.debug("Skipping a to-do that cannot be placed: %s", err)
                 continue
             found.append((order, item.uid, parent_of(master), item))
+            slots[item.uid] = get_attr_value(vtodo, "dtstart")
             reminders.extend(alarms)
             etag = resource.props.get(dav.GetEtag.tag)
             if isinstance(etag, str) and item.uid:
@@ -744,6 +751,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
             etags=etags if etags or not found else None,
             epoch=epoch,
             reminders=reminders,
+            slots=slots,
         )
 
     def _sync_changed(self) -> tuple[bool, str | None]:

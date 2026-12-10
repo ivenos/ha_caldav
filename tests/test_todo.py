@@ -1220,3 +1220,58 @@ async def test_a_tick_from_a_list_a_failed_refresh_left_stale_ticks_once(
     await _update_at_once(hass, {"item": "milk", "status": "completed"})
 
     assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
+
+
+async def test_a_series_without_due_moves_on_from_a_list_showing_its_next_start(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", "DTSTART;VALUE=DATE:20261110", "RRULE:FREQ=WEEKLY"))
+    await _setup_slow_list(hass, todos)
+    held, release = _hold_first_put(todos, landed=True)
+
+    first = _tick_in_list(hass)
+    await hass.async_add_executor_job(held.wait, 5)
+    await _entity(hass).coordinator.async_refresh()
+    second = _tick_in_list(hass)
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.gather(first, second)
+
+    assert todos.held()["milk"]["DTSTART"].dt == date(2026, 11, 24)
+
+
+async def test_a_tick_from_the_list_refreshed_after_a_due_change_ticks_once(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", "DUE;VALUE=DATE:20261110", "RRULE:FREQ=WEEKLY"))
+    await _setup_slow_list(hass, todos)
+    put = todos.client.put
+    calls = []
+    held, release = threading.Event(), threading.Event()
+
+    def holding_put(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 2:
+            held.set()
+            release.wait(5)
+        return put(*args, **kwargs)
+
+    todos.client.put = holding_put
+    first = hass.async_create_task(
+        _update_at_once(
+            hass,
+            {"item": "milk", "due_date": "2026-11-12"},
+            {"item": "milk", "status": "completed"},
+        )
+    )
+    await hass.async_add_executor_job(held.wait, 5)
+    shown = _entity(hass).todo_items[0].due
+    third = hass.async_create_task(
+        _update_at_once(hass, {"item": "milk", "status": "completed"})
+    )
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.gather(first, third)
+
+    assert shown == date(2026, 11, 12)
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 19)

@@ -103,7 +103,12 @@ def update_event(
     if this_and_future and occurrence is not None:
         _back_on_its_slot(ical, master, occurrence, data)
     if from_editor:
-        data = _editor_rule(master, data, _offset(ical, master, occurrence))
+        data = _editor_rule(
+            master,
+            data,
+            _offset(ical, master, occurrence),
+            _added_date(ical, master, occurrence),
+        )
     quiet = only_personal(data)
     save = partial(_save, dav_event, ical, addresses=addresses, tag=tag, quiet=quiet)
 
@@ -301,10 +306,18 @@ def _first_shown(ical: Any, master: Any, occurrence: datetime | date) -> bool:
     if "RECURRENCE-ID" in master or ("RRULE" not in master and "RDATE" not in master):
         return False
     head, target = master["DTSTART"].dt, to_utc(occurrence)
-    excluded = {to_utc(value) for value in date_values(master, "EXDATE")}
+    canceled = {
+        to_utc(item["RECURRENCE-ID"].dt)
+        for item in _overrides(ical)
+        if str(item.get("STATUS", "")).upper() == "CANCELLED"
+    }
+    excluded = {to_utc(value) for value in date_values(master, "EXDATE")} | canceled
     if target <= to_utc(head) or to_utc(head) not in excluded:
         return False
-    if any(to_utc(item["RECURRENCE-ID"].dt) < target for item in _overrides(ical)):
+    if any(
+        (when := to_utc(item["RECURRENCE-ID"].dt)) < target and when not in canceled
+        for item in _overrides(ical)
+    ):
         return False
     if any(
         to_utc(start_of(value)) < to_utc(head)
@@ -312,7 +325,10 @@ def _first_shown(ical: Any, master: Any, occurrence: datetime | date) -> bool:
         for value in date_values(master, "RDATE")
     ):
         return False
-    shown = next(_slots_after(master, head), None)
+    shown = next(
+        (slot for slot in _slots_after(master, head) if to_utc(slot) not in canceled),
+        None,
+    )
     return shown is not None and to_utc(shown) == target
 
 
@@ -399,19 +415,42 @@ def _back_on_its_slot(
             replace(split, key.lower(), shifted(split[key].dt, back, _zone(master)))
 
 
+def _added_date(
+    ical: Any, master: Any, occurrence: datetime | date | None
+) -> datetime | date | None:
+    """Return the occurrence when it is a date added by hand off the rule, else None."""
+    if (
+        occurrence is None
+        or "RRULE" not in master
+        or "RECURRENCE-ID" in master
+        or _override(ical, occurrence) is not None
+    ):
+        return None
+    target = to_utc(occurrence)
+    if not any(
+        to_utc(start_of(value)) == target for value in date_values(master, "RDATE")
+    ):
+        return None
+    return None if _on_rule(master, occurrence) else occurrence
+
+
 def _day_shown(value: datetime | date) -> date:
     local = _local(value)
     return local.date() if isinstance(local, datetime) else local
 
 
 def _editor_rule(
-    master: Any, data: dict[str, Any], offset: timedelta
+    master: Any,
+    data: dict[str, Any],
+    offset: timedelta,
+    added: datetime | date | None = None,
 ) -> dict[str, Any]:
     """Return the edit with the rule the Home Assistant editor meant.
 
     Once the start moves, ha-recurrence-rule-editor.ts rebuilds the rule from
     the parts it shows and takes a single day from the start as the browser's
-    time zone reads it, also from an occurrence moved off its slot.
+    time zone reads it, also from an occurrence moved off its slot or a date
+    added by hand.
     """
     sent, stored = data.get("rrule"), master.get("RRULE")
     if not sent or stored is None:
@@ -420,6 +459,14 @@ def _editor_rule(
     start = data.get("dtstart", held)
     slot = shifted(start, -offset, _zone(master)) if offset else start
     shown, own = _local(start), _in_zone_of(slot, held)
+    if (
+        added is not None
+        and _day_shown(start) == _day_shown(added)
+        and _parts(new) == _parts(_unchanged(stored, shown))
+    ):
+        kept = vRecur({k: v for k, v in stored.items() if k not in ("COUNT", "UNTIL")})
+        kept.update({k: v for k, v in new.items() if k in ("COUNT", "UNTIL")})
+        return {**data, "rrule": kept.to_ical().decode("utf-8")}
     if _hidden_from_editor(stored) and _parts(new) == _parts(_unchanged(stored, shown)):
         kept = vRecur({k: v for k, v in stored.items() if k not in ("COUNT", "UNTIL")})
         if _part(stored, "FREQ") == "WEEKLY" and len(stored.get("BYDAY", [])) == 1:

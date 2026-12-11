@@ -63,6 +63,15 @@ tests/live-test.sh nextcloud 31 -- -v    # an image tag, then pytest arguments
 
 - CI runs the live tests against the current and previous [Nextcloud](https://nextcloud.com/) major, [Radicale](https://radicale.org/), [Xandikos](https://www.xandikos.org/), [Baikal](https://sabre.io/baikal/) and [SOGo](https://www.sogo.nu/), on changes and weekly.
 - No hosted test accounts, [iCloud](https://www.icloud.com/calendar/) included.
+- The end-to-end tests in `tests/e2e/` run a real Home Assistant and a real Radicale in throwaway Docker containers and use them through the same API as the Home Assistant frontend:
+
+```bash
+.venv/bin/pytest -m e2e                                                            # the Home Assistant pinned in requirements_test.txt
+HA_IMAGE=ghcr.io/home-assistant/home-assistant:2026.3.1 .venv/bin/pytest -m e2e    # another Home Assistant
+E2E_CODE=/path/to/custom_components .venv/bin/pytest -m e2e                        # other code, such as a release
+```
+
+- CI doesn't run the end-to-end tests. Run them when a change alters what Home Assistant shows or does, and before every release.
 - `.github/scripts/screenshots.sh` rebuilds the README screenshots from a throwaway Home Assistant and Radicale with sample calendars. Run it when a change alters what the calendar or the to-do list shows.
 
 ### Code style

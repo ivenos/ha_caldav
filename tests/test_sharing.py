@@ -38,6 +38,7 @@ class SharedCalendar:
         self.url = URL("https://dav.test/dav.php/calendars/me/work/")
         # Nextcloud resolves an email address to the account it belongs to.
         self.emails = {"ann@example.com": "ann"}
+        self.resolves_emails = True
         self.client = self
         self.dialect = dialect
         self.known = known
@@ -126,7 +127,7 @@ class SharedCalendar:
                 href = change.findtext(f"{D}href")
                 address = href.rsplit("/", 1)[-1].lower()
                 for known, user in self.emails.items():
-                    if known.lower() == address:
+                    if known.lower() == address and self.resolves_emails:
                         href = f"principal:principals/users/{user}"
                 if etree.QName(change).localname == "remove":
                     self.sharees.pop(href, None)
@@ -171,6 +172,32 @@ def test_nextcloud_shares_with_the_account_an_email_address_belongs_to() -> None
     share_calendar(calendar, "ann@example.com", write=False)
 
     assert [share["user"] for share in read_shares(calendar)] == ["ann"]
+
+
+@pytest.mark.parametrize("address", ["ann@example.com", "mailto:ann@example.com"])
+def test_nextcloud_that_takes_no_email_address_shares_with_its_account(
+    address: str,
+) -> None:
+    calendar = SharedCalendar("oc")
+    calendar.resolves_emails = False
+
+    share_calendar(calendar, address, write=False)
+    share_calendar(calendar, address, write=True)
+
+    assert calendar.sharees == {"principal:principals/users/ann": "read-write"}
+
+
+@pytest.mark.parametrize("address", ["ann@example.com", "mailto:ann@example.com"])
+def test_nextcloud_that_takes_no_email_address_unshares_its_account(
+    address: str,
+) -> None:
+    calendar = SharedCalendar("oc")
+    calendar.resolves_emails = False
+    share_calendar(calendar, "ann", write=False)
+
+    unshare_calendar(calendar, address)
+
+    assert calendar.sharees == {}
 
 
 def test_sabre_is_asked_to_share_with_a_principal_or_an_address() -> None:

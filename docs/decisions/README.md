@@ -14,3 +14,4 @@ Reopen one of these with a case it gets wrong, not with a preference.
 | ADR-0008 | Diagnostics keep the names and paths of shared and delegated calendars. | 2026-11-29 | |
 | ADR-0009 | `search_events` returns every occurrence in the requested span, without a limit on their number. | 2026-11-29 | |
 | ADR-0010 | The error for a refused password stays "Invalid authentication", without a hint about app passwords. | 2026-11-29 | |
+| ADR-0011 | ha_caldav doesn't sync lists of the [Local To-do](https://www.home-assistant.io/integrations/local_todo/) integration with the server. A list for both sides is created on the server or with `create_calendar`. | 2026-12-11 | [#13](https://github.com/ivenos/ha_caldav/issues/13) |

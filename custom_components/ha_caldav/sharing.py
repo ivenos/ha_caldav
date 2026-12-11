@@ -102,7 +102,11 @@ def share_calendar(calendar: caldav.Calendar, user: str, write: bool) -> None:
     _require_owned(calendar, props)
     href = _href(dialect, user)
     access = "read-write" if write else "read"
-    sharees = [href, *_principals(calendar.client, user)]
+    found = _principals(calendar.client, user)
+    if dialect == _OC and len(found) == 1:
+        # Nextcloud 35.0.4 no longer takes an email address as a principal.
+        href = _below_root(found[0])
+    sharees = [href, *found]
     shares = read_shares(calendar)
     before = {(share["href"], share["access"]) for share in shares}
     try:
@@ -154,9 +158,16 @@ def unshare_calendar(calendar: caldav.Calendar, user: str) -> None:
             raise Refused("sharee_unclear", user=user)
         listed = listed or same_name
     if not listed and dialect == _OC and "@" in user:
-        _post(calendar, dialect, href, None)
-        if len(read_shares(calendar)) < len(before):
-            return
+        found = _principals(calendar.client, user)
+        listed = [
+            share for share in before if any(_same(share["href"], key) for key in found)
+        ]
+        if len(listed) > 1:
+            raise Refused("sharee_unclear", user=user)
+        if not listed:
+            _post(calendar, dialect, href, None)
+            if len(read_shares(calendar)) < len(before):
+                return
     if not listed and dialect == _DAV:
         listed = _listed_as(calendar.client, user, href, before, posted=False)
     if not listed:
@@ -289,6 +300,11 @@ def _search(
 
 def _email(href: str) -> bool:
     return href.lower().startswith("mailto:")
+
+
+def _below_root(key: str) -> str:
+    """Return the address Nextcloud shares with for a principal's path."""
+    return "principal:principals/" + key.rstrip("/").split("/principals/", 1)[1]
 
 
 def _short(href: str) -> str:

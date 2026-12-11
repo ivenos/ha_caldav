@@ -53,6 +53,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `delete_calendar` finds a calendar by a name with spaces around it.
 - On Baikal, a calendar can be shared again and unshared under the other name of an account, its user name or its email address, without a server error.
 - On Nextcloud, sharing or unsharing with a user given as a `mailto:` address no longer does nothing.
+- Sharing a calendar by email address, changing that share and taking it back work again on Nextcloud 35.0.4, which no longer takes the address in place of the account.
 - Sharing with an address that starts with `MAILTO:` in capitals works on Baikal and Nextcloud like one with `mailto:`.
 - On Nextcloud, a share with a group is listed by the group's name, spaces included, and can be taken back by that name. When a user and a group carry the same name, taking back a share by that name is refused instead of removing the user's share.
 - A location, description or title another app wrote with a comma it didn't escape, such as `Main St 1, Berlin`, is shown in full and kept when the event is changed in Home Assistant.

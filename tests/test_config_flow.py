@@ -535,7 +535,10 @@ async def test_reconfigure_keeps_calendars_of_a_delegated_home_left_unlisted(
 ) -> None:
     theirs = "/remote.php/dav/calendars/boss/team"
     delegation = Delegation(
-        Mock(url="https://new.example.com/remote.php/dav/calendars/boss/"), [], "boss"
+        Mock(url="https://new.example.com/remote.php/dav/calendars/boss/"),
+        [],
+        "boss",
+        listed=False,
     )
     options = {
         CONF_CALENDARS: [theirs],
@@ -1191,6 +1194,35 @@ async def test_the_account_form_tells_two_calendars_of_one_name_apart(
     assert sorted(option["label"] for option in field.config["options"]) == [
         "Personal (dav/Personal)",
         "Personal (shared/Personal)",
+    ]
+
+
+async def test_the_account_form_lists_the_calendars_by_name(
+    hass: HomeAssistant,
+) -> None:
+    entry = await _setup_entry(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with patch(
+        "custom_components.ha_caldav.config_flow._calendar_choices",
+        return_value={
+            "/remote.php/dav/work": "Work",
+            "/remote.php/dav/home": "Household",
+            "/remote.php/dav/diary": "Diary",
+        },
+    ):
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": "account"}
+        )
+
+    field = next(
+        value
+        for key, value in result["data_schema"].schema.items()
+        if key == CONF_CALENDARS
+    )
+    assert [option["label"] for option in field.config["options"]] == [
+        "Diary",
+        "Household",
+        "Work",
     ]
 
 
@@ -2016,3 +2048,70 @@ async def test_reauth_names_a_server_blocking_logins(hass: HomeAssistant) -> Non
 
     assert result["errors"] == {"base": "too_many_attempts"}
     assert entry.data[CONF_PASSWORD] == "secret"
+
+
+async def test_reconfigure_keeps_a_calendar_whose_copy_sits_in_a_home_left_unread(
+    hass: HomeAssistant,
+) -> None:
+    theirs, share = "/dav/boss/team", "/dav/iven/team_shared_by_boss"
+    delegation = Delegation(
+        Mock(url="https://new.example.com/dav/boss/"), [], "boss", listed=False
+    )
+    options = {
+        CONF_CALENDARS: ["/dav/iven/personal", share],
+        CONF_CALENDAR_OPTIONS: {share: {CONF_READ_ONLY: True}},
+    }
+
+    entry = await _reconfigure_onto(
+        hass,
+        options,
+        ([_on_new_server("/dav/iven/personal")], [delegation]),
+        {share: [theirs]},
+    )
+
+    assert entry.options == options
+
+
+async def test_reconfigure_drops_a_gone_calendar_of_a_listed_home(
+    hass: HomeAssistant,
+) -> None:
+    gone = "/dav/boss/gone"
+    delegation = Delegation(Mock(url="https://new.example.com/dav/boss/"), [], "boss")
+    options = {
+        CONF_CALENDARS: [gone],
+        CONF_CALENDAR_OPTIONS: {gone: {CONF_READ_ONLY: True}},
+    }
+
+    entry = await _reconfigure_onto(
+        hass,
+        options,
+        (
+            [_on_new_server("/dav/iven/personal"), _on_new_server("/dav/boss/other")],
+            [delegation],
+        ),
+    )
+
+    assert entry.options == {CONF_CALENDAR_OPTIONS: {}}
+
+
+async def test_reconfigure_drops_a_calendar_gone_both_ways_from_a_listed_home(
+    hass: HomeAssistant,
+) -> None:
+    theirs, share = "/dav/boss/team", "/dav/iven/team_shared_by_boss"
+    delegation = Delegation(Mock(url="https://new.example.com/dav/boss/"), [], "boss")
+    options = {
+        CONF_CALENDARS: [share],
+        CONF_CALENDAR_OPTIONS: {share: {CONF_READ_ONLY: True}},
+    }
+
+    entry = await _reconfigure_onto(
+        hass,
+        options,
+        (
+            [_on_new_server("/dav/iven/personal"), _on_new_server("/dav/boss/other")],
+            [delegation],
+        ),
+        {share: [theirs]},
+    )
+
+    assert entry.options == {CONF_CALENDAR_OPTIONS: {}}

@@ -39,6 +39,9 @@ def apply() -> None:
         vcal.fix = _dated_completion_fixed(vcal.fix)
     if not getattr(vobject_icalendar.getTzid, "ha_caldav", False):
         vobject_icalendar.getTzid = _named_zones_first(vobject_icalendar.getTzid)
+    zones = vobject_icalendar.TimezoneComponent
+    if not getattr(zones.pickTzid, "ha_caldav", False):
+        zones.pickTzid = staticmethod(_zone_keys_first(zones.pickTzid))
     text = vobject_icalendar.TextBehavior
     if not getattr(text.decode, "ha_caldav", False) and _cuts_at_commas(text):
         text.decode = _read_whole(text.decode)
@@ -85,6 +88,23 @@ def _named_zones_first(original: Any) -> Any:
     return get_tzid
 
 
+def _zone_keys_first(original: Any) -> Any:
+    """Return vobject's TZID choice with a zoneinfo zone named by its key.
+
+    vobject names it by its abbreviation, such as EST, which reads back as a
+    zone of that name with a fixed offset.
+    """
+
+    def pick_tzid(tzinfo: Any, allowUTC: bool = False) -> Any:
+        tzid = original(tzinfo, allowUTC)
+        if tzid is not None and isinstance(tzinfo, zoneinfo.ZoneInfo) and tzinfo.key:
+            return tzinfo.key
+        return tzid
+
+    pick_tzid.ha_caldav = True  # type: ignore[attr-defined]
+    return pick_tzid
+
+
 def _cuts_at_commas(behavior: Any) -> bool:
     """Return whether vobject keeps only the text before an unescaped comma."""
     line = ContentLine("SUMMARY", [], "a,b", encoded=True)
@@ -103,9 +123,11 @@ def _read_whole(original: Any) -> Any:
         if not line.encoded or encoding.upper() == cls.base64string:
             original.__func__(cls, line)
             return
-        line.value = vobject_icalendar.stringToTextValues(
-            line.value, listSeparator=None
-        )[0]
+        value = line.value
+        # vobject reads a lone backslash at the end as the text "\\eof".
+        if (len(value) - len(value.rstrip("\\"))) % 2:
+            value += "\\"
+        line.value = vobject_icalendar.stringToTextValues(value, listSeparator=None)[0]
         line.encoded = False
 
     decode.ha_caldav = True  # type: ignore[attr-defined]

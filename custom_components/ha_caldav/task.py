@@ -6,8 +6,9 @@ Reading happens on vobject components, writing on icalendar ones, as in
 
 from __future__ import annotations
 
+from collections.abc import Callable, Collection
 from contextlib import suppress
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from homeassistant.util import dt as dt_util
@@ -36,6 +37,7 @@ from .extras import (
     read_extras,
     replace,
     replace_text,
+    shifted,
     to_utc,
 )
 
@@ -203,10 +205,12 @@ def apply_fields(
     data: dict[str, Any],
     own_address: str | None = None,
     folded: bool = False,
+    exceptions: Collection[Any] = (),
 ) -> None:
     """Write the named fields onto an icalendar VTODO.
 
     Only keys present in ``data`` are touched; an explicit None clears one.
+    Exceptions of a series move with it.
     """
     span = _span(vtodo)
     if "summary" in data:
@@ -225,7 +229,13 @@ def apply_fields(
         _set_moment(vtodo, "DUE", data["due"])
     if _span(vtodo) != span:
         _check_span(vtodo)
+        if "RRULE" in vtodo and "rrule" not in data:
+            move = _move_dates(vtodo, next((v for v in span if v is not None), None))
+            _keep_added_dues(vtodo, span)
+            for exception in exceptions if move else ():
+                _shift_exception(exception, move)
         if "RRULE" in vtodo and "rrule" not in data and (anchor := _anchor(vtodo)):
+            _date_until(vtodo, next((v for v in span if v is not None), None), anchor)
             replace(vtodo, "rrule", framed_rule(vtodo["RRULE"], anchor))
         if (anchor := _anchor(vtodo)) is not None:
             _retype_dates(vtodo, next((v for v in span if v is not None), None), anchor)
@@ -247,6 +257,112 @@ def apply_fields(
         extras[ATTR_ALARMS] = _anchored(vtodo, extras[ATTR_ALARMS])
     if extras:
         apply_extras(vtodo, extras, own_address)
+
+
+def _move_dates(vtodo: Any, old: Any) -> Callable[[Any], Any] | None:
+    """Move the EXDATE values and UNTIL of a series along with its start.
+
+    Returns how a date of the series moves, None if it stays or changes type.
+    """
+    new = _anchor(vtodo)
+    if old is None or new is None:
+        return None
+    zone = old.tzinfo if isinstance(old, datetime) else None
+    if isinstance(old, datetime) != isinstance(new, datetime):
+        zone = zone or getattr(new, "tzinfo", None)
+        delta = days = _day(new, zone) - _day(old, zone)
+    elif isinstance(old, datetime):
+        start = old.replace(tzinfo=None)
+        if new.tzinfo is None and old.tzinfo is not None:
+            moved = (
+                new.replace(tzinfo=dt_util.get_default_time_zone())
+                .astimezone(old.tzinfo)
+                .replace(tzinfo=None)
+            )
+        elif new.tzinfo is None:
+            moved = new
+        elif old.tzinfo:
+            moved = new.astimezone(old.tzinfo).replace(tzinfo=None)
+        else:
+            moved = dt_util.as_local(new).replace(tzinfo=None)
+        delta = moved - start
+        days = moved.date() - start.date()
+    else:
+        delta = days = new - old
+    if not delta:
+        return None
+
+    def _moved(value: Any) -> Any:
+        if not isinstance(value, datetime):
+            return value + days
+        return shifted(value, delta, zone)
+
+    values = date_values(vtodo, "EXDATE")
+    if values and not any(isinstance(value, tuple) for value in values):
+        vtodo.pop("EXDATE")
+        for value in values:
+            vtodo.add("EXDATE", vDDDTypes(_moved(value)))
+    recur = vtodo["RRULE"]
+    if until := recur.get("UNTIL"):
+        with suppress(OverflowError):
+            recur["UNTIL"] = [_moved(until[0])]
+    return _moved if isinstance(old, datetime) == isinstance(new, datetime) else None
+
+
+def _shift_exception(component: Any, move: Callable[[Any], Any]) -> None:
+    for key in ("RECURRENCE-ID", "DTSTART", "DUE"):
+        if key in component:
+            params = component[key].params
+            moved = move(component[key].dt)
+            del component[key]
+            component.add(key, moved)
+            component[key].params = params
+
+
+def _date_until(vtodo: Any, old: Any, anchor: Any) -> None:
+    """Read the UTC UNTIL of a timed series made whole-day on the series' days."""
+    until = vtodo["RRULE"].get("UNTIL")
+    if (
+        isinstance(anchor, datetime)
+        or not isinstance(old, datetime)
+        or not until
+        or not isinstance(until[0], datetime)
+    ):
+        return
+    vtodo["RRULE"]["UNTIL"] = [_day(until[0], old.tzinfo)]
+
+
+def _keep_added_dues(vtodo: Any, span: tuple[Any, ...]) -> None:
+    """Keep the due of every RDATE when the start is cleared or added.
+
+    An RDATE names the start of an occurrence while there is one, else its due.
+    """
+    (old_start, old_due), (start, due) = span, _span(vtodo)
+    if (old_start is None) == (start is None):
+        return
+    if start is None:
+        gap = None if old_due is None else to_utc(old_due) - to_utc(old_start)
+    else:
+        gap = None if due is None else to_utc(start) - to_utc(due)
+    values = date_values(vtodo, "RDATE")
+    if not gap or not values or any(isinstance(value, tuple) for value in values):
+        return
+    zone = getattr(_anchor(vtodo), "tzinfo", None)
+    vtodo.pop("RDATE")
+    for value in values:
+        if isinstance(value, datetime):
+            value = shifted(value, gap, zone)
+        elif not gap % timedelta(days=1):
+            value += gap
+        vtodo.add("RDATE", vDDDTypes(value))
+
+
+def _day(value: Any, zone: Any) -> date:
+    if not isinstance(value, datetime):
+        return value
+    if value.tzinfo is None:
+        return value.date()
+    return value.astimezone(zone).date() if zone else dt_util.as_local(value).date()
 
 
 def _set_moment(vtodo: Any, name: str, value: Any) -> None:
@@ -273,14 +389,16 @@ def _span(vtodo: Any) -> tuple[Any, ...]:
 
 
 def _check_span(vtodo: Any) -> None:
+    if "DTSTART" in vtodo and "DUE" in vtodo:
+        check_span(vtodo["DTSTART"].dt, vtodo["DUE"].dt)
+
+
+def check_span(start: date, due: date) -> None:
     """RFC 5545: DUE is later in time than DTSTART, and shares its value type.
 
     Another client may have set a DTSTART that core never shows, hence the
     start in the refusal.
     """
-    if "DTSTART" not in vtodo or "DUE" not in vtodo:
-        return
-    start, due = vtodo["DTSTART"].dt, vtodo["DUE"].dt
     if isinstance(start, datetime) != isinstance(due, datetime):
         raise Refused("mixed_start_and_due", start=_written_out(start))
     if to_utc(due) < to_utc(start):

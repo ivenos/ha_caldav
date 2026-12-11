@@ -1980,7 +1980,7 @@ def test_sharing_again_by_email_with_the_same_access_is_no_error(calendar) -> No
         if address.lower().startswith("mailto:")
     ]
     if not emails:
-        missing("email", "second account has no email address")
+        missing("share_email", "second account has no email address")
     try:
         share_calendar(calendar, emails[0], write=False)
         share_calendar(calendar, emails[0], write=False)
@@ -2006,7 +2006,7 @@ def test_a_share_made_by_name_is_changed_and_taken_back_by_email(calendar) -> No
             if address.lower().startswith("mailto:")
         ]
         if not emails:
-            missing("email", "second account has no email address")
+            missing("share_email", "second account has no email address")
 
         share_calendar(calendar, emails[0], write=True)
         [share] = read_shares(calendar)

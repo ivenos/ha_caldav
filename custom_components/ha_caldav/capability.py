@@ -94,6 +94,7 @@ class Delegation:
     through its own home, as SOGo's subscription or a share, or through
     several accounts it acts for. Own holds the keys of the account's own
     calendars it shared into this home, which the listing leaves out too.
+    Listed is False when the home could not be listed.
     """
 
     home: Any
@@ -101,6 +102,7 @@ class Delegation:
     owner: str
     copies: Mapping[str, str] = field(default_factory=dict)
     own: frozenset[str] = frozenset()
+    listed: bool = True
 
 
 def fetch_delegations(
@@ -182,6 +184,7 @@ def account_calendars(
             _LOGGER.debug(
                 "Could not list the calendars of %s: %s", delegation.owner, err
             )
+            delegations[index] = replace(delegation, listed=False)
             continue
         theirs = _owners(delegation.home) if delegated else {}
         held.update(theirs)

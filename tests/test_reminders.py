@@ -213,8 +213,37 @@ async def test_only_a_series_with_an_alarm_is_expanded_past_the_days_ahead(
     }
     assert spans == {
         "plain": timedelta(days=7, hours=28),
-        "alarmed": timedelta(days=35, hours=28),
+        "alarmed": timedelta(days=8, hours=28, minutes=15),
     }
+
+
+@pytest.mark.parametrize(
+    ("trigger", "span"),
+    [
+        ("TRIGGER:-P10D", timedelta(days=18, hours=28)),
+        ("TRIGGER:-P60D", timedelta(days=35, hours=28)),
+        ("TRIGGER;VALUE=DATE-TIME:20260720T100000Z", timedelta(days=35, hours=28)),
+    ],
+)
+async def test_a_series_is_expanded_as_far_as_its_alarms_reach(
+    hass: HomeAssistant, trigger: str, span: timedelta
+) -> None:
+    calendar = _calendar(
+        events=[
+            _event(
+                "DTSTART:20260706T120000Z\nDTEND:20260706T130000Z\nRRULE:FREQ=DAILY\n"
+                + _alarm(trigger)
+            )
+        ]
+    )
+
+    with patch(
+        "custom_components.ha_caldav.coordinator.occurrences", wraps=occurrences
+    ) as expand:
+        await _setup(hass, calendar)
+
+    [call] = expand.call_args_list
+    assert call.args[2] - call.args[1] == span
 
 
 async def test_an_alarm_fires_once_however_often_the_calendar_is_polled(

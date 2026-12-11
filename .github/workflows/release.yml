@@ -56,7 +56,8 @@ jobs:
         run: |
           tmp=$(mktemp)
           jq --arg v "${VERSION#v}" '.version = $v' custom_components/ha_caldav/manifest.json > "$tmp"
-          mv "$tmp" custom_components/ha_caldav/manifest.json
+          cat "$tmp" > custom_components/ha_caldav/manifest.json
+          rm "$tmp"
 
       - name: Build zip
         run: |

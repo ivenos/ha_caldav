@@ -1,4 +1,5 @@
 from datetime import timedelta
+from typing import Any
 from unittest.mock import Mock, patch
 
 from caldav.davclient import requests
@@ -26,8 +27,9 @@ from homeassistant.util import dt as dt_util
 import pytest
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
-from custom_components.ha_caldav import async_migrate_entry
+from custom_components.ha_caldav import async_migrate_entry, async_noted_copies
 from custom_components.ha_caldav.capability import Delegation
+from custom_components.ha_caldav.config_flow import _options_on
 from custom_components.ha_caldav.connection import calendar_key
 from custom_components.ha_caldav.const import (
     CONF_CALENDAR_OPTIONS,
@@ -2645,3 +2647,164 @@ async def test_a_calendar_taken_back_goes_when_its_noted_copy_is_gone_too(
     await _load_listing(hass, entry, [personal], [Delegation(home, [], "admin")])
 
     assert calendar_key(share.url) not in "".join(_keys(hass, entry).values())
+
+
+async def _share_kept_for_a_delegated_copy(
+    hass: HomeAssistant, principal: Mock, options: Any = None
+) -> tuple[MockConfigEntry, Mock, Mock, Mock, Mock]:
+    entry, personal, share, theirs = _team(principal)
+    entry.add_to_hass(hass)
+    if options is not None:
+        hass.config_entries.async_update_entry(entry, options=options(personal, share))
+    home = _delegated_home("admin", "team")
+    await _load_listing(
+        hass,
+        entry,
+        [personal, share],
+        [
+            Delegation(
+                home,
+                [],
+                "admin",
+                copies={calendar_key(theirs.url): calendar_key(share.url)},
+            )
+        ],
+    )
+    return entry, personal, share, theirs, home
+
+
+@pytest.mark.parametrize("delegation_first", [True, False])
+async def test_a_kept_calendar_goes_once_the_share_and_the_delegation_are_taken_back(
+    hass: HomeAssistant, principal: Mock, delegation_first: bool
+) -> None:
+    entry, personal, share, _, _ = await _share_kept_for_a_delegated_copy(
+        hass, principal
+    )
+    if delegation_first:
+        await _load_listing(hass, entry, [personal, share], [])
+        assert calendar_key(share.url) in "".join(_keys(hass, entry).values())
+    principal.calendars.return_value = [personal]
+    _home_set(principal)
+
+    await _load_listing(hass, entry, [personal], [])
+
+    assert calendar_key(share.url) not in "".join(_keys(hass, entry).values())
+
+
+async def test_a_reconfigure_while_the_delegated_home_is_down_keeps_the_moved_calendar(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry, personal, share, theirs, home = await _share_kept_for_a_delegated_copy(
+        hass,
+        principal,
+        lambda personal, share: {
+            CONF_CALENDARS: [calendar_key(personal.url), calendar_key(share.url)],
+            CONF_CALENDAR_OPTIONS: {calendar_key(share.url): {CONF_READ_ONLY: True}},
+        },
+    )
+    before = _keys(hass, entry)
+    home.get_properties.side_effect = OSError
+    principal.calendars.return_value = [personal]
+    _home_set(principal)
+    down = [Delegation(home, [], "admin", listed=False)]
+    hass.config_entries.async_update_entry(
+        entry,
+        options=_options_on(
+            entry.options, ([personal], down), async_noted_copies(hass, entry)
+        ),
+    )
+    await _load_listing(hass, entry, [personal], down)
+    home.get_properties.side_effect = None
+    await _load_listing(hass, entry, [personal, theirs], down)
+
+    assert _keys(hass, entry) == {
+        entity_id: key.replace(calendar_key(share.url), calendar_key(theirs.url))
+        for entity_id, key in before.items()
+    }
+    assert entry.options[CONF_CALENDAR_OPTIONS] == {
+        calendar_key(theirs.url): {CONF_READ_ONLY: True}
+    }
+
+
+async def test_a_home_the_listing_missed_keeps_the_notes_though_the_poll_reads_it(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry, personal, share, theirs, home = await _share_kept_for_a_delegated_copy(
+        hass,
+        principal,
+        lambda personal, share: {
+            CONF_CALENDARS: [calendar_key(personal.url), calendar_key(share.url)]
+        },
+    )
+    before = _keys(hass, entry)
+    await _load_listing(
+        hass, entry, [personal, share], [Delegation(home, [], "admin", listed=False)]
+    )
+    principal.calendars.return_value = [personal]
+    _home_set(principal)
+
+    await _load_listing(
+        hass, entry, [personal, theirs], [Delegation(home, [], "admin")]
+    )
+
+    assert _keys(hass, entry) == {
+        entity_id: key.replace(calendar_key(share.url), calendar_key(theirs.url))
+        for entity_id, key in before.items()
+    }
+
+
+async def test_a_share_taken_back_stays_while_the_delegations_are_unknown(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry, personal, share, theirs, _ = await _share_kept_for_a_delegated_copy(
+        hass, principal
+    )
+    before = _keys(hass, entry)
+    assert calendar_key(share.url) in "".join(before.values())
+    principal.calendars.return_value = [personal]
+    _home_set(principal)
+
+    await _load_listing(hass, entry, [personal], None)
+
+    assert _keys(hass, entry) == before
+
+
+async def test_a_share_taken_back_while_a_home_delegated_again_is_down_stays(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry, personal, share, theirs, home = await _share_kept_for_a_delegated_copy(
+        hass, principal
+    )
+    before = _keys(hass, entry)
+    await _load_listing(hass, entry, [personal, share], [])
+    assert async_noted_copies(hass, entry) == {}
+    again = [
+        Delegation(
+            home,
+            [],
+            "admin",
+            copies={calendar_key(theirs.url): calendar_key(share.url)},
+        )
+    ]
+    await _load_listing(hass, entry, [personal, share], again)
+    assert async_noted_copies(hass, entry)
+    home.get_properties.side_effect = OSError
+    principal.calendars.return_value = [personal]
+    _home_set(principal)
+
+    await _load_listing(
+        hass, entry, [personal], [Delegation(home, [], "admin", listed=False)]
+    )
+    await _load_listing(
+        hass, entry, [personal], [Delegation(home, [], "admin", listed=False)]
+    )
+
+    assert _keys(hass, entry) == before
+    home.get_properties.side_effect = None
+    await _load_listing(
+        hass, entry, [personal, theirs], [Delegation(home, [], "admin")]
+    )
+    assert _keys(hass, entry) == {
+        e: k.replace(calendar_key(share.url), calendar_key(theirs.url))
+        for e, k in before.items()
+    }

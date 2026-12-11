@@ -361,7 +361,7 @@
       "message": "This calendar is not shared with {user}."
     },
     "sharee_unclear": {
-      "message": "The server cannot tell for sure which share belongs to {user}. Give the user as the list of shares names it."
+      "message": "The server cannot tell for sure which share belongs to {user}. Give its `href` from the list of shares instead."
     },
     "unknown_time_zone": {
       "message": "{time_zone} is not a time zone. Use a name such as America/New_York."

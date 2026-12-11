@@ -69,6 +69,7 @@ from .extras import (
 from .task import (
     Tree,
     apply_fields,
+    check_span,
     closed,
     names_slot,
     parent_uid,
@@ -347,7 +348,12 @@ def update_todo(
     if shown is not vtodo:
         apply_fields(vtodo, {key: data[key] for key in _SERIES if key in data})
         data = {key: value for key, value in data.items() if key != "rrule"}
-    apply_fields(shown, data, own_address, as_shown)
+    exceptions = [
+        component
+        for component in todo.icalendar_instance.walk("VTODO")
+        if component is not vtodo and "RECURRENCE-ID" in component
+    ]
+    apply_fields(shown, data, own_address, as_shown, exceptions=exceptions)
     closing = closing or (closed(shown) and not was_closed)
     reopening = was_closed and not closed(shown)
     if (closing or reopening) and closed(vtodo) != closed(shown):
@@ -1594,25 +1600,55 @@ def _dated_from(vtodo: Any, early: datetime, data: dict[str, Any]) -> dict[str, 
     kept = dict(data)
     shown: dict[str, Any] = {}
     for name, key in (("start", "DTSTART"), ("due", "DUE")):
+        if key not in vtodo:
+            continue
+        shown[name] = shifted(vtodo[key].dt, delta, zone)
         wanted = kept.get(name)
-        if key in vtodo and isinstance(wanted, date):
-            shown[name] = shifted(vtodo[key].dt, delta, zone)
-            if isinstance(wanted, datetime) == isinstance(shown[name], datetime) and (
-                to_utc(wanted) == to_utc(shown[name])
-            ):
-                del kept[name]
+        if isinstance(wanted, date) and (
+            isinstance(wanted, datetime) == isinstance(shown[name], datetime)
+            and to_utc(wanted) == to_utc(shown[name])
+        ):
+            del kept[name]
     changed = [name for name in ("start", "due") if name in kept]
     if changed and all(
-        name in shown and _same_day(kept[name], shown[name], zone) for name in changed
+        name in shown and _same_day(kept[name], shown[name]) for name in changed
     ):
-        if (own := "start" if anchor_key == "DTSTART" else "due") in kept:
+        retyped = any(
+            isinstance(kept[name], datetime) != isinstance(shown[name], datetime)
+            for name in changed
+        )
+        slot = early
+        if isinstance(anchor, datetime) and _whole_day(vtodo, early):
+            if anchor.tzinfo is None:
+                slot = datetime.combine(early.date(), anchor.time())
+            else:
+                slot = datetime.combine(
+                    _local_day(early),
+                    dt_util.as_local(anchor).time(),
+                    dt_util.get_default_time_zone(),
+                ).astimezone(anchor.tzinfo)
+            delta = _wall_delta(anchor, slot)
+            for name, key in (("start", "DTSTART"), ("due", "DUE")):
+                if name in shown:
+                    shown[name] = shifted(vtodo[key].dt, delta, zone)
+        start, due = (kept.get(name, shown.get(name)) for name in ("start", "due"))
+        if start is not None and due is not None:
+            check_span(start, due)
+        own = "start" if anchor_key == "DTSTART" else "due"
+        if not retyped and (own in kept or slot != early):
             _retime_added(
-                vtodo, early, _wall(kept[own], zone) - _wall(shown[own], zone), zone
+                vtodo,
+                early,
+                _wall(kept[own], zone) - _wall(shown[own], zone)
+                if own in kept
+                else timedelta(0),
+                zone,
+                slot,
             )
         for name in changed:
             kept[name] = shifted(kept[name], -delta, zone)
         return kept
-    if changed:
+    if any(kept[name] is not None for name in changed):
         for key in ("DTSTART", "DUE"):
             if key in vtodo:
                 replace(vtodo, key.lower(), shifted(vtodo[key].dt, delta, zone))
@@ -1631,33 +1667,61 @@ def _wall(value: datetime, zone: Any) -> datetime:
     )
 
 
-def _same_day(wanted: Any, shown: Any, zone: Any) -> bool:
-    """Return whether both are times on the same day of the series' wall clock."""
-    if not isinstance(wanted, datetime) or not isinstance(shown, datetime):
+def _same_day(wanted: Any, shown: Any) -> bool:
+    """Return whether both are on the same day as Home Assistant shows it."""
+    if not isinstance(wanted, date) or not isinstance(shown, date):
         return False
-    return _wall(wanted, zone).date() == _wall(shown, zone).date()
+    return _day_of(wanted) == _day_of(shown)
 
 
-def _retime_added(vtodo: Any, moment: datetime, change: timedelta, zone: Any) -> None:
-    """Move the RDATE value at the moment by a change of its wall clock."""
+def _day_of(value: date) -> date:
+    return _local_day(value) if isinstance(value, datetime) else value
+
+
+def _local_day(value: datetime) -> date:
+    return (dt_util.as_local(value) if value.tzinfo else value).date()
+
+
+def _retime_added(
+    vtodo: Any, moment: datetime, change: timedelta, zone: Any, slot: datetime
+) -> None:
+    """Move the RDATE value at the moment by a change of its wall clock.
+
+    A whole day next to timed dates becomes the time of the slot it stands for.
+    """
     start = as_datetime(vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt)
     limit = to_utc(moment)
     entries = vtodo["RDATE"] if isinstance(vtodo["RDATE"], list) else [vtodo["RDATE"]]
     kept = []
     for entry in entries:
-        values = [
-            shifted(item.dt, change, zone)
-            if to_utc(_like(as_datetime(start_of(item.dt)), start)) == limit
-            else item.dt
-            for item in holders(entry)
-        ]
-        if values == [item.dt for item in holders(entry)]:
+        values, timed = [], []
+        for item in holders(entry):
+            if to_utc(_like(as_datetime(start_of(item.dt)), start)) != limit:
+                values.append(item.dt)
+            elif isinstance(item.dt, date) and not isinstance(item.dt, datetime):
+                timed.append(shifted(slot, change, zone))
+            else:
+                values.append(shifted(item.dt, change, zone))
+        if not timed and values == [item.dt for item in holders(entry)]:
             kept.append(entry)
             continue
-        rebuilt = vDDDLists(values)
-        rebuilt.params = entry.params
-        kept.append(rebuilt)
+        if values:
+            rebuilt = vDDDLists(values)
+            rebuilt.params = entry.params
+            kept.append(rebuilt)
+        if timed:
+            kept.append(vDDDLists(timed))
     vtodo["RDATE"] = kept if len(kept) > 1 else kept[0]
+
+
+def _whole_day(vtodo: Any, moment: datetime) -> bool:
+    """Return whether the RDATE at the moment is a date without a time."""
+    start = as_datetime(vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt)
+    return any(
+        not isinstance(value, datetime)
+        and to_utc(_like(as_datetime(value), start)) == to_utc(moment)
+        for value in map(start_of, date_values(vtodo, "RDATE"))
+    )
 
 
 def _upcoming(vtodo: Any, until: datetime | None = None) -> list[Any] | None:

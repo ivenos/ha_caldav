@@ -6359,6 +6359,669 @@ def test_a_new_time_from_an_added_date_keeps_the_day_of_the_series() -> None:
     ]
 
 
+def test_a_new_time_from_an_added_date_another_app_renamed_keeps_the_day() -> None:
+    calendar = FakeCalendar(
+        TIMED_SERIES.replace(
+            "RRULE:FREQ=WEEKLY\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4\nRDATE:20260715T090000Z\n",
+        ).replace(
+            "END:VCALENDAR",
+            "BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
+            "RECURRENCE-ID:20260715T090000Z\nDTSTART:20260715T090000Z\n"
+            "DTEND:20260715T100000Z\nSUMMARY:Standup extra\nEND:VEVENT\n"
+            "END:VCALENDAR",
+        )
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup extra",
+            "dtstart": datetime(2026, 7, 15, 10, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 15, 11, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=4;BYDAY=WE",
+        },
+        recurrence_id="2026-07-15 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 13, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 15, 10, 0, tzinfo=UTC),
+        datetime(2026, 7, 20, 10, 0, tzinfo=UTC),
+        datetime(2026, 7, 27, 10, 0, tzinfo=UTC),
+    ]
+
+
+ADDED_BEFORE_START = TIMED_SERIES.replace(
+    "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\nRRULE:FREQ=WEEKLY\n",
+    "DTSTART:20260713T090000Z\nDTEND:20260713T100000Z\n"
+    "RRULE:FREQ=WEEKLY;COUNT=3\nRDATE:20260708T090000Z\n",
+)
+
+
+def test_a_rename_from_an_added_date_before_the_start_keeps_every_date() -> None:
+    calendar = FakeCalendar(ADDED_BEFORE_START)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Renamed",
+            "dtstart": datetime(2026, 7, 8, 9, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 8, 10, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=3",
+        },
+        recurrence_id="2026-07-08 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, 8, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 13, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 20, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 27, 9, 0, tzinfo=UTC),
+    ]
+    assert str(_master(calendar.event.stored())["SUMMARY"]) == "Renamed"
+
+
+def test_a_new_time_from_an_added_date_before_a_zoned_start_keeps_the_day() -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    calendar = FakeCalendar(
+        ADDED_BEFORE_START.replace(
+            "DTSTART:20260713T090000Z", "DTSTART;TZID=Europe/Berlin:20260713T090000"
+        )
+        .replace("DTEND:20260713T100000Z", "DTEND;TZID=Europe/Berlin:20260713T100000")
+        .replace("RDATE:20260708T090000Z", "RDATE;TZID=Europe/Berlin:20260708T090000")
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, 8, 10, 0, tzinfo=berlin),
+            "dtend": datetime(2026, 7, 8, 11, 0, tzinfo=berlin),
+            "rrule": "FREQ=WEEKLY;COUNT=3;BYDAY=WE",
+        },
+        recurrence_id="2026-07-08 09:00:00+02:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, day, 10, 0, tzinfo=berlin) for day in (8, 13, 20, 27)
+    ]
+
+
+def test_a_rename_of_an_all_day_series_from_an_added_date_before_the_start() -> None:
+    calendar = FakeCalendar(
+        TIMED_SERIES.replace(
+            "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\nRRULE:FREQ=WEEKLY\n",
+            "DTSTART;VALUE=DATE:20260713\nDTEND;VALUE=DATE:20260714\n"
+            "RRULE:FREQ=WEEKLY;COUNT=3\nRDATE;VALUE=DATE:20260708\n",
+        )
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Renamed",
+            "dtstart": date(2026, 7, 8),
+            "dtend": date(2026, 7, 9),
+            "rrule": "FREQ=WEEKLY;COUNT=3",
+        },
+        recurrence_id="2026-07-08",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    shown = recurring_ical_events.of(calendar.event.stored()).between(
+        date(2026, 7, 1), date(2026, 9, 1)
+    )
+    assert sorted(item["DTSTART"].dt for item in shown) == [
+        date(2026, 7, day) for day in (8, 13, 20, 27)
+    ]
+
+
+def test_another_day_from_an_added_date_before_the_start_moves_the_series() -> None:
+    calendar = FakeCalendar(ADDED_BEFORE_START)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, 9, 9, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 9, 10, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=3;BYDAY=TH",
+        },
+        recurrence_id="2026-07-08 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, day, 9, 0, tzinfo=UTC) for day in (9, 16, 23, 30)
+    ]
+
+
+def test_another_day_from_an_added_date_before_an_all_day_start() -> None:
+    calendar = FakeCalendar(
+        TIMED_SERIES.replace(
+            "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\nRRULE:FREQ=WEEKLY\n",
+            "DTSTART;VALUE=DATE:20260713\nDTEND;VALUE=DATE:20260714\n"
+            "RRULE:FREQ=WEEKLY;COUNT=3\nRDATE;VALUE=DATE:20260708\n",
+        )
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": date(2026, 7, 9),
+            "dtend": date(2026, 7, 10),
+            "rrule": "FREQ=WEEKLY;COUNT=3;BYDAY=TH",
+        },
+        recurrence_id="2026-07-08",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert sorted(
+        item["DTSTART"].dt
+        for item in recurring_ical_events.of(calendar.event.stored()).between(
+            date(2026, 7, 1), date(2026, 9, 1)
+        )
+    ) == [date(2026, 7, day) for day in (9, 16, 23, 30)]
+
+
+def test_another_day_from_an_added_first_date_left_keeps_every_date() -> None:
+    calendar = FakeCalendar(ADDED_FIRST_DATE_LEFT)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, 9, 9, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 9, 10, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=4;BYDAY=TH",
+        },
+        recurrence_id="2026-07-08 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, day, 9, 0, tzinfo=UTC) for day in (9, 16, 23, 30)
+    ]
+
+
+@pytest.mark.parametrize(
+    "rule", ["FREQ=WEEKLY;COUNT=5;BYDAY=WE", "FREQ=WEEKLY;COUNT=5"]
+)
+@pytest.mark.parametrize("hour", [9, 10])
+def test_a_new_count_from_an_added_date_before_the_start_keeps_the_days(
+    rule: str, hour: int
+) -> None:
+    calendar = FakeCalendar(ADDED_BEFORE_START)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, 8, hour, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 8, hour + 1, 0, tzinfo=UTC),
+            "rrule": rule,
+        },
+        recurrence_id="2026-07-08 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    shown = _shown_from(calendar)
+    assert shown[0] == datetime(2026, 7, 8, hour, 0, tzinfo=UTC)
+    assert {day.weekday() for day in shown[1:]} == {0}
+    assert shown[1] == datetime(2026, 7, 13, hour, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("day", [8, 9])
+def test_no_repeat_from_an_added_date_before_the_start_keeps_the_date_picked(
+    day: int,
+) -> None:
+    calendar = FakeCalendar(ADDED_BEFORE_START)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, day, 9, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, day, 10, 0, tzinfo=UTC),
+            "rrule": "",
+        },
+        recurrence_id="2026-07-08 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [datetime(2026, 7, day, 9, 0, tzinfo=UTC)]
+
+
+TWO_ADDED_BEFORE_START = ADDED_BEFORE_START.replace(
+    "RDATE:20260708T090000Z\n", "RDATE:20260701T090000Z,20260708T090000Z\n"
+)
+
+
+def test_another_day_from_the_first_of_two_added_dates_keeps_every_date() -> None:
+    calendar = FakeCalendar(TWO_ADDED_BEFORE_START)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, 2, 9, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 2, 10, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=3;BYDAY=TH",
+        },
+        recurrence_id="2026-07-01 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, day, 9, 0, tzinfo=UTC) for day in (2, 9, 16, 23, 30)
+    ]
+
+
+def test_another_day_from_the_second_of_two_added_dates_leaves_the_first() -> None:
+    calendar = FakeCalendar(TWO_ADDED_BEFORE_START)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, 9, 9, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 9, 10, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=3;BYDAY=TH",
+        },
+        recurrence_id="2026-07-08 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar)[0] < datetime(2026, 7, 8, tzinfo=UTC)
+
+
+def test_a_new_time_on_an_added_date_another_app_moved_keeps_the_series_days() -> None:
+    calendar = FakeCalendar(
+        TIMED_SERIES.replace(
+            "RRULE:FREQ=WEEKLY\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4\nRDATE:20260715T090000Z\n",
+        ).replace(
+            "END:VCALENDAR",
+            "BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
+            "RECURRENCE-ID:20260715T090000Z\nDTSTART:20260716T090000Z\n"
+            "DTEND:20260716T100000Z\nSUMMARY:Standup\nEND:VEVENT\n"
+            "END:VCALENDAR",
+        )
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Standup",
+            "dtstart": datetime(2026, 7, 16, 10, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 16, 11, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=4;BYDAY=TH",
+        },
+        recurrence_id="2026-07-15 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 13, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 16, 10, 0, tzinfo=UTC),
+        datetime(2026, 7, 20, 10, 0, tzinfo=UTC),
+        datetime(2026, 7, 27, 10, 0, tzinfo=UTC),
+    ]
+
+
+def test_a_new_time_on_an_added_date_before_the_start_another_app_moved() -> None:
+    calendar = FakeCalendar(
+        ADDED_BEFORE_START.replace(
+            "END:VCALENDAR",
+            "BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
+            "RECURRENCE-ID:20260708T090000Z\nDTSTART:20260707T100000Z\n"
+            "DTEND:20260707T110000Z\nSUMMARY:Moved\nEND:VEVENT\n"
+            "END:VCALENDAR",
+        )
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Moved",
+            "dtstart": datetime(2026, 7, 7, 11, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 7, 12, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=3;BYDAY=TU",
+        },
+        recurrence_id="2026-07-08 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, 7, 11, 0, tzinfo=UTC),
+        *(datetime(2026, 7, day, 10, 0, tzinfo=UTC) for day in (13, 20, 27)),
+    ]
+
+
+def _edited_from(
+    calendar: FakeCalendar,
+    recurrence_id: str,
+    dtstart: datetime | date,
+    dtend: datetime | date,
+    rrule: str,
+) -> None:
+    update_event(
+        calendar,
+        "timed-1",
+        {"summary": "Standup", "dtstart": dtstart, "dtend": dtend, "rrule": rrule},
+        recurrence_id=recurrence_id,
+        this_and_future=True,
+        from_editor=True,
+    )
+
+
+def _titled_from(calendar: FakeCalendar) -> list[tuple[datetime, str]]:
+    low, high = datetime(2026, 7, 1, tzinfo=UTC), datetime(2026, 9, 1, tzinfo=UTC)
+    return sorted(
+        (item["DTSTART"].dt.astimezone(UTC), str(item["SUMMARY"]))
+        for item in recurring_ical_events.of(calendar.event.stored()).between(low, high)
+        if str(item.get("STATUS", "")) != "CANCELLED"
+    )
+
+
+def _with_exception(ics: str, slot: str, start: str, extra: str) -> str:
+    return ics.replace(
+        "END:VCALENDAR",
+        f"BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
+        f"RECURRENCE-ID:{slot}\nDTSTART:{start}\n"
+        f"DTEND:{start[:9]}{int(start[9:11]) + 1:02d}0000Z\n{extra}END:VEVENT\n"
+        "END:VCALENDAR",
+    )
+
+
+THURSDAY_FROM_ADDED = (
+    "2026-07-08 09:00:00+00:00",
+    datetime(2026, 7, 9, 9, 0, tzinfo=UTC),
+    datetime(2026, 7, 9, 10, 0, tzinfo=UTC),
+)
+
+
+def test_another_day_from_an_added_date_before_the_start_keeps_a_later_exclusion() -> (
+    None
+):
+    calendar = FakeCalendar(
+        ADDED_BEFORE_START.replace(
+            "RDATE:20260708T090000Z\n",
+            "RDATE:20260708T090000Z\nEXDATE:20260720T090000Z\n",
+        )
+    )
+
+    _edited_from(calendar, *THURSDAY_FROM_ADDED, "FREQ=WEEKLY;COUNT=3;BYDAY=TH")
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, day, 9, 0, tzinfo=UTC) for day in (9, 16, 30)
+    ]
+
+
+def test_another_day_from_an_added_date_before_the_start_keeps_a_later_exception() -> (
+    None
+):
+    calendar = FakeCalendar(
+        _with_exception(
+            ADDED_BEFORE_START,
+            "20260720T090000Z",
+            "20260720T090000Z",
+            "SUMMARY:Special\n",
+        )
+    )
+
+    _edited_from(calendar, *THURSDAY_FROM_ADDED, "FREQ=WEEKLY;COUNT=3;BYDAY=TH")
+
+    assert _titled_from(calendar) == [
+        (datetime(2026, 7, 9, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 16, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 23, 9, 0, tzinfo=UTC), "Special"),
+        (datetime(2026, 7, 30, 9, 0, tzinfo=UTC), "Standup"),
+    ]
+
+
+def test_another_day_from_an_added_date_keeps_an_exception_moved_off_its_slot() -> None:
+    calendar = FakeCalendar(
+        _with_exception(
+            ADDED_BEFORE_START,
+            "20260720T090000Z",
+            "20260721T100000Z",
+            "SUMMARY:Moved\n",
+        )
+    )
+
+    _edited_from(calendar, *THURSDAY_FROM_ADDED, "FREQ=WEEKLY;COUNT=3;BYDAY=TH")
+
+    assert _titled_from(calendar) == [
+        (datetime(2026, 7, 9, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 16, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 24, 10, 0, tzinfo=UTC), "Moved"),
+        (datetime(2026, 7, 30, 9, 0, tzinfo=UTC), "Standup"),
+    ]
+    [moved] = _overrides(calendar.event.stored())
+    assert moved["RECURRENCE-ID"].dt == datetime(2026, 7, 23, 9, 0, tzinfo=UTC)
+
+
+def test_another_day_from_an_added_date_keeps_a_later_date_canceled() -> None:
+    calendar = FakeCalendar(
+        _with_exception(
+            ADDED_BEFORE_START,
+            "20260720T090000Z",
+            "20260720T090000Z",
+            "STATUS:CANCELLED\nSUMMARY:Standup\n",
+        )
+    )
+
+    _edited_from(calendar, *THURSDAY_FROM_ADDED, "FREQ=WEEKLY;COUNT=3;BYDAY=TH")
+
+    assert _titled_from(calendar) == [
+        (datetime(2026, 7, day, 9, 0, tzinfo=UTC), "Standup") for day in (9, 16, 30)
+    ]
+    [canceled] = _overrides(calendar.event.stored())
+    assert canceled["RECURRENCE-ID"].dt == datetime(2026, 7, 23, 9, 0, tzinfo=UTC)
+
+
+def test_an_all_day_series_moved_from_an_added_date_keeps_a_later_exclusion() -> None:
+    calendar = FakeCalendar(
+        TIMED_SERIES.replace(
+            "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\nRRULE:FREQ=WEEKLY\n",
+            "DTSTART;VALUE=DATE:20260713\nDTEND;VALUE=DATE:20260714\n"
+            "RRULE:FREQ=WEEKLY;COUNT=3\nRDATE;VALUE=DATE:20260708\n"
+            "EXDATE;VALUE=DATE:20260720\n",
+        )
+    )
+
+    _edited_from(
+        calendar,
+        "2026-07-08",
+        date(2026, 7, 9),
+        date(2026, 7, 10),
+        "FREQ=WEEKLY;COUNT=3;BYDAY=TH",
+    )
+
+    assert sorted(
+        item["DTSTART"].dt
+        for item in recurring_ical_events.of(calendar.event.stored()).between(
+            date(2026, 7, 1), date(2026, 9, 1)
+        )
+    ) == [date(2026, 7, day) for day in (9, 16, 30)]
+
+
+def test_another_day_from_an_added_date_before_a_zoned_start_keeps_an_exclusion() -> (
+    None
+):
+    berlin = ZoneInfo("Europe/Berlin")
+    calendar = FakeCalendar(
+        ADDED_BEFORE_START.replace(
+            "DTSTART:20260713T090000Z", "DTSTART;TZID=Europe/Berlin:20260713T090000"
+        )
+        .replace("DTEND:20260713T100000Z", "DTEND;TZID=Europe/Berlin:20260713T100000")
+        .replace(
+            "RDATE:20260708T090000Z",
+            "RDATE;TZID=Europe/Berlin:20260708T090000\n"
+            "EXDATE;TZID=Europe/Berlin:20260720T090000",
+        )
+    )
+
+    _edited_from(
+        calendar,
+        "2026-07-08 09:00:00+02:00",
+        datetime(2026, 7, 9, 9, 0, tzinfo=berlin),
+        datetime(2026, 7, 9, 10, 0, tzinfo=berlin),
+        "FREQ=WEEKLY;COUNT=3;BYDAY=TH",
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, day, 9, 0, tzinfo=berlin) for day in (9, 16, 30)
+    ]
+
+
+def test_an_until_series_moved_from_an_added_date_keeps_its_exceptions() -> None:
+    calendar = FakeCalendar(
+        _with_exception(
+            ADDED_BEFORE_START.replace(
+                "RRULE:FREQ=WEEKLY;COUNT=3\n",
+                "RRULE:FREQ=WEEKLY;UNTIL=20260727T090000Z\nEXDATE:20260720T090000Z\n",
+            ),
+            "20260727T090000Z",
+            "20260727T090000Z",
+            "SUMMARY:Last\n",
+        )
+    )
+
+    _edited_from(
+        calendar, *THURSDAY_FROM_ADDED, "FREQ=WEEKLY;UNTIL=20260730T090000Z;BYDAY=TH"
+    )
+
+    assert _titled_from(calendar) == [
+        (datetime(2026, 7, 9, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 16, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 30, 9, 0, tzinfo=UTC), "Last"),
+    ]
+
+
+def test_a_shorter_series_from_an_added_date_keeps_exclusions_up_to_its_end() -> None:
+    calendar = FakeCalendar(
+        _with_exception(
+            ADDED_BEFORE_START.replace(
+                "RDATE:20260708T090000Z\n",
+                "RDATE:20260708T090000Z\nEXDATE:20260713T090000Z\n",
+            ),
+            "20260727T090000Z",
+            "20260727T090000Z",
+            "SUMMARY:Last\n",
+        )
+    )
+
+    _edited_from(calendar, *THURSDAY_FROM_ADDED, "FREQ=WEEKLY;COUNT=2;BYDAY=TH")
+
+    assert _titled_from(calendar) == [
+        (datetime(2026, 7, 9, 9, 0, tzinfo=UTC), "Standup")
+    ]
+    assert _overrides(calendar.event.stored()) == []
+
+
+def test_a_monday_series_moved_from_an_added_date_keeps_its_exceptions() -> None:
+    calendar = FakeCalendar(
+        _with_exception(
+            ADDED_BEFORE_START.replace(
+                "RRULE:FREQ=WEEKLY;COUNT=3\n",
+                "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4\nEXDATE:20260720T090000Z\n",
+            ),
+            "20260727T090000Z",
+            "20260727T090000Z",
+            "SUMMARY:Special\n",
+        )
+    )
+
+    _edited_from(calendar, *THURSDAY_FROM_ADDED, "FREQ=WEEKLY;COUNT=4;BYDAY=TH")
+
+    assert _titled_from(calendar) == [
+        (datetime(2026, 7, 9, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 16, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 30, 9, 0, tzinfo=UTC), "Special"),
+        (datetime(2026, 8, 6, 9, 0, tzinfo=UTC), "Standup"),
+    ]
+
+
+def test_another_day_from_an_added_first_date_left_keeps_its_exceptions() -> None:
+    calendar = FakeCalendar(
+        _with_exception(
+            ADDED_FIRST_DATE_LEFT.replace(
+                "EXDATE:20260706T090000Z\n",
+                "EXDATE:20260706T090000Z,20260720T090000Z\n",
+            ),
+            "20260727T090000Z",
+            "20260727T090000Z",
+            "SUMMARY:Special\n",
+        )
+    )
+
+    _edited_from(calendar, *THURSDAY_FROM_ADDED, "FREQ=WEEKLY;COUNT=4;BYDAY=TH")
+
+    assert _titled_from(calendar) == [
+        (datetime(2026, 7, 9, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 16, 9, 0, tzinfo=UTC), "Standup"),
+        (datetime(2026, 7, 30, 9, 0, tzinfo=UTC), "Special"),
+    ]
+
+
+def test_another_day_from_an_added_date_drops_the_exclusion_of_a_later_added_one() -> (
+    None
+):
+    calendar = FakeCalendar(
+        TWO_ADDED_BEFORE_START.replace(
+            "RDATE:20260701T090000Z,20260708T090000Z\n",
+            "RDATE:20260701T090000Z,20260708T090000Z\nEXDATE:20260708T090000Z\n",
+        )
+    )
+
+    _edited_from(
+        calendar,
+        "2026-07-01 09:00:00+00:00",
+        datetime(2026, 7, 2, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 2, 10, 0, tzinfo=UTC),
+        "FREQ=WEEKLY;COUNT=3;BYDAY=TH",
+    )
+
+    assert _shown_from(calendar) == [
+        datetime(2026, 7, day, 9, 0, tzinfo=UTC) for day in (2, 9, 16, 23)
+    ]
+
+
 START_CANCELED_INVITATION = EXCLUDED_START_INVITATION.replace(
     "EXDATE:20260706T090000Z\n", ""
 ).replace(
@@ -6408,6 +7071,37 @@ def test_a_canceled_start_lets_an_invitation_be_renamed_whole_from_the_next() ->
     assert str(_master(calendar.event.stored())["SUMMARY"]) == "Renamed"
 
 
+def test_a_rename_from_the_first_date_left_after_an_excluded_and_a_canceled_one() -> (
+    None
+):
+    calendar = FakeCalendar(
+        EXCLUDED_START_SERIES.replace(
+            "END:VCALENDAR",
+            "BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
+            "RECURRENCE-ID:20260713T090000Z\nDTSTART:20260713T090000Z\n"
+            "DTEND:20260713T100000Z\nSTATUS:CANCELLED\nSUMMARY:Standup\n"
+            "END:VEVENT\nEND:VCALENDAR",
+        )
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {
+            "summary": "Renamed",
+            "dtstart": datetime(2026, 7, 20, 9, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 20, 10, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY",
+        },
+        recurrence_id="2026-07-20 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert calendar.created == []
+    assert str(_master(calendar.event.stored())["SUMMARY"]) == "Renamed"
+
+
 def test_a_rename_in_the_dialog_keeps_a_location_with_an_unescaped_comma() -> None:
     ics = TIMED_SERIES.replace(
         "SUMMARY:Standup\n", "SUMMARY:Standup\nLOCATION:Main St 1, Berlin\n"
@@ -6422,3 +7116,39 @@ def test_a_rename_in_the_dialog_keeps_a_location_with_an_unescaped_comma() -> No
     )
 
     assert str(_master(calendar.event.stored())["LOCATION"]) == "Main St 1, Berlin"
+
+
+def test_a_rename_in_the_dialog_keeps_a_location_ending_in_a_backslash() -> None:
+    ics = TIMED_SERIES.replace(
+        "SUMMARY:Standup\n", "SUMMARY:Standup\nLOCATION:C:\\\\Share\\\n"
+    ).replace("RRULE:FREQ=WEEKLY\n", "")
+    calendar = FakeCalendar(ics)
+    shown = to_event(vobject.readOne(ics).vevent)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {"summary": "Renamed", "location": shown.location},
+    )
+
+    assert shown.location == "C:\\Share\\"
+    assert str(_master(calendar.event.stored())["LOCATION"]) == "C:\\Share\\"
+
+
+def test_a_rename_in_the_dialog_keeps_a_location_ending_in_an_escaped_backslash() -> (
+    None
+):
+    ics = TIMED_SERIES.replace(
+        "SUMMARY:Standup\n", "SUMMARY:Standup\nLOCATION:C:\\\\Share\\\\\n"
+    ).replace("RRULE:FREQ=WEEKLY\n", "")
+    calendar = FakeCalendar(ics)
+    shown = to_event(vobject.readOne(ics).vevent)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {"summary": "Renamed", "location": shown.location},
+    )
+
+    assert shown.location == "C:\\Share\\"
+    assert str(_master(calendar.event.stored())["LOCATION"]) == "C:\\Share\\"

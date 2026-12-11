@@ -133,16 +133,23 @@ def _check_ranges(recur: Any) -> None:
 
 
 def _aligned(recur: Any, dtstart: datetime | date) -> str:
-    """Return the rule text with its UNTIL in the zone the start uses."""
+    """Return the rule text with its UNTIL in the zone the start uses.
+
+    A DATE beside a timed start ends with the last second of it, as framed_rule
+    writes it.
+    """
     values = recur.get("UNTIL")
     text = recur.to_ical().decode("utf-8")
     if not values:
         return text
     until = values[0] if isinstance(values, list) else values
-    if not isinstance(until, datetime):
+    widened = isinstance(dtstart, datetime) and not isinstance(until, datetime)
+    if widened:
+        until = datetime.combine(until, time(23, 59, 59), tzinfo=dtstart.tzinfo)
+    elif not isinstance(until, datetime):
         until = datetime.combine(until, time.min)
     zoned = isinstance(dtstart, datetime) and dtstart.tzinfo is not None
-    if (until.tzinfo is not None) == zoned:
+    if not widened and (until.tzinfo is not None) == zoned:
         return text
     fixed = vRecur(dict(recur))
     fixed["UNTIL"] = [until_frame(dtstart, until)]

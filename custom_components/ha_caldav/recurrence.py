@@ -14,7 +14,7 @@ from copy import deepcopy
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
 from heapq import merge
-from itertools import chain, islice
+from itertools import chain, islice, zip_longest
 import logging
 from operator import itemgetter
 from typing import Any
@@ -133,13 +133,24 @@ def update_event(
         return
 
     first = _first_shown(ical, master, occurrence)
-    if first and _rule_rewritten(master, data):
-        data = _advance(master, occurrence, data)
-        first = False
+    early = to_utc(occurrence) < to_utc(master["DTSTART"].dt)
+    slots = None
+    if (
+        first
+        or (
+            early
+            and _reshaped(master, data)
+            and not _shown_before(ical, master, occurrence)
+        )
+    ) and _rule_rewritten(master, data):
+        if _added_date(ical, master, occurrence) is not None:
+            slots = _positions(ical, master, occurrence)
+        data = _advance(ical, master, occurrence, data)
+        first = early = False
     if first or to_utc(occurrence) <= to_utc(master["DTSTART"].dt):
         # From the first occurrence onwards is the whole series. The frontend
         # names the start of an exception there, the master sits on the slot.
-        head = master["DTSTART"].dt if first else occurrence
+        head = master["DTSTART"].dt if first or early else occurrence
         split = _override(ical, occurrence)
         if split is not None and _rule_rewritten(master, data) and not data["rrule"]:
             data = {**_shown_span(split), **data}
@@ -149,7 +160,7 @@ def update_event(
                 stamp(split, addresses, quiet)
             shown = occurrence if split is None else split["DTSTART"].dt
             data = _rebased(master, data, head, shown)
-        _update_series(ical, master, data, own_address, save, addresses)
+        _update_series(ical, master, data, own_address, save, addresses, slots)
         return
 
     if "RRULE" not in master and "RDATE" not in master:
@@ -228,8 +239,13 @@ def _update_series(
     own_address: str | None,
     save: Callable[[Any], None],
     addresses: list[str] | None = None,
+    slots: list[datetime | date] | None = None,
 ) -> None:
-    """Apply an edit to every occurrence of a series and save it."""
+    """Apply an edit to every occurrence of a series and save it.
+
+    Exceptions and exclusions on the slots given move to the slot at the same
+    position in the new series.
+    """
     # As written, not as an instant: to_utc reads a bare date as local midnight.
     old_start = master["DTSTART"].dt
     old_timing = _timing(master)
@@ -259,7 +275,8 @@ def _update_series(
                 replace(master, "rrule", framed_rule(recur, new_start))
     if start_moved and not rule_changed and not _self_anchored(master):
         raise Refused("rrule_mismatch")
-    if rule_changed or start_moved:
+    keyed = _rekeyed(master, move, slots) if slots and recur is not None else {}
+    if rule_changed or start_moved or keyed:
         if "RECURRENCE-ID" in master and len(ical.walk("VEVENT")) > 1:
             # No series head: the other components are detached instances.
             raise Refused("not_recurring")
@@ -271,13 +288,35 @@ def _update_series(
         else:
             # Moved before the new rule is checked: the editor re-spells the
             # rule whenever the start moves.
-            if move:
+            if move or keyed:
                 for override in _overrides(ical):
-                    if override is not master:
-                        _shift_override(override, move, master, old_start)
+                    if override is master:
+                        continue
+                    moment = to_utc(override["RECURRENCE-ID"].dt)
+                    if moment in keyed and keyed[moment] is None:
+                        ical.subcomponents.remove(override)
+                        continue
+                    if (follow := keyed.get(moment) or move) is not None:
+                        _shift_override(override, follow, master, old_start)
                         _ask_again(ical, override, addresses)
                         stamp(override, addresses)
-                _shift_dates(master, move)
+                if keyed:
+                    _filter_dates(
+                        master,
+                        "EXDATE",
+                        lambda value: (
+                            to_utc(value) not in keyed
+                            or keyed[to_utc(value)] is not None
+                        ),
+                    )
+                    _shift_dates(
+                        master,
+                        lambda value: (
+                            keyed.get(to_utc(start_of(value))) or move or _unmoved
+                        )(value),
+                    )
+                else:
+                    _shift_dates(master, move)
             if rule_changed:
                 _filter_dates(master, "EXDATE", partial(_has_slot, master))
                 for override in sorted(
@@ -297,6 +336,45 @@ def _update_series(
     save(master)
 
 
+def _reshaped(master: Any, data: dict[str, Any]) -> bool:
+    """Return whether an edit removes the rule or changes more than its end."""
+    if "rrule" not in data:
+        return False
+    if not data["rrule"] or "RRULE" not in master:
+        return True
+    return _parts(parse_rule(data["rrule"])) != _parts(master["RRULE"])
+
+
+def _canceled(ical: Any) -> set[datetime]:
+    return {
+        to_utc(item["RECURRENCE-ID"].dt)
+        for item in _overrides(ical)
+        if str(item.get("STATUS", "")).upper() == "CANCELLED"
+    }
+
+
+def _added_between(
+    ical: Any, master: Any, after: datetime | date, before: datetime | date
+) -> list[Any]:
+    """Return the RDATE values a series shows between two moments."""
+    excluded = {to_utc(value) for value in date_values(master, "EXDATE")}
+    excluded |= _canceled(ical)
+    low, high = to_utc(after), to_utc(before)
+    return [
+        value
+        for value in date_values(master, "RDATE")
+        if low < to_utc(start_of(value)) < high
+        and to_utc(start_of(value)) not in excluded
+    ]
+
+
+def _shown_before(ical: Any, master: Any, occurrence: datetime | date) -> bool:
+    """Return whether a date added by hand shows before an occurrence."""
+    return bool(
+        _added_between(ical, master, datetime.min.replace(tzinfo=UTC), occurrence)
+    )
+
+
 def _first_shown(ical: Any, master: Any, occurrence: datetime | date) -> bool:
     """Return whether an occurrence is the first left of a series without its start.
 
@@ -306,11 +384,7 @@ def _first_shown(ical: Any, master: Any, occurrence: datetime | date) -> bool:
     if "RECURRENCE-ID" in master or ("RRULE" not in master and "RDATE" not in master):
         return False
     head, target = master["DTSTART"].dt, to_utc(occurrence)
-    canceled = {
-        to_utc(item["RECURRENCE-ID"].dt)
-        for item in _overrides(ical)
-        if str(item.get("STATUS", "")).upper() == "CANCELLED"
-    }
+    canceled = _canceled(ical)
     excluded = {to_utc(value) for value in date_values(master, "EXDATE")} | canceled
     if target <= to_utc(head) or to_utc(head) not in excluded:
         return False
@@ -333,23 +407,118 @@ def _first_shown(ical: Any, master: Any, occurrence: datetime | date) -> bool:
 
 
 def _advance(
-    master: Any, occurrence: datetime | date, data: dict[str, Any]
+    ical: Any, master: Any, occurrence: datetime | date, data: dict[str, Any]
 ) -> dict[str, Any]:
-    """Start a series whose earlier occurrences are all excluded at this one.
+    """Start a series at an occurrence with none shown before it.
 
     Returns the edit with the COUNT the editor echoes for the whole series cut
-    down to what is left.
+    down to what is left. Dates added by hand before the old start join the
+    rule, the hidden ones leave with what hides them.
     """
     kept = _tail_rrule(master, occurrence)
+    head = master["DTSTART"].dt
+    folded = _added_between(ical, master, occurrence, head)
+    if kept is not None and kept.get("COUNT"):
+        # RFC 5545 counts DTSTART, here maybe an added date, as an occurrence.
+        own = 0 if _on_rule(master, occurrence) else 1
+        kept["COUNT"] = [kept["COUNT"][0] + len(folded) + own]
     if data.get("rrule"):
         wanted = _wanted_rule(master, data, kept)
         data = {**data, "rrule": wanted.to_ical().decode("utf-8")}
     replace(master, "rrule", kept)
-    target = to_utc(occurrence)
-    _filter_dates(master, "RDATE", lambda value: to_utc(start_of(value)) > target)
+    target, start = to_utc(occurrence), to_utc(head)
+    joined = {to_utc(start_of(value)) for value in folded}
+    hidden = {
+        moment
+        for value in date_values(master, "RDATE")
+        if target < (moment := to_utc(start_of(value))) < start and moment not in joined
+    }
+    if hidden:
+        _filter_dates(master, "EXDATE", lambda value: to_utc(value) not in hidden)
+        for override in _overrides(ical):
+            if to_utc(override["RECURRENCE-ID"].dt) in hidden:
+                ical.subcomponents.remove(override)
+    _filter_dates(
+        master,
+        "RDATE",
+        lambda value: (
+            target < to_utc(start_of(value)) and start <= to_utc(start_of(value))
+        ),
+    )
     _keep_dates(master, "EXDATE", occurrence, before=False)
     _anchor_at(master, master, occurrence)
     return data
+
+
+def _positions(
+    ical: Any, master: Any, occurrence: datetime | date
+) -> list[datetime | date]:
+    """Return the dates a series has from an added date on, up to its last exception.
+
+    The rule's excluded and canceled dates count, as its COUNT does. Dates
+    added after the start of the series do not.
+    """
+    head, target = master["DTSTART"].dt, to_utc(occurrence)
+    last = max(
+        (
+            to_utc(value)
+            for value in chain(
+                date_values(master, "EXDATE"),
+                (item["RECURRENCE-ID"].dt for item in _overrides(ical)),
+            )
+        ),
+        default=target,
+    )
+    found = [
+        occurrence,
+        *(
+            _align(master, start_of(value))
+            for value in _added_between(ical, master, occurrence, head)
+        ),
+    ]
+    for value in islice(rule_from(master["RRULE"], head), _MAX_OCCURRENCES):
+        if to_utc(value) > last:
+            break
+        if to_utc(value) > target:
+            found.append(_align(master, value))
+    return found
+
+
+def _rekeyed(
+    master: Any,
+    move: Callable[[Any], Any] | None,
+    slots: list[datetime | date],
+) -> dict[datetime, Callable[[Any], Any] | None]:
+    """Return how an exception or exclusion on each old slot moves onto the new one.
+
+    The n-th old slot maps to the n-th new one, or to None past its end.
+    """
+    start = master["DTSTART"].dt
+    rule = islice(rule_from(master["RRULE"], start), _MAX_OCCURRENCES)
+    fresh = chain(
+        [start],
+        (_align(master, value) for value in rule if to_utc(value) > to_utc(start)),
+    )
+    base = move or _unmoved
+    zone = _zone(master)
+    keyed: dict[datetime, Callable[[Any], Any] | None] = {}
+    for old, new in zip_longest(slots, islice(fresh, len(slots))):
+        if new is None:
+            keyed[to_utc(old)] = None
+            continue
+        delta = _wall(master, new) - _wall(master, base(old))
+        keyed[to_utc(old)] = partial(_moved_by, base, delta, zone)
+    return keyed
+
+
+def _moved_by(
+    base: Callable[[Any], Any], delta: timedelta, zone: Any, value: Any
+) -> Any:
+    return shifted(base(value), delta, zone)
+
+
+def _unmoved(value: Any) -> Any:
+    return value
 
 
 def _timing(component: Any) -> tuple[Any, ...]:
@@ -419,12 +588,7 @@ def _added_date(
     ical: Any, master: Any, occurrence: datetime | date | None
 ) -> datetime | date | None:
     """Return the occurrence when it is a date added by hand off the rule, else None."""
-    if (
-        occurrence is None
-        or "RRULE" not in master
-        or "RECURRENCE-ID" in master
-        or _override(ical, occurrence) is not None
-    ):
+    if occurrence is None or "RRULE" not in master or "RECURRENCE-ID" in master:
         return None
     target = to_utc(occurrence)
     if not any(
@@ -461,7 +625,7 @@ def _editor_rule(
     shown, own = _local(start), _in_zone_of(slot, held)
     if (
         added is not None
-        and _day_shown(start) == _day_shown(added)
+        and _day_shown(slot) == _day_shown(added)
         and _parts(new) == _parts(_unchanged(stored, shown))
     ):
         kept = vRecur({k: v for k, v in stored.items() if k not in ("COUNT", "UNTIL")})

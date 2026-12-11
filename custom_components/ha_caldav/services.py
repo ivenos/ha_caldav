@@ -299,7 +299,7 @@ SPAN_FIELDS = {
     vol.Optional("end_date_time"): cv.datetime,
     vol.Optional("start_date"): _date_only,
     vol.Optional("end_date"): _date_only,
-    vol.Optional(ATTR_TIME_ZONE): _blank_as_none(cv.string),
+    vol.Optional(ATTR_TIME_ZONE): _blank_as_none(vol.All(cv.string, vol.Strip)),
 }
 
 _ONE_START = cv.has_at_most_one_key("start_date_time", "start_date")
@@ -467,7 +467,7 @@ JOURNAL_FIELDS = {
     vol.Optional("description"): _blank_as_none(cv.string),
     vol.Optional("start_date"): _blank_as_none(_date_only),
     vol.Optional("start_date_time"): _blank_as_none(_local_datetime),
-    vol.Optional(ATTR_EVENT_STATUS): _named(JOURNAL_STATUSES),
+    vol.Optional(ATTR_EVENT_STATUS): _blank_as_none(_named(JOURNAL_STATUSES)),
     **{
         key: validator
         for key, validator in _BLANK_EXTRAS.items()

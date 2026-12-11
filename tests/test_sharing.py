@@ -707,3 +707,68 @@ def test_sabre_is_sent_an_upper_case_mailto_scheme_in_lower_case() -> None:
     share_calendar(calendar, "MAILTO:ann@example.com", write=False)
 
     assert calendar.sharees == {"mailto:ann@example.com": "read"}
+
+
+def test_a_group_share_on_nextcloud_is_taken_back_by_the_name_the_list_shows() -> None:
+    calendar = SharedCalendar("oc")
+    calendar.sharees["principal:principals/groups/family"] = "read"
+    [share] = read_shares(calendar)
+
+    unshare_calendar(calendar, share["user"])
+
+    assert read_shares(calendar) == []
+
+
+def test_a_group_share_on_nextcloud_is_taken_back_by_its_name_in_any_case() -> None:
+    calendar = SharedCalendar("oc")
+    calendar.sharees["principal:principals/groups/family"] = "read"
+
+    unshare_calendar(calendar, " Family ")
+
+    assert read_shares(calendar) == []
+
+
+def test_a_group_share_on_nextcloud_listed_in_capitals_is_taken_back() -> None:
+    calendar = SharedCalendar("oc")
+    calendar.sharees["principal:principals/groups/Family"] = "read"
+
+    unshare_calendar(calendar, "family")
+
+    assert read_shares(calendar) == []
+
+
+def test_a_name_two_nextcloud_shares_carry_is_refused_on_unshare() -> None:
+    calendar = SharedCalendar("oc")
+    calendar.sharees["principal:principals/groups/family"] = "read"
+    calendar.sharees["principal:principals/circles/family"] = "read"
+
+    with pytest.raises(Refused, match="sharee_unclear"):
+        unshare_calendar(calendar, "family")
+
+    assert len(read_shares(calendar)) == 2
+
+
+def test_a_name_a_nextcloud_user_and_group_share_is_refused_on_unshare() -> None:
+    calendar = SharedCalendar("oc")
+    calendar.sharees["principal:principals/users/family"] = "read"
+    calendar.sharees["principal:principals/groups/family"] = "read"
+
+    with pytest.raises(Refused, match="sharee_unclear"):
+        unshare_calendar(calendar, "family")
+    unshare_calendar(calendar, "principal:principals/groups/family")
+
+    assert calendar.sharees == {"principal:principals/users/family": "read"}
+
+
+@pytest.mark.parametrize("user", ["Family Members", "family%20members"])
+def test_a_nextcloud_group_with_a_space_is_listed_and_taken_back_by_its_name(
+    user: str,
+) -> None:
+    calendar = SharedCalendar("oc")
+    calendar.sharees["principal:principals/groups/Family%20Members"] = "read"
+
+    [share] = read_shares(calendar)
+    unshare_calendar(calendar, user)
+
+    assert share["user"] == "Family Members"
+    assert read_shares(calendar) == []

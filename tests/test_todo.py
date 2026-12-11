@@ -1275,3 +1275,44 @@ async def test_a_tick_from_the_list_refreshed_after_a_due_change_ticks_once(
 
     assert shown == date(2026, 11, 12)
     assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 19)
+
+
+async def test_a_series_shown_from_a_date_added_before_it_moves_on_twice(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(
+        _task(
+            "milk",
+            "DTSTART;VALUE=DATE:20261117",
+            "RRULE:FREQ=WEEKLY",
+            "RDATE;VALUE=DATE:20261112",
+        )
+    )
+    await _setup_slow_list(hass, todos)
+    shown = [_entity(hass).coordinator.data.todo_slots.get("milk")]
+    held, release = _hold_first_put(todos, landed=True)
+
+    first = _tick_in_list(hass)
+    await hass.async_add_executor_job(held.wait, 5)
+    await _entity(hass).coordinator.async_refresh()
+    shown.append(_entity(hass).coordinator.data.todo_slots.get("milk"))
+    second = _tick_in_list(hass)
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.gather(first, second)
+
+    assert [str(each) for each in shown] == ["2026-11-12", "2026-11-17"]
+    assert str(todos.held()["milk"]["DTSTART"].dt) == "2026-11-24"
+
+
+async def test_a_series_moved_back_to_a_date_ticked_before_ticks_off_again(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", "DUE;VALUE=DATE:20261110", "RRULE:FREQ=WEEKLY"))
+    await _setup_slow_list(hass, todos)
+
+    await _update_at_once(hass, {"item": "milk", "status": "completed"})
+    await _update_at_once(hass, {"item": "milk", "due_date": "2026-11-10"})
+    await _update_at_once(hass, {"item": "milk", "status": "completed"})
+
+    assert str(todos.held()["milk"]["DUE"].dt) == "2026-11-17"

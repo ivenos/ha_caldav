@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - An invitation from someone else can be changed or deleted for the whole series or one occurrence, but no longer from a later occurrence on.
 - Changing only the reminders of a series with attendees from a later occurrence on is refused, as the attendees would later get those occurrences twice.
 - The setup and options dialogs say CalDAV Complete, so they're told apart from the built-in CalDAV integration.
+- The account options list the calendars by name, as the list of calendars with their own settings does.
+- A calendar with repeating events that have reminders is read faster, as a series is only read as far ahead as its reminders can come due. While the server can't be reached, the reminders read before fire up to a day past the days ahead instead of up to 35 days.
 
 ### Fixed
 
@@ -46,13 +48,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - On SOGo, a calendar delegated to you keeps its entities when the server once fails to list the delegations at startup.
 - A to-do copy that fails part way is taken back without notifying the attendees.
 - `export_ics` with a `uid` that a template left empty exports the whole calendar.
-- `create_event` and `update_event` read a `time_zone` that a template left empty as left out.
+- `create_event` and `update_event` read a `time_zone` that a template left empty as left out, and find one with spaces around it.
+- `create_journal` and `update_journal` read an empty `status` as the event actions do instead of refusing it.
 - `delete_calendar` finds a calendar by a name with spaces around it.
 - On Baikal, a calendar can be shared again and unshared under the other name of an account, its user name or its email address, without a server error.
 - On Nextcloud, sharing or unsharing with a user given as a `mailto:` address no longer does nothing.
 - Sharing with an address that starts with `MAILTO:` in capitals works on Baikal and Nextcloud like one with `mailto:`.
+- On Nextcloud, a share with a group is listed by the group's name, spaces included, and can be taken back by that name. When a user and a group carry the same name, taking back a share by that name is refused instead of removing the user's share.
 - A location, description or title another app wrote with a comma it didn't escape, such as `Main St 1, Berlin`, is shown in full and kept when the event is changed in Home Assistant.
-- Changing only the time of a repeating event or to-do on a date another app added to it keeps the series on its own days.
+- A location, description or title that ends in a backslash is no longer shown and saved with `eof` added.
+- Changing only the time of a repeating event or to-do on a date another app added to it, switching the to-do there between all-day and timed, or clearing its due date there, keeps the series on its own days.
+- Changing a repeating event in the Home Assistant dialog from a date another app added before its first date applies to the whole series: a rename or a new time keeps it on its days, and another day moves the series there without dropping a date.
+- Picking another day in the Home Assistant dialog from a date another app added to a repeating event whose first date was canceled no longer drops the last date.
+- Picking another day in the Home Assistant dialog from a date another app added to a repeating event keeps the later dates that were excluded, canceled or changed at the same place in the series, instead of losing them or putting them on other dates.
+- Changing the time or day of a repeating to-do moves the days other apps excluded, the occurrences they changed and the end of the series with it, as it does for events.
+- Clearing or adding the start of a repeating to-do keeps the due date of the dates another app added.
+- A due time before the start on a date another app added to a repeating to-do is refused with the start on that date, not the one of the first date.
+- A repeating to-do in a time zone such as America/New_York no longer shows an hour late in summer time on a date another app added or after an excluded first date, and changing its title there no longer moves it by an hour.
+- A repeating to-do with a time whose end another app wrote as a date is shown and ticked off through that last day, and making a timed repeating to-do all-day keeps its last day.
+- Unpacking the release zip by hand no longer leaves `manifest.json` readable only by the user who unpacked it.
 
 ### Added
 

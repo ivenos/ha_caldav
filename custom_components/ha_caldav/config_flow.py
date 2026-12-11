@@ -301,7 +301,7 @@ class HaCaldavOptionsFlow(OptionsFlowWithReload):
                 SelectSelectorConfig(
                     options=[
                         SelectOptionDict(value=key, label=label)
-                        for key, label in _labels(choices).items()
+                        for key, label in _sorted(_labels(choices)).items()
                     ],
                     multiple=True,
                     mode=SelectSelectorMode.LIST,
@@ -581,26 +581,27 @@ def _options_on(
     if listing is None:
         return kept
     calendars, delegations = listing
-    homes = tuple(f"{calendar_key(item.home.url)}/" for item in delegations)
+    unlisted = tuple(
+        f"{calendar_key(item.home.url)}/" for item in delegations if not item.listed
+    )
     held = {calendar_key(calendar.url) for calendar in calendars}
     held.update(key for item in delegations for key in item.copies)
     names = {display_name(calendar) for calendar in calendars}
 
     def there(key: str) -> bool:
-        return (
-            key in held
-            or key.startswith(homes)
-            or any(copy in held for copy in noted.get(key, ()))
-        )
+        return key in held or key.startswith(unlisted)
+
+    def kept_or_noted(key: str) -> bool:
+        return there(key) or any(there(copy) for copy in noted.get(key, ()))
 
     if selected := options.get(CONF_CALENDARS):
-        if rest := [item for item in selected if there(item) or item in names]:
+        if rest := [item for item in selected if kept_or_noted(item) or item in names]:
             kept[CONF_CALENDARS] = rest
         else:
             del kept[CONF_CALENDARS]
     if isinstance(per_calendar := options.get(CONF_CALENDAR_OPTIONS), dict):
         kept[CONF_CALENDAR_OPTIONS] = {
-            key: value for key, value in per_calendar.items() if there(key)
+            key: value for key, value in per_calendar.items() if kept_or_noted(key)
         }
     return kept
 

@@ -38,6 +38,7 @@ from .extras import (
     own_reply,
     read_extras,
     shifted,
+    start_of,
     to_utc,
 )
 from .task import SETTLED, names_slot, parent_of
@@ -569,7 +570,8 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         stopped recurring can be told apart from one this window never saw.
         They are read first, as the expansion strips RRULE from every
         occurrence. Up to reminding, the alarms are read as well, and only an
-        object carrying one is expanded that far. A view alone keeps what it
+        object carrying one is expanded past the end, to the last occurrence
+        whose alarms come due within a day of it. A view alone keeps what it
         parsed, and takes over what its last read of the same window made of
         every object that comes back unchanged.
         """
@@ -599,14 +601,14 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
                 data = None
             if (read := known.get(data)) is None:
                 series = _series(item)
-                ahead = reminding is not None and _has_alarm(item)
+                ahead = _alarm_reach(item, end, reach) if reminding else None
                 # RFC 5545 makes DTSTART optional once the object carries a METHOD.
                 found = [
                     vevent
                     for vevent in occurrences(
                         item,
                         start - FLOATING_MARGIN,
-                        (reach if ahead else end) + FLOATING_MARGIN,
+                        (ahead or end) + FLOATING_MARGIN,
                     )
                     if _shown(vevent) and self._counted(vevent)
                 ]
@@ -615,7 +617,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
                 )
                 if ahead:
                     alarmed.extend(
-                        vevent for vevent in found if within(vevent, start, reach)
+                        vevent for vevent in found if within(vevent, start, ahead)
                     )
             if data:
                 seen[data] = read
@@ -941,6 +943,11 @@ def _next_slot(item: Any, master: Any, anchor: date | None) -> datetime | None:
         for component in copy.contents.get("vtodo", []):
             for name in set(component.contents) - _SLOT_LINES:
                 del component.contents[name]
+            # vobject can't write a PERIOD back; its start is the occurrence.
+            for line in component.contents.get("rdate", []):
+                if any(isinstance(value, tuple) for value in line.value):
+                    line.value = [start_of(value) for value in line.value]
+                    line.params.pop("VALUE", None)
         document = ICalCalendar.from_ical(copy.serialize())
         vtodo = collapse_repeated(series_vtodo(document))
         return first_slot(vtodo)
@@ -1233,8 +1240,18 @@ def _vevents(item: Any) -> list[Any]:
         return []
 
 
-def _has_alarm(item: Any) -> bool:
-    return any(vevent.walk("VALARM") for vevent in _vevents(item))
+def _alarm_reach(item: Any, end: datetime, reach: datetime) -> datetime | None:
+    """Return how far ahead an object's alarms can come due by the window's end."""
+    alarms = [alarm for vevent in _vevents(item) for alarm in vevent.walk("VALARM")]
+    if not alarms:
+        return None
+    lead = timedelta(0)
+    for alarm in alarms:
+        trigger = getattr(alarm.get("TRIGGER"), "dt", None)
+        if not isinstance(trigger, timedelta):
+            return reach
+        lead = max(lead, -trigger)
+    return min(reach, end + lead + timedelta(days=1))
 
 
 def _first(value: Any) -> Any:

@@ -1449,3 +1449,17 @@ def test_owners_the_server_will_not_name_leave_the_listing_as_it_was() -> None:
     listed, _, _, _ = _sogo_listing(owners=False)
 
     assert "/SOGo/dav/other/Calendar/admin_personal" in listed
+
+
+def test_a_delegated_home_that_cannot_be_listed_is_marked() -> None:
+    own = _setup_calendar("Personal", f"https://cloud.example.com{HOME}/personal/")
+    client = _delegating_client(_proxy_response(write_for=BOSS), [own])
+    broken = _delegator([])
+    broken.calendar_home_set.calendars.side_effect = RuntimeError("gone")
+
+    with patch(
+        "custom_components.ha_caldav.capability.caldav.Principal", return_value=broken
+    ):
+        _, delegations = account_calendars(client)
+
+    assert [delegation.listed for delegation in delegations] == [False]

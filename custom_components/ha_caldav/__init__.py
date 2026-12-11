@@ -492,7 +492,12 @@ def _async_note_listed_copies(
         for copy, kept in delegation.copies.items():
             copies.setdefault(kept, []).append(copy)
     listed = {calendar_key(calendar.url) for calendar in calendars}
-    answered = {key.rpartition("/")[0] for key in found}
+    homes = {calendar_key(delegation.home.url) for delegation in delegations}
+    unread_homes = (homes - {key.rpartition("/")[0] for key in found}) | {
+        calendar_key(delegation.home.url)
+        for delegation in delegations
+        if not delegation.listed
+    }
     registry = er.async_get(hass)
     for record in er.async_entries_for_config_entry(registry, entry.entry_id):
         key = _registered_key(entry.entry_id, record.unique_id, record.domain)
@@ -500,7 +505,7 @@ def _async_note_listed_copies(
             unread = {
                 copy
                 for copy in noted_copies(record)
-                if copy not in listed and copy.rpartition("/")[0] not in answered
+                if copy not in listed and copy.rpartition("/")[0] in unread_homes
             }
             async_note_copies(
                 registry, record.entity_id, sorted({*copies.get(key, ()), *unread})
@@ -609,7 +614,11 @@ def _async_follow_the_server(
             copies = noted.get(key, ())
             if key in calendars or wanted.intersection(copies):
                 missing[key] = 0
-            elif any(copy.rpartition("/")[0] not in answered for copy in copies):
+            elif any(
+                copy.rpartition("/")[0] not in answered
+                and (delegated is None or copy.rpartition("/")[0] in delegated)
+                for copy in copies
+            ):
                 continue
             # A delegated home that did not answer this poll may still hold it.
             elif key not in unread or (

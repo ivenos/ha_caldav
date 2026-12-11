@@ -361,7 +361,7 @@
       "message": "Questo calendario non è condiviso con {user}."
     },
     "sharee_unclear": {
-      "message": "Il server non può stabilire con certezza quale condivisione corrisponda a {user}. Inserisci l'utente come lo riporta l'elenco delle condivisioni."
+      "message": "Il server non può stabilire con certezza quale condivisione corrisponda a {user}. Inserisci invece il suo `href` dall'elenco delle condivisioni."
     },
     "unknown_time_zone": {
       "message": "{time_zone} non è un fuso orario. Usa un nome come America/New_York."

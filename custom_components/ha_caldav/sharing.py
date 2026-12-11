@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, ClassVar
+from urllib.parse import unquote
 
 import caldav
 from caldav.elements import cdav, dav
@@ -82,7 +83,7 @@ def read_shares(calendar: caldav.Calendar) -> list[dict[str, Any]]:
             name = sharee.findtext(f"{{{_DAV}}}prop/{dav.DisplayName.tag}")
         if not href or access is None:
             continue
-        share = {"user": _short(href), "href": href, "access": access}
+        share = {"user": unquote(_short(href)), "href": href, "access": access}
         if name:
             share["name"] = name
         if sharee.find(f"{{{_DAV}}}invite-invalid") is not None:
@@ -111,7 +112,7 @@ def share_calendar(calendar: caldav.Calendar, user: str, write: bool) -> None:
         if dialect == _OC:
             raise
         known = _listed_as(calendar.client, user, href, shares)
-        retry = _href(dialect, known[0]["user"]) if known else href
+        retry = _href(dialect, _short(known[0]["href"])) if known else href
         if retry == href:
             raise
         href = retry
@@ -141,6 +142,17 @@ def unshare_calendar(calendar: caldav.Calendar, user: str) -> None:
     href = _href(dialect, user)
     before = read_shares(calendar)
     listed = [share for share in before if _same(share["href"], href)]
+    if dialect == _OC and ":" not in user and "/" not in user:
+        # Nextcloud lets a user and a group carry the same name.
+        named = user.strip().lower()
+        same_name = [
+            share
+            for share in before
+            if named in {share["user"].lower(), _short(share["href"]).lower()}
+        ]
+        if len(same_name) > 1:
+            raise Refused("sharee_unclear", user=user)
+        listed = listed or same_name
     if not listed and dialect == _OC and "@" in user:
         _post(calendar, dialect, href, None)
         if len(read_shares(calendar)) < len(before):
@@ -151,7 +163,11 @@ def unshare_calendar(calendar: caldav.Calendar, user: str) -> None:
         raise Refused("not_shared_with", user=user)
     # sabre/dav lists a principal by its path and drops it by the address it
     # was shared under.
-    known = listed[0]["href"] if dialect == _OC else _href(dialect, listed[0]["user"])
+    known = (
+        listed[0]["href"]
+        if dialect == _OC
+        else _href(dialect, _short(listed[0]["href"]))
+    )
     _post(calendar, dialect, known, None)
 
 

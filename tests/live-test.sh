@@ -78,7 +78,7 @@ nextcloud)
       php occ user:setting "$account" settings email "$account@example.com" >/dev/null
   done
   url="http://localhost:8080/remote.php/dav"
-  expect="scheduling,email,inbox,delivery,replies,busy,others_busy,journal,sharing,delegation"
+  expect="scheduling,email,inbox,delivery,replies,busy,others_busy,journal,sharing,share_email,delegation"
   ;;
 
 radicale)
@@ -162,7 +162,7 @@ foreach ([$file, dirname($file), "$root/config/baikal.yaml"] as $path) {
 }
 PHP
   url="http://localhost:8082/dav.php/"
-  expect="scheduling,busy,journal,sharing,delegation"
+  expect="scheduling,busy,journal,sharing,share_email,delegation"
   ;;
 
 sogo)

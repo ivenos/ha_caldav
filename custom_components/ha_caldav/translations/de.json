@@ -361,7 +361,7 @@
       "message": "Dieser Kalender ist nicht für {user} freigegeben."
     },
     "sharee_unclear": {
-      "message": "Der Server kann nicht sicher sagen, welche Freigabe zu {user} gehört. Gib den Benutzer so an, wie ihn die Liste der Freigaben nennt."
+      "message": "Der Server kann nicht sicher sagen, welche Freigabe zu {user} gehört. Gib stattdessen ihre `href` aus der Liste der Freigaben an."
     },
     "unknown_time_zone": {
       "message": "{time_zone} ist keine Zeitzone. Verwende einen Namen wie America/New_York."

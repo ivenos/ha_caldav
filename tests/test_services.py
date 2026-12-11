@@ -29,6 +29,11 @@ from custom_components.ha_caldav.const import (
     DOMAIN,
 )
 from custom_components.ha_caldav.coordinator import UNFILTERED
+from custom_components.ha_caldav.services import (
+    CREATE_JOURNAL_SCHEMA,
+    DELETE_CALENDAR_SCHEMA,
+    UPDATE_JOURNAL_SCHEMA,
+)
 
 ENTRY_DATA = {
     CONF_URL: "https://cloud.example.com/remote.php/dav",
@@ -2923,3 +2928,39 @@ async def test_a_delegated_calendar_is_shared_only_by_its_owner(
 
     assert refusal.value.translation_key == "delegated_share"
     written.assert_not_called()
+
+
+@pytest.mark.parametrize("schema", [CREATE_JOURNAL_SCHEMA, UPDATE_JOURNAL_SCHEMA])
+def test_a_blank_journal_status_reads_as_left_out(schema: vol.All) -> None:
+    data = {"entity_id": ["calendar.personal"], "summary": "Notes", "status": ""}
+    if schema is UPDATE_JOURNAL_SCHEMA:
+        data["uid"] = "uid-1"
+
+    assert schema(data)["status"] is None
+
+
+async def test_a_time_zone_with_spaces_around_it_is_found(hass: HomeAssistant) -> None:
+    calendar = _calendar("Personal")
+    _record_writes(calendar)
+    await _setup(hass, [calendar])
+
+    await hass.services.async_call(
+        DOMAIN,
+        "create_event",
+        {
+            "entity_id": "calendar.personal",
+            "summary": "Standup",
+            "start_date_time": "2026-07-06 09:00:00",
+            "end_date_time": "2026-07-06 10:00:00",
+            "time_zone": "America/New_York ",
+        },
+        blocking=True,
+    )
+
+    assert "DTSTART;TZID=America/New_York:20260706T090000" in calendar.client.bodies[-1]
+
+
+@pytest.mark.parametrize("blank", ["", " "])
+def test_delete_calendar_refuses_a_blank_name(blank: str) -> None:
+    with pytest.raises(vol.Invalid):
+        DELETE_CALENDAR_SCHEMA({"config_entry_id": "entry", "name": blank})

@@ -113,6 +113,7 @@ def _calendars(data: HaCaldavRuntimeData) -> Any:
             info["components"] = sorted(item.capability.components)
             info["writable"] = item.capability.writable
             info["read_only_option"] = item.read_only
+            info["sync_collection"] = item.coordinator.sync_collection
             info["poll"] = item.coordinator.poll_health
         else:
             info.update(_probe(calendar))

@@ -1675,6 +1675,107 @@ async def test_a_delegation_missed_at_setup_comes_back_once_the_server_answers(
     assert hass.states.get("calendar.anna_work").state != "unavailable"
 
 
+def _holding(home: Mock, *names: str) -> None:
+    home.get_properties.return_value = propfind_answer(
+        {
+            f"/remote.php/dav/anna/{name}/": {
+                dav.DisplayName.tag: Mock(text=name),
+                dav.ResourceType.tag: (dav.Collection.tag, cdav.Calendar.tag),
+            }
+            for name in names
+        }
+    )
+
+
+def _listings(answers: list) -> Mock:
+    return Mock(
+        side_effect=lambda _client: answers.pop(0) if len(answers) > 1 else answers[0]
+    )
+
+
+@pytest.mark.parametrize("new", ["own_calendar_shared_back", "copy"])
+async def test_a_copy_or_own_calendar_new_since_setup_is_not_listed_at_every_poll(
+    hass: HomeAssistant, principal: Mock, new: str
+) -> None:
+    personal, work = principal.calendars.return_value[0], _calendar("anna/work")
+    home = Mock(url="https://cloud.example.com/remote.php/dav/anna/")
+    _holding(home, "work")
+    answers = [
+        ([personal, work], [Delegation(home, ["mailto:anna@example.com"], "anna")])
+    ]
+    listing = _listings(answers)
+    with (
+        patch("custom_components.ha_caldav.fetch_capabilities", return_value={}),
+        patch("custom_components.ha_caldav.account_calendars", listing),
+    ):
+        await _setup_on_account(hass)
+        if new == "copy":
+            share = _calendar("work_shared_by_anna")
+            principal.calendars.return_value = [personal, share]
+            _home_set(principal)
+            later = Delegation(
+                home,
+                ["mailto:anna@example.com"],
+                "anna",
+                copies={calendar_key(share.url): calendar_key(work.url)},
+            )
+        else:
+            _holding(home, "work", "personal_shared_by_iven")
+            later = Delegation(
+                home,
+                ["mailto:anna@example.com"],
+                "anna",
+                own=frozenset({"/remote.php/dav/anna/personal_shared_by_iven"}),
+            )
+        answers[:] = [([personal, work], [later])]
+        before = listing.call_count
+        with patch.object(hass.config_entries, "async_schedule_reload") as reload:
+            for _ in range(4):
+                await _next_poll(hass)
+
+    assert listing.call_count - before == 1
+    reload.assert_not_called()
+
+
+async def test_a_delegated_home_the_listing_misses_keeps_its_copies_out_of_the_poll(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    personal = principal.calendars.return_value[0]
+    share, work = _calendar("work_shared_by_anna"), _calendar("anna/work")
+    principal.calendars.return_value = [personal, share]
+    _home_set(principal)
+    home = Mock(url="https://cloud.example.com/remote.php/dav/anna/")
+    _holding(home, "work")
+    copies = {calendar_key(share.url): calendar_key(work.url)}
+    answers = [
+        (
+            [personal, work],
+            [Delegation(home, ["mailto:anna@example.com"], "anna", copies)],
+        )
+    ]
+    listing = _listings(answers)
+    with (
+        patch("custom_components.ha_caldav.fetch_capabilities", return_value={}),
+        patch("custom_components.ha_caldav.account_calendars", listing),
+    ):
+        await _setup_on_account(hass)
+        _holding(home, "work", "personal_shared_by_iven")
+        missed = (
+            [personal, share],
+            [Delegation(home, ["mailto:anna@example.com"], "anna", listed=False)],
+        )
+        own = frozenset({"/remote.php/dav/anna/personal_shared_by_iven"})
+        read = Delegation(home, ["mailto:anna@example.com"], "anna", copies, own)
+        answers[:] = [missed, missed, ([personal, work], [read])]
+        before = listing.call_count
+        with patch.object(hass.config_entries, "async_schedule_reload") as reload:
+            for _ in range(5):
+                await _next_poll(hass)
+
+    reload.assert_not_called()
+    assert listing.call_count - before == 3
+
+
 @pytest.mark.parametrize("older", ["delegated", "share"])
 async def test_the_older_entity_follows_a_share_kept_in_place_of_a_delegated_calendar(
     hass: HomeAssistant, principal: Mock, older: str

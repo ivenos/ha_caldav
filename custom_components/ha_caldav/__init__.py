@@ -607,7 +607,7 @@ def _async_follow_the_server(
             wanted |= unread
         if wanted:
             entry.async_create_task(
-                hass, _async_reload_once_listed(hass, entry, client, wanted)
+                hass, _async_reload_once_listed(hass, entry, client, colors, wanted)
             )
         answered = {key.rpartition("/")[0] for key in found}
         for key in missing:
@@ -637,21 +637,31 @@ async def _async_reload_once_listed(
     hass: HomeAssistant,
     entry: HaCaldavConfigEntry,
     client: caldav.DAVClient,
+    colors: HaCaldavColorCoordinator,
     wanted: set[str],
 ) -> None:
     """Reload once the calendar listing has one of these calendars too.
 
     Asked again rather than trusted: two answers that keep disagreeing would
-    otherwise reload the entry on every poll.
+    otherwise reload the entry on every poll. Without a reload the color poll
+    takes the delegations of this listing, except for a home it could not read.
     """
     try:
-        calendars, _ = await hass.async_add_executor_job(account_calendars, client)
+        calendars, delegations = await hass.async_add_executor_job(
+            account_calendars, client
+        )
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Could not list the calendars again: %s", err)
         return
     if wanted & {calendar_key(calendar.url) for calendar in calendars}:
         _LOGGER.debug("Reloading %s for a calendar it did not list", entry.title)
         hass.config_entries.async_schedule_reload(entry.entry_id)
+    elif delegations is not None:
+        held = {calendar_key(item.home.url): item for item in colors.delegations}
+        colors.delegations = [
+            item if item.listed else held.get(calendar_key(item.home.url), item)
+            for item in delegations
+        ]
 
 
 @callback

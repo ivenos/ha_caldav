@@ -285,7 +285,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         self._view_lock = threading.Lock()
         self._view_kept = _UNREAD_POLLS * scan_interval
         self.todo_etags: dict[str, str] = {}
-        self._sync_collection = sync_collection
+        self.sync_collection = sync_collection
         self._sync_token: str | None = None
         self._window: tuple[datetime, datetime] | None = None
         self._etags_missed = False
@@ -761,7 +761,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
 
         A calendar without the report, and any failure, means a full refresh.
         """
-        if not self._sync_collection:
+        if not self.sync_collection:
             return True, None
         try:
             collection = _sync_report(self.calendar, self._sync_token)

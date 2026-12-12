@@ -615,7 +615,7 @@ def test_a_failed_sync_report_does_not_read_the_whole_collection() -> None:
         reply.request = request
         return reply
 
-    poller = SimpleNamespace(_sync_collection=True, _sync_token="t1", calendar=calendar)
+    poller = SimpleNamespace(sync_collection=True, _sync_token="t1", calendar=calendar)
     with patch.object(requests.adapters.HTTPAdapter, "send", send):
         assert HaCaldavCoordinator._sync_changed(poller) == (True, None)
 
@@ -628,7 +628,7 @@ def test_a_sync_report_listing_changes_counts_as_changed_under_the_same_token() 
     calendar.objects_by_sync_token.return_value = SimpleNamespace(
         sync_token="t1", objects=[Mock()]
     )
-    poller = SimpleNamespace(_sync_collection=True, _sync_token="t1", calendar=calendar)
+    poller = SimpleNamespace(sync_collection=True, _sync_token="t1", calendar=calendar)
 
     assert HaCaldavCoordinator._sync_changed(poller) == (True, "t1")
 

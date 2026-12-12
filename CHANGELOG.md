@@ -68,10 +68,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A repeating to-do in a time zone such as America/New_York no longer shows an hour late in summer time on a date another app added or after an excluded first date, and changing its title there no longer moves it by an hour.
 - A repeating to-do with a time whose end another app wrote as a date is shown and ticked off through that last day, and making a timed repeating to-do all-day keeps its last day.
 - Unpacking the release zip by hand no longer leaves `manifest.json` readable only by the user who unpacked it.
+- A calendar you can reach a second way after the account loaded, such as one you share with someone who delegated their calendars to you, no longer makes every poll list all calendars again.
 
 ### Added
 
 - The release zip carries a signed record of its build.
+- Diagnostics show for each calendar whether it can report what changed.
 
 ## [1.6.2] - 2026-11-25
 

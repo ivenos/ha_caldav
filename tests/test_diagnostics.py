@@ -395,3 +395,32 @@ async def test_diagnostics_report_only_the_halves_a_calendar_has(
 
     assert diag["calendars"][0]["poll"]["dead"] == {"events": False}
     assert diag["calendars"][0]["poll"]["kept_polls"] == {"events": 0}
+
+
+async def test_diagnostics_show_which_calendars_offer_the_sync_report(
+    hass: HomeAssistant,
+) -> None:
+    personal, deck = _calendar("Personal", ["VEVENT"]), _calendar("Deck", ["VTODO"])
+    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA, unique_id="x")
+    entry.add_to_hass(hass)
+    managed = []
+    for calendar, sync_collection in ((personal, True), (deck, False)):
+        capability = Capability(
+            frozenset(calendar.get_supported_components.return_value), writable=True
+        )
+        coordinator = HaCaldavCoordinator(
+            hass,
+            entry,
+            calendar,
+            capability,
+            7,
+            True,
+            timedelta(minutes=15),
+            sync_collection,
+        )
+        managed.append(ManagedCalendar(calendar, capability, coordinator, False))
+    entry.runtime_data = _runtime(_client([personal, deck]), managed)
+
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+
+    assert [item["sync_collection"] for item in diag["calendars"]] == [True, False]

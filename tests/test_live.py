@@ -45,6 +45,15 @@ def missing(feature: str, reason: str) -> NoReturn:
     pytest.skip(reason)
 
 
+def proves(*features: str) -> None:
+    """Fail a test that worked with a feature the server is not expected to do."""
+    if new := sorted(set(features) - EXPECTED):
+        pytest.fail(
+            f"this server now does {', '.join(new)}, so its expect list in "
+            "tests/live-test.sh and the Compatibility table in the README need updating"
+        )
+
+
 def enable_sockets() -> None:
     """The Home Assistant harness blocks sockets before every test and allows only
     127.0.0.1; requests reusing a pooled connection hides that."""
@@ -1017,6 +1026,7 @@ def test_responding_to_an_invitation_sets_our_partstat(calendar) -> None:
     attendees = component.get("ATTENDEE")
     attendee = attendees[0] if isinstance(attendees, list) else attendees
     assert attendee.params["PARTSTAT"] == "ACCEPTED"
+    proves("scheduling")
 
 
 def test_import_refuses_to_overwrite_what_is_already_there(calendar) -> None:
@@ -1585,6 +1595,7 @@ def test_one_occurrence_of_an_invitation_is_answered_alone(calendar) -> None:
         line = held[0] if isinstance(held, list) else held
         replies["RECURRENCE-ID" in component] = str(line.params.get("PARTSTAT"))
     assert replies == {False: "NEEDS-ACTION", True: "DECLINED"}
+    proves("scheduling")
 
 
 def test_the_busy_times_of_a_calendar_come_back(calendar) -> None:
@@ -1602,6 +1613,7 @@ def test_the_busy_times_of_a_calendar_come_back(calendar) -> None:
         and datetime.fromisoformat(period["end"]) >= end
         for period in busy_periods(report.icalendar_instance)
     )
+    proves("busy")
 
 
 def test_the_busy_times_of_an_account_come_back_from_the_outbox(calendar) -> None:
@@ -1636,6 +1648,7 @@ def test_the_busy_times_of_an_account_come_back_from_the_outbox(calendar) -> Non
         }
         for period in busy[mail]
     ]
+    proves("email")
 
 
 def test_the_busy_times_of_another_account_come_back_from_the_outbox(calendar) -> None:
@@ -1679,6 +1692,7 @@ def test_the_busy_times_of_another_account_come_back_from_the_outbox(calendar) -
         "start": "2026-07-07T09:00:00+00:00",
         "end": "2026-07-07T10:00:00+00:00",
     } in spans
+    proves("scheduling", "email", "others_busy")
 
 
 @pytest.fixture
@@ -1732,6 +1746,7 @@ def test_a_journal_entry_is_created_changed_found_and_deleted(journal_calendar) 
     assert [entry["uid"] for entry in read_journals(journal_calendar, None, None)] == [
         undated["uid"]
     ]
+    proves("journal")
 
 
 def _other_client():
@@ -1771,6 +1786,7 @@ def test_a_calendar_is_shared_with_another_account_and_taken_back(calendar) -> N
         CALENDAR_NAME in display_name(shared)
         for shared in other.principal().calendars()
     )
+    proves("sharing")
 
 
 def test_a_delegate_sees_the_calendars_of_the_account_it_acts_for(calendar) -> None:
@@ -1816,6 +1832,7 @@ def test_a_delegate_sees_the_calendars_of_the_account_it_acts_for(calendar) -> N
         assert len(calendar.events()) == 1
     finally:
         members("")
+    proves("delegation")
 
 
 def test_the_server_tells_whom_the_account_acts_for(calendar) -> None:
@@ -1866,6 +1883,7 @@ def test_an_own_calendar_shared_with_the_account_one_acts_for_is_listed_once(
     finally:
         members("")
         unshare_calendar(calendar, OTHER)
+    proves("sharing", "delegation")
 
 
 def _delegate(client, delegate, group: str = "calendar-proxy-write") -> int:
@@ -1935,6 +1953,7 @@ def test_a_calendar_the_account_one_acts_for_shared_with_it_is_listed_once(
     finally:
         _delegate(calendar.client, None, group)
         unshare_calendar(calendar, OTHER)
+    proves("sharing", "delegation")
 
 
 def test_only_the_owner_shares_a_calendar_shared_with_the_account(calendar) -> None:
@@ -1960,6 +1979,7 @@ def test_only_the_owner_shares_a_calendar_shared_with_the_account(calendar) -> N
         assert (share["user"], share["access"]) == (OTHER, "read_write")
     finally:
         unshare_calendar(calendar, OTHER)
+    proves("sharing")
 
 
 def test_sharing_again_by_email_with_the_same_access_is_no_error(calendar) -> None:
@@ -1988,6 +2008,7 @@ def test_sharing_again_by_email_with_the_same_access_is_no_error(calendar) -> No
         assert share["access"] == "read"
     finally:
         unshare_calendar(calendar, OTHER)
+    proves("sharing", "share_email")
 
 
 def test_a_share_made_by_name_is_changed_and_taken_back_by_email(calendar) -> None:
@@ -2017,6 +2038,7 @@ def test_a_share_made_by_name_is_changed_and_taken_back_by_email(calendar) -> No
     finally:
         if read_shares(calendar):
             unshare_calendar(calendar, OTHER)
+    proves("sharing", "share_email")
 
 
 def _invitee(calendar) -> tuple[list[str], str, object, list[str], str]:
@@ -2104,6 +2126,7 @@ def test_an_alarm_added_by_the_organizer_tells_the_attendees_nothing(
     assert "BEGIN:VALARM" in stored
     assert "SEQUENCE:1" not in stored
     assert invited == alarmed < renamed
+    proves("scheduling", "email", "inbox")
 
 
 def test_moving_an_event_asks_the_attendees_to_answer_again(calendar) -> None:
@@ -2148,6 +2171,7 @@ def test_moving_an_event_asks_the_attendees_to_answer_again(calendar) -> None:
 
     assert "PARTSTAT=NEEDS-ACTION" in moved
     assert "RSVP=TRUE" in moved
+    proves("scheduling", "email", "delivery", "replies")
 
 
 def test_moving_an_organized_event_to_another_calendar_keeps_the_attendees_copy(
@@ -2185,6 +2209,7 @@ def test_moving_an_organized_event_to_another_calendar_keeps_the_attendees_copy(
 
     assert kept is not None
     assert "STATUS:CANCELLED" not in _unfolded(str(kept[1].data))
+    proves("scheduling", "email", "delivery")
 
 
 def _raw(uid: str, summary: str = "Raw") -> str:

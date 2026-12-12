@@ -52,7 +52,6 @@ def pinned_image() -> str:
     raise RuntimeError("no pytest-homeassistant pin in requirements_test.txt")
 
 
-IMAGE = os.environ.get("HA_IMAGE") or pinned_image()
 CODE = Path(os.environ.get("E2E_CODE", ROOT / "custom_components"))
 
 
@@ -150,9 +149,10 @@ class HomeAssistant:
     """A Home Assistant container, onboarded, with the code under test installed."""
 
     def __init__(
-        self, prefix: str, network: str, image: str = IMAGE, code: Path = CODE
+        self, prefix: str, network: str, image: str = "", code: Path = CODE
     ) -> None:
         self.name = f"{prefix}-ha"
+        image = image or os.environ.get("HA_IMAGE") or pinned_image()
         docker(
             "create", "--name", self.name, "--security-opt", "label=disable",
             "--network", network, "-p", "127.0.0.1::8123", image,

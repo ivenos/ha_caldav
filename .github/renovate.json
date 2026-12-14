@@ -88,6 +88,12 @@
       "automerge": true
     },
     {
+      "description": "Hypothesis publishes a release almost every day.",
+      "matchPackageNames": ["hypothesis"],
+      "groupName": "hypothesis",
+      "schedule": ["* 0-3 * * 6"]
+    },
+    {
       "matchUpdateTypes": ["replacement"],
       "automerge": false
     }

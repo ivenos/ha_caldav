@@ -56,8 +56,7 @@ async def async_get_config_entry_diagnostics(
 def _options(entry: HaCaldavConfigEntry) -> dict[str, Any]:
     """Return the options with each collection path cut to its last segment.
 
-    The path usually spells out the account name the redaction strips, Google's
-    in the segment before the last.
+    The path usually spells out the account name the redaction strips.
     """
     options = dict(entry.options)
     per_calendar = options.get(CONF_CALENDAR_OPTIONS)

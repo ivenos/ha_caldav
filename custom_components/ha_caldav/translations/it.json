@@ -149,10 +149,6 @@
     "builtin_caldav_conflict": {
       "title": "L'integrazione CalDAV nativa usa lo stesso account",
       "description": "L'account {account} è configurato anche nell'integrazione CalDAV nativa, perciò ogni calendario e ogni elenco di attività compare due volte. Rimuovi una delle due integrazioni."
-    },
-    "no_sync_collection": {
-      "title": "Il server non può segnalare le modifiche",
-      "description": "Il server dietro {account} non supporta il report sync-collection (RFC 6578), quindi ogni interrogazione deve scaricare l'intera finestra invece delle sole modifiche. Funziona tutto, ma costa di più. Un intervallo di interrogazione più lungo riduce il carico."
     }
   },
   "entity": {
@@ -293,6 +289,21 @@
     },
     "exclusion_rule_not_kept": {
       "message": "Questa attività ricorrente ha una regola di esclusione di un'altra app che Home Assistant non può mantenere quando viene completata o modificata qui. Completala o modificala nell'app che l'ha creata."
+    },
+    "event_exclusion_rule_not_kept": {
+      "message": "Questo evento ricorrente ha una regola di esclusione di un'altra app che Home Assistant non può mantenere con questa modifica. Modificalo nell'app che l'ha creato."
+    },
+    "event_added_dates_not_kept": {
+      "message": "Questo evento ricorrente ha date aggiunte da un'altra app che Home Assistant non può mantenere con questa modifica. Modificalo nell'app che l'ha creato."
+    },
+    "event_ranged_change_not_kept": {
+      "message": "Questo evento ricorrente ha una modifica di un'altra app che vale per tutte le date successive e che Home Assistant non può mantenere con questa modifica. Modificalo nell'app che l'ha creato."
+    },
+    "added_dates_not_kept": {
+      "message": "Questa attività ricorrente ha date aggiunte da un'altra app che Home Assistant non può mantenere quando viene completata o modificata qui. Completala o modificala nell'app che l'ha creata."
+    },
+    "due_days_not_kept": {
+      "message": "Home Assistant non può aggiungere o rimuovere l'inizio di questa attività ricorrente senza spostare quando scade. Modificalo nell'app che l'ha creata."
     },
     "rrule_too_dense": {
       "message": "La regola di ricorrenza produce troppe occorrenze per poterle elaborare."

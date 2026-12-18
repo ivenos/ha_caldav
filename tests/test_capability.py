@@ -1268,22 +1268,6 @@ async def test_two_delegators_whose_homes_share_a_prefix_keep_their_own_addresse
     }
 
 
-def test_a_delegated_calendar_already_named_after_its_owner_keeps_its_name() -> None:
-    """SOGo lists it as "Personal (boss <boss@example.com>)" by itself."""
-    theirs = _setup_calendar(
-        "Team (Boss <boss@example.com>)", f"https://cloud.example.com{BOSS_HOME}/team/"
-    )
-    client = _delegating_client(_proxy_response(write_for=BOSS), [])
-
-    with patch(
-        "custom_components.ha_caldav.capability.caldav.Principal",
-        return_value=_delegator([theirs]),
-    ):
-        calendars, _ = account_calendars(client)
-
-    assert display_name(calendars[0]) == "Team (Boss <boss@example.com>)"
-
-
 def test_a_delegation_that_fails_leaves_the_own_calendars_their_capabilities() -> None:
     client = _client(_home_set_response(_entry(f"{HOME}/tasks/", ["VTODO"], ["read"])))
     theirs = Mock()
@@ -1297,14 +1281,18 @@ def test_a_delegation_that_fails_leaves_the_own_calendars_their_capabilities() -
     )
 
 
-def _sogo(login: str = "admin", own: dict[str, str] | None = None, owners: bool = True):
-    """Answer like SOGo, which subscribes a delegate to what it may act on.
+def _shares_in_own_home(own: dict[str, str] | None = None, owners: bool = True):
+    """Answer like a server that keeps a share in the delegate's own home.
 
-    Own is the delegate's own calendars by name and owner; the delegator holds
-    "personal". Without owners the question for them gets an empty answer.
-    Returns the patch and the requests it was asked.
+    Own is the delegate's own calendars by name and owner; the delegator
+    "admin" holds "personal". Without owners the question for them gets an
+    empty answer. Returns the patch and the requests it was asked.
     """
-    held = {"personal": "other", f"{login}_personal": login} if own is None else own
+    held = (
+        {"personal": "other", "personal_shared_by_admin": "admin"}
+        if own is None
+        else own
+    )
     asked: list[tuple[str, str, str]] = []
 
     def props(href: str, found: str) -> str:
@@ -1318,15 +1306,15 @@ def _sogo(login: str = "admin", own: dict[str, str] | None = None, owners: bool 
             f"{home}{name}/",
             "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"
             f"<d:displayname>{name}</d:displayname>"
-            f"<d:owner><d:href>/SOGo/dav/{owner}/</d:href></d:owner>",
+            f"<d:owner><d:href>/dav/{owner}/</d:href></d:owner>",
         )
 
     def principal(account: str, extra: str = "") -> str:
         return props(
-            f"/SOGo/dav/{account}/",
-            "<d:current-user-principal><d:href>/SOGo/dav/other/</d:href>"
+            f"/dav/{account}/",
+            "<d:current-user-principal><d:href>/dav/other/</d:href>"
             "</d:current-user-principal><c:calendar-home-set>"
-            f"<d:href>/SOGo/dav/{account}/Calendar/</d:href></c:calendar-home-set>"
+            f"<d:href>/dav/{account}/Calendar/</d:href></c:calendar-home-set>"
             "<c:calendar-user-address-set>"
             f"<d:href>mailto:{account}@example.com</d:href>"
             f"</c:calendar-user-address-set>{extra}",
@@ -1337,20 +1325,20 @@ def _sogo(login: str = "admin", own: dict[str, str] | None = None, owners: bool 
         body = request.body.decode() if isinstance(request.body, bytes) else ""
         asked.append((request.method, path, body))
         home = "<d:resourcetype><d:collection/></d:resourcetype>"
-        if path == "/SOGo/dav/other/":
-            delegator = f"<d:href>/SOGo/dav/{login}/</d:href>"
+        if path == "/dav/other/":
+            delegator = "<d:href>/dav/admin/</d:href>"
             return principal(
                 "other",
                 f"<cs:calendar-proxy-write-for>{delegator}</cs:calendar-proxy-write-for>",
             )
-        if path == f"/SOGo/dav/{login}/":
-            return principal(login)
-        if path == "/SOGo/dav/other/Calendar/":
+        if path == "/dav/admin/":
+            return principal("admin")
+        if path == "/dav/other/Calendar/":
             return props(path, home) + "".join(
                 calendar(path, name, owner) for name, owner in held.items()
             )
-        if path == f"/SOGo/dav/{login}/Calendar/":
-            return props(path, home) + calendar(path, "personal", login)
+        if path == "/dav/admin/Calendar/":
+            return props(path, home) + calendar(path, "personal", "admin")
         return principal("other")
 
     def send(self, request: requests.PreparedRequest, **kwargs) -> requests.Response:
@@ -1372,12 +1360,10 @@ def _sogo(login: str = "admin", own: dict[str, str] | None = None, owners: bool 
     return patch.object(requests.adapters.HTTPAdapter, "send", send), asked
 
 
-def _sogo_listing(
-    login: str = "admin", own: dict[str, str] | None = None, owners: bool = True
-):
-    transport, asked = _sogo(login, own, owners)
+def _listing(own: dict[str, str] | None = None, owners: bool = True):
+    transport, asked = _shares_in_own_home(own, owners)
     with transport:
-        client = build_client("https://mail.example.com/SOGo/dav/", "other", "x", {})
+        client = build_client("https://cloud.example.com/dav/", "other", "x", {})
         calendars, delegations = account_calendars(client)
         collections = fetch_collections(client, delegations)
     return (
@@ -1388,67 +1374,46 @@ def _sogo_listing(
     )
 
 
-@pytest.mark.parametrize(
-    ("login", "copy"),
-    [
-        ("admin", "admin_personal"),
-        ("john.doe_x", "john_D_doe_U_x_personal"),
-        ("2nd@example.com", "_2nd_A_example_D_com_personal"),
-    ],
-)
-def test_sogo_lists_a_delegated_calendar_once_as_the_owners(login, copy) -> None:
-    listed, [delegation], _, _ = _sogo_listing(
-        login, {"personal": "other", copy: login}
-    )
+def test_a_share_from_the_delegator_is_listed_once_as_theirs() -> None:
+    listed, [delegation], _, _ = _listing()
 
-    assert listed == [
-        "/SOGo/dav/other/Calendar/personal",
-        f"/SOGo/dav/{login}/Calendar/personal",
-    ]
+    assert listed == ["/dav/other/Calendar/personal", "/dav/admin/Calendar/personal"]
     assert delegation.copies == {
-        f"/SOGo/dav/other/Calendar/{copy}": f"/SOGo/dav/{login}/Calendar/personal"
+        "/dav/other/Calendar/personal_shared_by_admin": "/dav/admin/Calendar/personal"
     }
 
 
 def test_the_color_poll_leaves_out_what_the_listing_left_out() -> None:
-    _, _, collections, _ = _sogo_listing()
+    _, _, collections, _ = _listing()
 
-    assert "/SOGo/dav/other/Calendar/admin_personal" not in collections
-    assert collections["/SOGo/dav/admin/Calendar/personal"].calendar is True
+    assert "/dav/other/Calendar/personal_shared_by_admin" not in collections
+    assert collections["/dav/admin/Calendar/personal"].calendar is True
 
 
 def test_an_own_calendar_named_like_a_copy_stays_listed() -> None:
-    listed, _, collections, _ = _sogo_listing(
-        own={"personal": "other", "admin_personal": "other"}
+    listed, _, collections, _ = _listing(
+        own={"personal": "other", "personal_shared_by_admin": "other"}
     )
 
-    assert "/SOGo/dav/other/Calendar/admin_personal" in listed
-    assert "/SOGo/dav/other/Calendar/admin_personal" in collections
-
-
-def test_a_subscription_to_a_calendar_the_delegation_does_not_list_stays() -> None:
-    listed, _, _, _ = _sogo_listing(own={"personal": "other", "admin_work": "admin"})
-
-    assert "/SOGo/dav/other/Calendar/admin_work" in listed
+    assert "/dav/other/Calendar/personal_shared_by_admin" in listed
+    assert "/dav/other/Calendar/personal_shared_by_admin" in collections
 
 
 def test_a_listing_with_nothing_named_like_a_copy_asks_for_no_owner() -> None:
-    listed, _, _, asked = _sogo_listing(
+    listed, _, _, asked = _listing(
         own={"personal": "other", "work_shared_by_admin": "admin"}
     )
 
-    assert "/SOGo/dav/other/Calendar/work_shared_by_admin" in listed
+    assert "/dav/other/Calendar/work_shared_by_admin" in listed
     assert not any(
-        "owner" in body
-        for _, path, body in asked
-        if path == "/SOGo/dav/other/Calendar/"
+        "owner" in body for _, path, body in asked if path == "/dav/other/Calendar/"
     )
 
 
 def test_owners_the_server_will_not_name_leave_the_listing_as_it_was() -> None:
-    listed, _, _, _ = _sogo_listing(owners=False)
+    listed, _, _, _ = _listing(owners=False)
 
-    assert "/SOGo/dav/other/Calendar/admin_personal" in listed
+    assert "/dav/other/Calendar/personal_shared_by_admin" in listed
 
 
 def test_a_delegated_home_that_cannot_be_listed_is_marked() -> None:

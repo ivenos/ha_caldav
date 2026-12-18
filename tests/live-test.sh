@@ -13,16 +13,13 @@ fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/.." && pwd)"
 name="ha-caldav-live-$server"
-database="$name-db"
-network="$name-net"
 username="admin"
 password='TestPass!2026'
 other=""
 expect=""
 
 cleanup() {
-  docker rm -fv "$name" "$database" >/dev/null 2>&1 || true
-  docker network rm "$network" >/dev/null 2>&1 || true
+  docker rm -fv "$name" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
@@ -91,15 +88,6 @@ radicale)
   expect="busy,journal"
   ;;
 
-xandikos)
-  docker run -d --name "$name" -p 127.0.0.1:8000:8000 \
-    "ghcr.io/jelmer/xandikos:$tag" \
-    --autocreate --defaults -d /data -l 0.0.0.0 -p 8000 --route-prefix=/ >/dev/null
-  wait_for http://localhost:8000/ 40 2
-  url="http://localhost:8000/"
-  expect="busy,journal"
-  ;;
-
 baikal)
   docker run -d --name "$name" -p 127.0.0.1:8082:80 "ckulka/baikal:$tag" >/dev/null
   wait_for http://localhost:8082/ 40 2
@@ -165,102 +153,8 @@ PHP
   expect="scheduling,busy,journal,sharing,share_email,delegation"
   ;;
 
-sogo)
-  docker network create "$network" >/dev/null
-  docker run -d --name "$database" --network "$network" \
-    -e MARIADB_RANDOM_ROOT_PASSWORD=yes \
-    -e MARIADB_DATABASE=sogo \
-    -e MARIADB_USER=sogo \
-    -e MARIADB_PASSWORD="$password" \
-    mariadb:11 >/dev/null
-  # Over tcp: the entrypoint's temporary server listens on the socket before the account exists.
-  echo -n "Waiting for the sogo database"
-  for _ in $(seq 1 60); do
-    if docker exec -e MYSQL_PWD="$password" "$database" \
-      mariadb -h 127.0.0.1 -usogo sogo -e "SELECT 1" >/dev/null 2>&1; then
-      echo " - ready"
-      break
-    fi
-    echo -n "."
-    sleep 2
-  done
-  docker exec -e MYSQL_PWD="$password" "$database" \
-    mariadb -h 127.0.0.1 -usogo sogo -e "SELECT 1" >/dev/null 2>&1 || {
-      echo "::error::the sogo database did not come up"
-      docker logs --tail 50 "$database"
-      exit 1
-    }
-  # SOGo's sql user source expects this table and these column names but never creates them.
-  docker exec -e MYSQL_PWD="$password" "$database" mariadb -h 127.0.0.1 -usogo sogo -e "
-      CREATE TABLE sogo_users (
-        c_uid varchar(64) PRIMARY KEY,
-        c_name varchar(64) NOT NULL,
-        c_password varchar(64) NOT NULL,
-        c_cn varchar(128),
-        mail varchar(128));
-      INSERT INTO sogo_users VALUES ('$username', '$username',
-        MD5('$password'), '$username', '$username@example.com');
-      INSERT INTO sogo_users VALUES ('other', 'other',
-        MD5('$password'), 'other', 'other@example.com');"
-  other="other"
-
-  docker run -d --name "$name" --network "$network" -p 127.0.0.1:8084:80 \
-    "pmietlicki/sogo:$tag" >/dev/null
-  wait_for http://localhost:8084/SOGo/ 60 3
-  # The shipped config has every setting commented out.
-  # Mail is off, or SOGo contacts IMAP and SMTP on every write.
-  docker exec -i "$name" sh -c \
-    'cat > /srv/etc/sogo.conf && install -o root -g sogo -m 640 /srv/etc/sogo.conf /etc/sogo/sogo.conf' <<EOF
-{
-  SOGoProfileURL = "mysql://sogo:$password@$database:3306/sogo/sogo_user_profile";
-  OCSFolderInfoURL = "mysql://sogo:$password@$database:3306/sogo/sogo_folder_info";
-  OCSSessionsFolderURL = "mysql://sogo:$password@$database:3306/sogo/sogo_sessions_folder";
-  SOGoUserSources = (
-    {
-      type = sql;
-      id = directory;
-      viewURL = "mysql://sogo:$password@$database:3306/sogo/sogo_users";
-      canAuthenticate = YES;
-      isAddressBook = YES;
-      userPasswordAlgorithm = md5;
-    }
-  );
-  SOGoTimeZone = "UTC";
-  SOGoLanguage = English;
-  SOGoMailDomain = "example.com";
-  SOGoMemcachedHost = "127.0.0.1";
-  SOGoEnableEMailAlarms = NO;
-  SOGoAppointmentSendEMailNotifications = NO;
-  SOGoACLsSendEMailNotifications = NO;
-  SOGoFoldersSendEMailNotifications = NO;
-  WOWorkersCount = 3;
-  WOPidFile = "/var/run/sogo/sogo.pid";
-}
-EOF
-  # supervisord restarts sogod, which reads its config only at startup.
-  docker exec "$name" pkill sogod >/dev/null 2>&1 || true
-  echo -n "Waiting for sogo to accept the seeded account"
-  for _ in $(seq 1 40); do
-    if curl -fsS --max-time 10 -o /dev/null -u "$username:$password" \
-      -X PROPFIND -H "Depth: 0" http://localhost:8084/SOGo/dav/ 2>/dev/null; then
-      echo " - ready"
-      break
-    fi
-    echo -n "."
-    sleep 3
-  done
-  curl -fsS --max-time 10 -o /dev/null -u "$username:$password" \
-    -X PROPFIND -H "Depth: 0" http://localhost:8084/SOGo/dav/ 2>/dev/null || {
-      echo "::error::sogo did not accept the seeded account"
-      docker logs --tail 50 "$name"
-      exit 1
-    }
-  url="http://localhost:8084/SOGo/dav/"
-  expect="scheduling,email,delivery,delegation"
-  ;;
-
 *)
-  echo "unknown server: $server (known: baikal, nextcloud, radicale, sogo, xandikos)"
+  echo "unknown server: $server (known: baikal, nextcloud, radicale)"
   exit 2
   ;;
 esac

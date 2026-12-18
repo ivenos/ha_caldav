@@ -1,4 +1,5 @@
 from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 
 from icalendar import Calendar as ICalCalendar
 import pytest
@@ -160,12 +161,64 @@ def test_only_the_named_fields_are_touched() -> None:
     assert int(vtodo["PRIORITY"]) == 5
 
 
+def test_a_title_the_panel_sends_without_its_line_break_stays_as_written() -> None:
+    title = r"SUMMARY:Milk\nand eggs"
+    document = _document().replace("SUMMARY:Milk", title)
+    vtodo = next(iter(ICalCalendar.from_ical(document).walk("VTODO")))
+
+    apply_fields(vtodo, {"summary": "Milkand eggs", "description": "Fresh"})
+
+    assert str(vtodo["SUMMARY"]) == "Milk\nand eggs"
+
+
 def test_a_start_of_another_kind_than_the_due_date_is_refused() -> None:
     """RFC 5545 3.8.2.3 has DUE share the value type of DTSTART."""
     vtodo = _written("DUE;VALUE=DATE:20260710")
 
     with pytest.raises(Refused, match="mixed_start_and_due"):
         apply_fields(vtodo, {"start": datetime(2026, 7, 6, 9, 0, tzinfo=UTC)})
+
+
+@pytest.mark.parametrize(
+    "zone", [ZoneInfo("Europe/Berlin"), UTC, None], ids=["zoned", "utc", "floating"]
+)
+def test_a_whole_day_start_takes_midnight_in_the_zone_of_a_due_given_a_time(
+    zone,
+) -> None:
+    vtodo = _written("DTSTART;VALUE=DATE:20260706", "DUE;VALUE=DATE:20260707")
+
+    apply_fields(vtodo, {"due": datetime(2026, 7, 7, 9, 0, tzinfo=zone)})
+
+    assert vtodo["DTSTART"].dt == datetime(2026, 7, 6, 0, 0, tzinfo=zone)
+    assert vtodo["DTSTART"].params.get("TZID") == vtodo["DUE"].params.get("TZID")
+
+
+def test_a_timed_start_keeps_its_own_day_when_the_due_loses_its_time() -> None:
+    vtodo = _written(
+        "DTSTART;TZID=America/New_York:20260706T230000",
+        "DUE;TZID=America/New_York:20260707T100000",
+    )
+
+    apply_fields(vtodo, {"due": date(2026, 7, 8)})
+
+    assert vtodo["DTSTART"].dt == date(2026, 7, 6)
+
+
+def test_a_start_and_due_of_different_kinds_sent_together_are_still_refused() -> None:
+    vtodo = _written("DTSTART;VALUE=DATE:20260706", "DUE;VALUE=DATE:20260707")
+
+    with pytest.raises(Refused, match="mixed_start_and_due"):
+        apply_fields(
+            vtodo,
+            {"start": date(2026, 7, 6), "due": datetime(2026, 7, 7, 9, tzinfo=UTC)},
+        )
+
+
+def test_a_whole_day_start_past_a_due_given_an_earlier_time_is_still_refused() -> None:
+    vtodo = _written("DTSTART;VALUE=DATE:20260707", "DUE;VALUE=DATE:20260707")
+
+    with pytest.raises(Refused, match="due_before_start"):
+        apply_fields(vtodo, {"due": datetime(2026, 7, 6, 23, 0, tzinfo=UTC)})
 
 
 def test_a_start_after_the_due_date_is_refused() -> None:

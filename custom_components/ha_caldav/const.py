@@ -138,4 +138,3 @@ SORT_ORDER_PROPERTY = "X-APPLE-SORT-ORDER"
 EVENT_REMINDER = "ha_caldav_reminder"
 
 ISSUE_BUILTIN_CALDAV = "builtin_caldav_conflict"
-ISSUE_NO_SYNC_COLLECTION = "no_sync_collection"

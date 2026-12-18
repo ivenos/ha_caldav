@@ -814,6 +814,47 @@ def test_a_created_todo_defines_the_timezone_it_references() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("data", "first"),
+    [
+        (
+            {
+                "due": datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+                "rrule": "FREQ=WEEKLY;COUNT=3;BYDAY=WE",
+            },
+            {"DUE": datetime(2026, 7, 8, 9, 0, tzinfo=UTC)},
+        ),
+        (
+            {"due": date(2026, 7, 6), "rrule": "FREQ=MONTHLY;COUNT=3;BYMONTHDAY=15"},
+            {"DUE": date(2026, 7, 15)},
+        ),
+        (
+            {
+                "start": datetime(2026, 7, 6, 9, 0, tzinfo=ZoneInfo("Europe/Berlin")),
+                "due": datetime(2026, 7, 6, 17, 0, tzinfo=ZoneInfo("Europe/Berlin")),
+                "rrule": "FREQ=YEARLY;BYMONTH=11",
+            },
+            {
+                "DTSTART": datetime(
+                    2026, 11, 6, 9, 0, tzinfo=ZoneInfo("Europe/Berlin")
+                ),
+                "DUE": datetime(2026, 11, 6, 17, 0, tzinfo=ZoneInfo("Europe/Berlin")),
+            },
+        ),
+    ],
+    ids=["weekly_due", "monthly_all_day", "yearly_start_across_dst"],
+)
+def test_a_new_repeating_todo_is_dated_on_the_first_date_its_rule_gives(
+    data: dict, first: dict
+) -> None:
+    calendar = dav_calendar()
+
+    create_todo(calendar, {"summary": "Bins", **data})
+
+    vtodo = _component(_written(calendar)[-1], "VTODO")
+    assert {key: vtodo[key].dt for key in first} == first
+
+
 def test_import_refuses_a_uid_the_server_holds_as_the_other_kind() -> None:
     """RFC 4791 gives one uid one resource."""
     calendar = _missing_calendar()
@@ -905,21 +946,20 @@ def test_renaming_a_recurring_todo_does_not_roll_it_forward() -> None:
     assert str(component["STATUS"]) == "NEEDS-ACTION"
 
 
-def test_a_due_date_of_another_value_type_than_the_start_is_refused() -> None:
+def test_a_due_given_a_time_beside_a_whole_day_start_gives_the_start_one_too() -> None:
     calendar = Mock()
     todo = _todo("SUMMARY:x\r\nDTSTART;VALUE=DATE:20260706\r\nDUE;VALUE=DATE:20260707")
 
-    with (
-        patch("custom_components.ha_caldav.api.object_by_uid", return_value=todo),
-        pytest.raises(Refused) as refusal,
-    ):
+    with patch("custom_components.ha_caldav.api.object_by_uid", return_value=todo):
         update_todo(
             calendar,
             "uid-1",
             {"summary": "x", "due": datetime(2026, 7, 7, 9, 0, tzinfo=UTC)},
         )
 
-    assert refusal.value.key == "mixed_start_and_due"
+    component = todo.icalendar_component
+    assert component["DTSTART"].dt == datetime(2026, 7, 6, 0, 0, tzinfo=UTC)
+    assert component["DUE"].dt == datetime(2026, 7, 7, 9, 0, tzinfo=UTC)
 
 
 def test_a_floating_start_is_compared_with_a_zoned_due_in_local_time() -> None:
@@ -1674,16 +1714,6 @@ def test_an_organized_event_with_attendees_is_not_moved_to_another_account() -> 
     assert source.client.deletes == source.client.moves == []
 
 
-def test_a_move_the_server_finished_by_itself_succeeds() -> None:
-    source, target, stored = _stored_move()
-    source.client.delete_status = 404
-    source.event_by_uid.side_effect = [stored, NotFoundError("uid-1 gone")]
-
-    move_event(source, target, "uid-1", keep_original=False)
-
-    assert len(target.client.stored) == 1
-
-
 def test_an_edit_meant_for_a_todo_refuses_a_resource_holding_none() -> None:
     calendar = Mock()
     calendar.todo_by_uid.return_value = Mock(
@@ -1881,6 +1911,45 @@ def test_a_new_calendar_gets_a_random_collection_name() -> None:
 
     cal_id = client.principal.return_value.make_calendar.call_args.kwargs["cal_id"]
     assert UUID(cal_id).version == 4
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "rule", "first"),
+    [
+        (
+            datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+            datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
+            "FREQ=WEEKLY;COUNT=3;BYDAY=WE",
+            datetime(2026, 7, 8, 9, 0, tzinfo=UTC),
+        ),
+        (
+            date(2026, 7, 6),
+            date(2026, 7, 7),
+            "FREQ=MONTHLY;COUNT=3;BYMONTHDAY=15",
+            date(2026, 7, 15),
+        ),
+        (
+            datetime(2026, 7, 6, 9, 0, tzinfo=ZoneInfo("Europe/Berlin")),
+            datetime(2026, 7, 6, 10, 0, tzinfo=ZoneInfo("Europe/Berlin")),
+            "FREQ=YEARLY;BYMONTH=11",
+            datetime(2026, 11, 6, 9, 0, tzinfo=ZoneInfo("Europe/Berlin")),
+        ),
+    ],
+    ids=["weekly", "monthly_all_day", "yearly_across_dst"],
+)
+def test_a_new_series_starts_on_the_first_date_its_rule_gives(
+    start: datetime | date, end: datetime | date, rule: str, first: datetime | date
+) -> None:
+    calendar = dav_calendar()
+
+    create_event(
+        calendar,
+        {"summary": "Standup", "dtstart": start, "dtend": end, "rrule": rule},
+    )
+
+    vevent = _component(_written(calendar)[-1])
+    assert vevent["DTSTART"].dt == first
+    assert vevent["DTEND"].dt - vevent["DTSTART"].dt == end - start
 
 
 def test_a_new_series_gets_its_end_in_utc() -> None:
@@ -2256,9 +2325,43 @@ def test_a_write_without_an_etag_from_its_read_takes_one_from_a_get() -> None:
     assert "SUMMARY:Oat milk" in client.stored["https://dav.test/cal/uid-1.ics"][0]
 
 
+@pytest.mark.parametrize("description", [r"Copy to C:\\New", r"Share \\\\nas\\notes"])
+def test_ticking_off_a_todo_keeps_the_language_and_copy_of_its_description(
+    description: str,
+) -> None:
+    from dataclasses import replace
+
+    from homeassistant.components.todo import TodoItemStatus
+
+    from custom_components.ha_caldav.coordinator import to_todo
+    from custom_components.ha_caldav.todo import _item_data
+
+    body = TODO_BODY.replace(
+        "SUMMARY:Milk\r\n",
+        f"SUMMARY:Milk\r\nDESCRIPTION;LANGUAGE=de:{description}\r\n"
+        "X-ALT-DESC;FMTTYPE=text/html:<p>Copy</p>\r\n",
+    )
+    client = RecordingClient()
+    url = "https://dav.test/cal/uid-1.ics"
+    client.stored[url] = (body, '"1"')
+    calendar = Mock()
+    calendar.todo_by_uid.return_value = caldav.Todo(client=client, data=body, url=url)
+    calendar.search.return_value = []
+    shown = to_todo(vobject.readOne(body).vtodo)
+    done = replace(shown, status=TodoItemStatus.COMPLETED)
+
+    update_todo(calendar, "uid-1", _item_data(done))
+
+    written = client.stored[url][0]
+    vtodo = ICalCalendar.from_ical(written).walk("VTODO")[0]
+    assert str(vtodo["STATUS"]) == "COMPLETED"
+    assert vtodo["DESCRIPTION"].params["LANGUAGE"] == "de"
+    assert "X-ALT-DESC" in vtodo
+    assert vobject.readOne(written).vtodo.description.value == shown.description
+
+
 def test_an_import_does_not_overwrite_an_object_its_uid_names_by_resource() -> None:
-    """Xandikos stores a resource called u1.ics under whatever uid it carries, and a
-    uid lookup does not see it."""
+    """A resource called u1.ics may carry another uid, which a uid lookup misses."""
     calendar = _missing_calendar()
     calendar.client.stored[f"{calendar.url}u1.ics"] = (EVENT, '"1"')
 
@@ -2421,26 +2524,6 @@ def test_a_server_without_an_outbox_does_no_scheduling() -> None:
         )
 
     client.post.assert_not_called()
-
-
-def test_a_recipient_named_without_an_href_is_still_matched() -> None:
-    """SOGo writes the address straight into the recipient element."""
-    client = _scheduling_client(
-        SCHEDULE_RESPONSE.replace(
-            "<C:recipient><D:href>mailto:Ann@example.com</D:href></C:recipient>",
-            "<C:recipient>mailto:Ann@example.com</C:recipient>",
-        )
-    )
-
-    busy = attendee_free_busy(
-        client,
-        datetime(2026, 7, 6, tzinfo=UTC),
-        datetime(2026, 7, 7, tzinfo=UTC),
-        ["ann@example.com"],
-        ["mailto:me@example.com"],
-    )
-
-    assert len(busy["ann@example.com"]) == 1
 
 
 def test_the_organizer_is_a_path_where_the_account_has_no_email_address() -> None:

@@ -91,10 +91,10 @@ class Delegation:
 
     Copies map the key of each calendar the listing leaves out to the one it
     lists in its place, for a calendar the account reaches more than once:
-    through its own home, as SOGo's subscription or a share, or through
-    several accounts it acts for. Own holds the keys of the account's own
-    calendars it shared into this home, which the listing leaves out too.
-    Listed is False when the home could not be listed.
+    through its own home as a share, or through several accounts it acts
+    for. Own holds the keys of the account's own calendars it shared into
+    this home, which the listing leaves out too. Listed is False when the
+    home could not be listed.
     """
 
     home: Any
@@ -157,11 +157,11 @@ def account_calendars(
     """Return the calendars of the account and of those it is a delegate of.
 
     A delegated calendar is named with its owner, as it may share its name
-    with one of the account's own. SOGo names it so by itself. A calendar
-    reached more than once, in the account's own home as SOGo's subscription
-    or a share, or through several accounts it acts for, is listed once, and
-    an own calendar shared with the delegator is not listed again. The
-    delegations are None when the server could not tell them.
+    with one of the account's own. A calendar reached more than once, in the
+    account's own home as a share, or through several accounts it acts for,
+    is listed once, and an own calendar shared with the delegator is not
+    listed again. The delegations are None when the server could not tell
+    them.
     """
     principal = client.principal()
     # caldav moves the client to the host of the home on reading it, as on iCloud.
@@ -209,15 +209,12 @@ def account_calendars(
                 instances.add(key)
             if key not in seen and key not in mine:
                 seen.add(key)
-                name = display_name(calendar)
-                if delegation.owner.lower() not in name.lower():
-                    name = f"{name} ({delegation.owner})"
                 calendars.append(
                     caldav.Calendar(
                         client=client,
                         url=calendar.url,
                         parent=calendar.parent,
-                        name=name,
+                        name=delegated_name(calendar, delegation.owner),
                     )
                 )
     links += [
@@ -234,31 +231,9 @@ def account_calendars(
     ], delegations
 
 
-# SOGo's asCSSIdentifier (NSString+Utilities.m), which it names a subscription by.
-_CSS_ESCAPES = str.maketrans(
-    {
-        "_": "_U_",
-        ".": "_D_",
-        "#": "_H_",
-        "@": "_A_",
-        "*": "_S_",
-        ":": "_C_",
-        ";": "_SC_",
-        ",": "_CO_",
-        " ": "_SP_",
-        "'": "_SQ_",
-        '"': "_DQ_",
-        "(": "_LP_",
-        ")": "_RP_",
-        "[": "_LS_",
-        "]": "_RS_",
-        "{": "_LC_",
-        "}": "_RC_",
-        "&": "_AM_",
-        "+": "_P_",
-        "$": "_DS_",
-    }
-)
+def delegated_name(calendar: Any, owner: str) -> str:
+    """Return the name a calendar goes by as delegated, with its owner."""
+    return f"{display_name(calendar)} ({owner})"
 
 
 def _copies(
@@ -270,22 +245,15 @@ def _copies(
 ) -> dict[str, str]:
     """Return own calendar key -> delegated calendar key, for copies by name.
 
-    SOGo subscribes a delegate to each calendar it may act on, in the
-    delegate's own home as <owner>_<name>. Nextcloud keeps a calendar shared
-    with the account there as <name>_shared_by_<owner>, and one a third
-    account shared with both under that name in each home. Each copy names the
-    account it copies from as the owner.
+    Nextcloud keeps a calendar shared with the account in its own home as
+    <name>_shared_by_<owner>, and one a third account shared with both under
+    that name in each home. Each copy names the account it copies from as the
+    owner.
     """
-    login = delegation.owner.translate(_CSS_ESCAPES)
-    if login[:1].isdecimal():
-        login = f"_{login}"
     found = {}
     for calendar in delegated:
         name, key = _name(calendar.url), calendar_key(calendar.url)
-        named = {
-            f"{login}_{name}": delegation.owner,
-            f"{name}_shared_by_{delegation.owner}": delegation.owner,
-        }
+        named = {f"{name}_shared_by_{delegation.owner}": delegation.owner}
         holder = theirs.get(key)
         if holder and holder.owner and name.endswith(f"_shared_by_{holder.owner}"):
             named[name] = holder.owner

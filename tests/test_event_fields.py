@@ -316,7 +316,7 @@ def test_attachments_are_read_as_links_and_embedded_files() -> None:
     vevent = _vevent(
         "ATTACH;FMTTYPE=application/pdf;FILENAME=agenda.pdf:"
         "https://example.com/agenda.pdf\n"
-        "ATTACH;FMTTYPE=text/plain;ENCODING=BASE64;VALUE=BINARY;X-FILENAME=n.txt:"
+        "ATTACH;FMTTYPE=text/plain;ENCODING=BASE64;VALUE=BINARY;FILENAME=n.txt:"
         "aGVsbG8gd29ybGQ="
     )
 
@@ -384,7 +384,7 @@ def test_attachments_read_back_and_written_again_stay_as_they_are() -> None:
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\n"
         "UID:e-1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260706T090000Z\r\n"
         "ATTACH;FMTTYPE=application/pdf;MANAGED-ID=m1:https://example.com/a.pdf\r\n"
-        "ATTACH;ENCODING=BASE64;VALUE=BINARY;X-FILENAME=n.txt:aGVsbG8gd29ybGQ=\r\n"
+        "ATTACH;ENCODING=BASE64;FILENAME=n.txt;VALUE=BINARY:aGVsbG8gd29ybGQ=\r\n"
         "END:VEVENT\r\nEND:VCALENDAR\r\n"
     ).walk("VEVENT")[0]
     read = read_extras(vobject.readOne(_written(component)).vevent)["attachments"]
@@ -393,7 +393,7 @@ def test_attachments_read_back_and_written_again_stay_as_they_are() -> None:
 
     written = _written(component)
     assert "MANAGED-ID=m1" in written
-    assert "X-FILENAME=n.txt:aGVsbG8gd29ybGQ=" in written
+    assert "FILENAME=n.txt;VALUE=BINARY:aGVsbG8gd29ybGQ=" in written
     assert written.count("ATTACH") == 2
 
 
@@ -401,7 +401,7 @@ def test_an_embedded_file_no_longer_named_is_dropped() -> None:
     component = ICalCalendar.from_ical(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\n"
         "UID:e-1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260706T090000Z\r\n"
-        "ATTACH;ENCODING=BASE64;VALUE=BINARY;X-FILENAME=n.txt:aGVsbG8gd29ybGQ=\r\n"
+        "ATTACH;ENCODING=BASE64;VALUE=BINARY;FILENAME=n.txt:aGVsbG8gd29ybGQ=\r\n"
         "END:VEVENT\r\nEND:VCALENDAR\r\n"
     ).walk("VEVENT")[0]
 

@@ -127,7 +127,6 @@ def series(draw, kinds=("utc", "zoned", "floating", "allday"), extras=True):
         start = day
         end = day + timedelta(days=draw(st.integers(1, 2)))
         offset = timedelta(days=0)
-        loose = timedelta(days=100)
     else:
         start = datetime.combine(day, moment)
         if kind != "floating":
@@ -136,18 +135,15 @@ def series(draw, kinds=("utc", "zoned", "floating", "allday"), extras=True):
             st.sampled_from((timedelta(minutes=30), timedelta(hours=25)))
         )
         offset = timedelta(hours=2)
-        loose = timedelta(days=100, hours=3)
     slots = _slots(start, rule)
-    exdates, rdates, overrides = [], [], []
+    exdates, overrides = [], []
     if extras and len(slots) > 2:
         picked = draw(st.integers(1, min(3, len(slots) - 1)))
         if draw(st.booleans()):
             exdates.append(slots[picked])
-        if draw(st.booleans()):
-            rdates.append(start + loose)
         if draw(st.booleans()) and slots[picked] not in exdates:
             overrides.append((slots[picked], offset))
-    return document(start, end, rule, exdates, rdates, overrides)
+    return document(start, end, rule, exdates, overrides)
 
 
 def _slots(start, rule):
@@ -160,7 +156,7 @@ def _slots(start, rule):
     return found
 
 
-def document(start, end, rule, exdates=(), rdates=(), overrides=()):
+def document(start, end, rule, exdates=(), overrides=()):
     calendar = ICalendar()
     calendar.add("prodid", "-//ha_caldav//properties//EN")
     calendar.add("version", "2.0")
@@ -173,8 +169,6 @@ def document(start, end, rule, exdates=(), rdates=(), overrides=()):
     event.add("rrule", vRecur.from_ical(rule))
     for value in exdates:
         event.add("exdate", value)
-    for value in rdates:
-        event.add("rdate", value)
     calendar.add_component(event)
     for moment, span in overrides:
         exception = ICalEvent()
@@ -212,7 +206,7 @@ def _values(component, name):
     found = []
     for entry in entries:
         for item in entry.dts if hasattr(entry, "dts") else [entry]:
-            found.append(item.dt[0] if isinstance(item.dt, tuple) else item.dt)
+            found.append(item.dt)
     return found
 
 
@@ -233,7 +227,6 @@ def occurrences(source):
             found.append(produced)
     else:
         found.append(anchor)
-    found.extend(_values(master, "RDATE"))
     dropped = {key(value) for value in _values(master, "EXDATE")}
     seen = set()
     kept = []
@@ -579,7 +572,6 @@ def test_moving_a_series_keeps_every_wall_clock(zone, day, moment, days, local) 
         start + timedelta(hours=1),
         "FREQ=DAILY;COUNT=12",
         exdates=[start + timedelta(days=3)],
-        rdates=[start + timedelta(days=40)],
     )
     with local_zone(local):
         before = occurrences(ics)

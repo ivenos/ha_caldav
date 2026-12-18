@@ -149,10 +149,6 @@
     "builtin_caldav_conflict": {
       "title": "L'intégration CalDAV native utilise le même compte",
       "description": "Le compte {account} est également configuré dans l'intégration CalDAV native, si bien que chaque calendrier et chaque liste de tâches apparaît en double. Supprimez l'une des deux."
-    },
-    "no_sync_collection": {
-      "title": "Le serveur ne peut pas signaler les modifications",
-      "description": "Le serveur derrière {account} ne prend pas en charge le rapport sync-collection (RFC 6578) ; chaque interrogation doit donc récupérer toute la fenêtre au lieu des seules modifications. Tout fonctionne, mais cela demande plus de ressources. Un intervalle d'interrogation plus long limite la charge."
     }
   },
   "entity": {
@@ -293,6 +289,21 @@
     },
     "exclusion_rule_not_kept": {
       "message": "Cette tâche récurrente a une règle d'exclusion d'une autre application que Home Assistant ne peut pas conserver si elle est terminée ou modifiée ici. Terminez-la ou modifiez-la dans l'application qui l'a créée."
+    },
+    "event_exclusion_rule_not_kept": {
+      "message": "Cet événement récurrent a une règle d'exclusion d'une autre application que Home Assistant ne peut pas conserver avec cette modification. Modifiez-le dans l'application qui l'a créé."
+    },
+    "event_added_dates_not_kept": {
+      "message": "Cet événement récurrent a des dates ajoutées par une autre application que Home Assistant ne peut pas conserver avec cette modification. Modifiez-le dans l'application qui l'a créé."
+    },
+    "event_ranged_change_not_kept": {
+      "message": "Cet événement récurrent a une modification d'une autre application qui s'applique à toutes les dates suivantes et que Home Assistant ne peut pas conserver avec cette modification. Modifiez-le dans l'application qui l'a créé."
+    },
+    "added_dates_not_kept": {
+      "message": "Cette tâche récurrente a des dates ajoutées par une autre application que Home Assistant ne peut pas conserver si elle est terminée ou modifiée ici. Terminez-la ou modifiez-la dans l'application qui l'a créée."
+    },
+    "due_days_not_kept": {
+      "message": "Home Assistant ne peut pas ajouter ou retirer le début de cette tâche récurrente sans déplacer son échéance. Modifiez-le dans l'application qui l'a créée."
     },
     "rrule_too_dense": {
       "message": "La règle de récurrence produit trop d'occurrences pour pouvoir toutes les parcourir."

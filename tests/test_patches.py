@@ -1,38 +1,28 @@
 from datetime import UTC, datetime
 import logging
-from unittest.mock import Mock, patch
 
 import caldav
-from caldav.davclient import DAVResponse, requests
+from caldav.davclient import requests
+from icalendar import Calendar as ICalCalendar, vText
+from icalendar.parser import Contentline
 import pytest
 import vobject
 
 from custom_components.ha_caldav.patches import apply
 
-SOGO_DONE = (
+DONE = (
     "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VTODO\r\n"
-    "UID:t-1\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Done in SOGo\r\n"
-    "STATUS:COMPLETED\r\nCOMPLETED;VALUE=DATE:20260105\r\nEND:VTODO\r\n"
+    "UID:t-1\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Done\r\n"
+    "STATUS:COMPLETED\r\nCOMPLETED:20260105T120000Z\r\nEND:VTODO\r\n"
     "END:VCALENDAR\r\n"
 )
-
-
-def test_a_todo_completed_on_a_date_can_still_be_read() -> None:
-    apply()
-
-    todo = caldav.Todo(data=SOGO_DONE).vobject_instance.vtodo
-
-    assert todo.summary.value == "Done in SOGo"
-    assert todo.completed.value.isoformat() == "2026-01-05T12:00:00+00:00"
 
 
 def test_text_that_reads_like_a_completion_date_is_left_as_written() -> None:
     apply()
     body = "Deal COMPLETED:20260101 - archive the tickets COMPLETED:3 of 5"
 
-    todo = caldav.Todo(
-        data=SOGO_DONE.replace("SUMMARY:Done in SOGo", f"DESCRIPTION:{body}")
-    )
+    todo = caldav.Todo(data=DONE.replace("SUMMARY:Done", f"DESCRIPTION:{body}"))
 
     assert todo.vobject_instance.vtodo.description.value == body
     assert str(todo.icalendar_component["DESCRIPTION"]) == body
@@ -94,43 +84,6 @@ def test_the_fixes_go_in_once_however_often_the_integration_is_set_up() -> None:
     assert len(logging.getLogger("caldav").filters) == 1
 
 
-def _report(*hrefs: str) -> DAVResponse:
-    entries = "".join(
-        f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>"
-        f"<c:calendar-data>{SUMMER.replace('UID:summer', f'UID:{href}')}"
-        "</c:calendar-data>"
-        "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-        for href in hrefs
-    )
-    body = (
-        '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" '
-        f'xmlns:c="urn:ietf:params:xml:ns:caldav">{entries}</d:multistatus>'
-    )
-    response = Mock(status_code=207, headers={"Content-Type": "application/xml"})
-    response.text, response.content = body, body.encode()
-    return DAVResponse(response)
-
-
-@pytest.mark.parametrize("href", ["/cal/a%2Fb.ics", "/cal/a/b.ics"])
-def test_a_slash_in_a_resource_name_survives_the_report(href: str) -> None:
-    """caldav decodes a %2F in an href, and Xandikos sends it decoded."""
-    apply()
-    client = caldav.DAVClient("https://dav.test/")
-    calendar = caldav.Calendar(client=client, url="https://dav.test/cal/")
-
-    with patch.object(
-        caldav.Calendar,
-        "_query",
-        side_effect=lambda *_: _report(href, "/cal/plain%20name.ics"),
-    ):
-        found = calendar.search(event=True)
-
-    assert sorted(str(item.url) for item in found) == [
-        "https://dav.test/cal/a%2Fb.ics",
-        "https://dav.test/cal/plain%20name.ics",
-    ]
-
-
 def test_a_text_with_an_unescaped_comma_is_read_whole() -> None:
     apply()
 
@@ -145,3 +98,89 @@ def test_a_text_with_an_unescaped_comma_is_read_whole() -> None:
     assert vevent.summary.value == "Lunch, then review"
     assert vevent.location.value == "Main St 1, Berlin"
     assert vevent.description.value == "Bring laptop, charger\nand notes"
+
+
+def _texts(value: str) -> str:
+    return (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\n"
+        "UID:e-1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260706T090000Z\r\n"
+        f"DESCRIPTION;LANGUAGE=de:{value}\r\nX-ALT-DESC:{value}\r\nEND:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+
+
+ESCAPED_TEXTS = [
+    r"Share \\\\server\\new",
+    r"Copy to C:\\New",
+    r"Room \"A\"",
+    r"Path a\\,b and a\;b",
+    r"Link https://example.com/?q=a%2Cb%3A%5C",
+    r"Odd a\:b",
+]
+
+
+@pytest.mark.parametrize("value", ESCAPED_TEXTS)
+def test_icalendar_reads_a_text_as_home_assistant_shows_it(value: str) -> None:
+    apply()
+
+    shown = vobject.readOne(_texts(value)).vevent.description.value
+    vevent = ICalCalendar.from_ical(_texts(value)).walk("VEVENT")[0]
+
+    assert str(vevent["DESCRIPTION"]) == shown
+
+
+@pytest.mark.parametrize("value", ESCAPED_TEXTS)
+def test_a_text_icalendar_writes_back_reads_as_it_did(value: str) -> None:
+    apply()
+
+    written = ICalCalendar.from_ical(_texts(value)).to_ical().decode("utf-8")
+
+    before, after = (
+        vobject.readOne(_texts(value)).vevent,
+        vobject.readOne(written).vevent,
+    )
+    assert after.description.value == before.description.value
+    assert after.x_alt_desc.value == before.x_alt_desc.value
+
+
+def test_a_backslash_before_a_capital_n_is_written_as_a_backslash() -> None:
+    apply()
+
+    assert vText("C:\\New").to_ical() == b"C:\\\\New"
+
+
+def test_a_colon_escaped_in_a_parameter_does_not_start_the_value() -> None:
+    apply()
+
+    assert Contentline(r"SUMMARY;X-A=b\:Hi: there").parts()[2].written == " there"
+
+
+def test_icalendar_keeps_an_encoded_link_as_written() -> None:
+    apply()
+    link = "https://example.com/?next=https%3A%2F%2Fa.example%2Cb%3Bc%5Cd"
+
+    vevent = ICalCalendar.from_ical(
+        _texts("Agenda").replace("X-ALT", f"URL:{link}\r\nX-ALT")
+    )
+
+    assert str(vevent.walk("VEVENT")[0]["URL"]) == link
+
+
+def test_icalendar_splits_categories_only_at_unescaped_commas() -> None:
+    apply()
+
+    vevent = ICalCalendar.from_ical(
+        _texts("Agenda").replace("X-ALT", "CATEGORIES:Smith\\, John,Work\r\nX-ALT")
+    ).walk("VEVENT")[0]
+
+    assert [str(item) for item in vevent["CATEGORIES"].cats] == ["Smith, John", "Work"]
+
+
+def test_an_escaped_colon_reads_as_a_colon_in_both_libraries() -> None:
+    apply()
+    ics = _texts(r"Call a\:b at 10\\:30")
+
+    shown = vobject.readOne(ics).vevent.description.value
+    read = str(ICalCalendar.from_ical(ics).walk("VEVENT")[0]["DESCRIPTION"])
+
+    assert shown == read == r"Call a:b at 10\:30"

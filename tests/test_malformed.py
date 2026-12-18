@@ -973,8 +973,7 @@ SERIES = (
                 "DTSTART:20260108T110000Z\r\nSUMMARY:Moved"
             ),
         ),
-        "Apple Calendar and Outlook write it; treated as a single day it"
-        " silently reverts every occurrence after it.",
+        "RFC 5545 3.2.13 lets it stand for every occurrence after it too.",
     ),
     Case(
         "an_override_naming_no_slot_of_the_rule",
@@ -1043,8 +1042,7 @@ SERIES = (
     Case(
         "an_rdate_carrying_a_period",
         document(vevent(SERIES_START + "RDATE;VALUE=PERIOD:20260115T090000Z/PT1H")),
-        "An RDATE value may be a period rather than a moment, and the split"
-        " point is compared against its start.",
+        "An RDATE value may be a period rather than a moment.",
     ),
     Case(
         "exception_dates_with_no_rule_to_except",

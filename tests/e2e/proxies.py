@@ -2,6 +2,8 @@
 
 Run in a container in the test's network as `python3 -u proxies.py MODE...`:
 
+- baikal: Baikal on port 80 sits behind it instead of Radicale.
+- down: a path below one listed in /down gets 503, as from a server that is down.
 - shard: the calendar home is named on shard.example.com, as on iCloud.
 - refuse-uid: a search by uid gets 412, as on iCloud.
 - trickle: the delegation lookup is answered a space at a time, for good.
@@ -13,6 +15,7 @@ Every request is logged as `REQ <host> <method> <path> <kind> <status>`.
 
 import http.client
 import http.server
+from pathlib import Path
 import re
 import sys
 import time
@@ -22,6 +25,8 @@ SHARD = b"http://shard.example.com:5232"
 HOME = re.compile(rb"(calendar-home-set[^>]*>\s*<[^>]*href[^>]*>)(/)")
 UID_FILTER = re.compile(rb"prop-filter[^>]*name=[\"']UID[\"']")
 PATH_NAME = re.compile(rb"<((?:[\w-]+:)?)displayname>[^<]*/[^<]*</\1displayname>")
+UPSTREAM = 80 if "baikal" in MODES else 5232
+DOWN = Path("/down")
 
 
 class Proxy(http.server.BaseHTTPRequestHandler):
@@ -74,6 +79,14 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     def forward(self) -> None:
         """Pass the request on, or answer it as the modes say."""
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if (
+            "down" in MODES
+            and DOWN.exists()
+            and any(self.path.startswith(path) for path in DOWN.read_text().split())
+        ):
+            self.reply(503, "Service Unavailable")
+            self.log(body, 503)
+            return
         trickling = MODES & {"trickle", "trickle-length"}
         if trickling and b"calendar-proxy-read-for" in body:
             self.log(body, 207, "trickled")
@@ -92,7 +105,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             for key, value in self.headers.items()
             if key.lower() not in ("host", "accept-encoding")
         }
-        upstream = http.client.HTTPConnection("dav.example.com", 5232)
+        upstream = http.client.HTTPConnection("dav.example.com", UPSTREAM)
         upstream.request(self.command, self.path, body, headers)
         answer = upstream.getresponse()
         data = answer.read()

@@ -40,7 +40,6 @@ from custom_components.ha_caldav.const import (
     CONF_READ_ONLY,
     DOMAIN,
     ISSUE_BUILTIN_CALDAV,
-    ISSUE_NO_SYNC_COLLECTION,
 )
 from custom_components.ha_caldav.coordinator import todo_unique_id
 from custom_components.ha_caldav.entity import PRIVATE, noted_copies
@@ -103,38 +102,10 @@ async def test_the_account_is_discovered_once_for_both_platforms(
     assert entry.principal.return_value.calendars.call_count == 1
 
 
-async def test_a_missing_sync_report_raises_a_repair_issue(
-    hass: HomeAssistant,
-) -> None:
-    entry = await _setup(hass, sync_collection=False)
-
-    issue = ir.async_get(hass).async_get_issue(
-        DOMAIN, f"{ISSUE_NO_SYNC_COLLECTION}_{entry.entry_id}"
-    )
-    assert issue is not None
-    assert issue.severity is ir.IssueSeverity.WARNING
-    assert issue.translation_placeholders == {"account": "iven"}
-
-
-async def test_a_server_with_the_sync_report_raises_nothing(
-    hass: HomeAssistant,
-) -> None:
-    entry = await _setup(hass)
-
-    assert (
-        ir.async_get(hass).async_get_issue(
-            DOMAIN, f"{ISSUE_NO_SYNC_COLLECTION}_{entry.entry_id}"
-        )
-        is None
-    )
-
-
-async def _setup_with_a_board(
-    hass: HomeAssistant, lookup: dict, options: dict | None = None
-):
+async def _setup_with_a_board(hass: HomeAssistant, lookup: dict):
     board, personal = _calendar("Board"), _calendar("Personal")
     with patch("custom_components.ha_caldav.fetch_sync_collection", **lookup):
-        entry = await _setup_with(hass, [board, personal], options)
+        entry = await _setup_with(hass, [board, personal])
     return entry, board, personal
 
 
@@ -146,21 +117,14 @@ _BOARD_WITHOUT_SYNC = {
 }
 
 
-def _sync_issue(hass: HomeAssistant, entry: MockConfigEntry):
-    return ir.async_get(hass).async_get_issue(
-        DOMAIN, f"{ISSUE_NO_SYNC_COLLECTION}_{entry.entry_id}"
-    )
-
-
 async def test_a_calendar_without_the_sync_report_is_not_asked_for_changes(
     hass: HomeAssistant,
 ) -> None:
-    entry, board, personal = await _setup_with_a_board(hass, _BOARD_WITHOUT_SYNC)
+    _, board, personal = await _setup_with_a_board(hass, _BOARD_WITHOUT_SYNC)
 
     board.objects_by_sync_token.assert_not_called()
     board.search.assert_called()
     personal.objects_by_sync_token.assert_called()
-    assert _sync_issue(hass, entry) is None
 
 
 async def test_a_calendar_without_the_sync_report_is_read_on_every_poll(
@@ -180,89 +144,55 @@ async def test_a_calendar_without_the_sync_report_is_read_on_every_poll(
     board.search.assert_called()
 
 
-async def test_selecting_only_calendars_without_the_sync_report_raises_nothing(
-    hass: HomeAssistant,
-) -> None:
-    entry, board, _ = await _setup_with_a_board(
-        hass, _BOARD_WITHOUT_SYNC, {CONF_CALENDARS: ["/remote.php/dav/Board"]}
-    )
-
-    board.objects_by_sync_token.assert_not_called()
-    assert _sync_issue(hass, entry) is None
-
-
-async def test_a_selection_that_matches_no_calendar_raises_no_issue(
-    hass: HomeAssistant,
-) -> None:
-    entry, _, _ = await _setup_with_a_board(
-        hass,
-        {
-            "return_value": {
-                "/remote.php/dav/Board": False,
-                "/remote.php/dav/Personal": False,
-            }
-        },
-        {CONF_CALENDARS: ["/remote.php/dav/Gone"]},
-    )
-
-    assert entry.runtime_data.calendars == []
-    assert _sync_issue(hass, entry) is None
-
-
 @pytest.mark.parametrize("server", [True, False])
 async def test_a_calendar_missing_from_the_answer_follows_the_server(
     hass: HomeAssistant, server: bool
 ) -> None:
-    entry, board, _ = await _setup_with_a_board(
+    _, board, _ = await _setup_with_a_board(
         hass, {"return_value": {"/remote.php/dav/Personal": server}}
     )
 
     assert board.objects_by_sync_token.called is server
-    assert (_sync_issue(hass, entry) is None) is server
 
 
 async def test_an_answer_without_any_listed_calendar_keeps_the_sync_report(
     hass: HomeAssistant,
 ) -> None:
-    entry, board, personal = await _setup_with_a_board(
+    _, board, personal = await _setup_with_a_board(
         hass, {"return_value": {"/remote.php/dav": False}}
     )
 
     board.objects_by_sync_token.assert_called()
     personal.objects_by_sync_token.assert_called()
-    assert _sync_issue(hass, entry) is None
 
 
 async def test_collections_that_are_not_listed_calendars_do_not_count(
     hass: HomeAssistant,
 ) -> None:
-    entry, board, personal = await _setup_with_a_board(
+    _, board, personal = await _setup_with_a_board(
         hass,
         {
             "return_value": {
                 "/remote.php/dav": True,
                 "/remote.php/dav/inbox": True,
                 "/remote.php/dav/Board": False,
-                "/remote.php/dav/Personal": False,
             }
         },
     )
 
     board.objects_by_sync_token.assert_not_called()
     personal.objects_by_sync_token.assert_not_called()
-    assert _sync_issue(hass, entry) is not None
 
 
 async def test_a_failed_lookup_of_the_reports_keeps_the_sync_report(
     hass: HomeAssistant,
 ) -> None:
-    entry, board, personal = await _setup_with_a_board(
+    _, board, personal = await _setup_with_a_board(
         hass, {"side_effect": AssertionError("weird xml")}
     )
 
     board.objects_by_sync_token.assert_called()
     personal.objects_by_sync_token.assert_called()
-    assert _sync_issue(hass, entry) is None
 
 
 async def test_a_failed_lookup_of_the_reports_keeps_the_capabilities(
@@ -309,29 +239,10 @@ async def test_a_delegated_calendar_without_the_sync_report_is_not_asked(
             found[f"{calendar_key(item.home.url)}/board"] = False
         return found
 
-    entry, board, personal = await _setup_with_a_delegation(
-        hass, {"side_effect": reports}
-    )
+    _, board, personal = await _setup_with_a_delegation(hass, {"side_effect": reports})
 
     board.objects_by_sync_token.assert_not_called()
     personal.objects_by_sync_token.assert_called()
-    assert _sync_issue(hass, entry) is None
-
-
-async def test_a_delegated_calendar_with_the_sync_report_counts_for_the_server(
-    hass: HomeAssistant,
-) -> None:
-    entry, _, _ = await _setup_with_a_delegation(
-        hass,
-        {
-            "return_value": {
-                "/remote.php/dav/Personal": False,
-                "/remote.php/dav/boss/board": True,
-            }
-        },
-    )
-
-    assert _sync_issue(hass, entry) is None
 
 
 async def test_a_delegated_calendar_missing_from_the_answer_follows_the_server(
@@ -362,30 +273,6 @@ async def test_the_reports_are_read_when_the_delegations_are_unknown(
 
     assert lookup.call_args.args[1] is not None
     board.objects_by_sync_token.assert_not_called()
-
-
-async def test_the_issue_clears_once_the_server_can_report_again(
-    hass: HomeAssistant,
-) -> None:
-    entry = await _setup(hass, sync_collection=False)
-    registry = ir.async_get(hass)
-    issue_id = f"{ISSUE_NO_SYNC_COLLECTION}_{entry.entry_id}"
-    assert registry.async_get_issue(DOMAIN, issue_id) is not None
-
-    with (
-        patch("custom_components.ha_caldav.caldav.DAVClient") as client,
-        patch(
-            "custom_components.ha_caldav.fetch_sync_collection",
-            return_value={"/remote.php/dav/Personal": True},
-        ),
-    ):
-        client.return_value.principal.return_value.calendars.return_value = [
-            _calendar("Personal")
-        ]
-        await hass.config_entries.async_reload(entry.entry_id)
-        await hass.async_block_till_done()
-
-    assert registry.async_get_issue(DOMAIN, issue_id) is None
 
 
 async def test_entities_for_a_component_the_calendar_lost_are_removed(
@@ -499,18 +386,18 @@ async def test_removing_the_builtin_integration_clears_the_conflict(
 
 
 async def test_a_reload_keeps_a_dismissed_issue(hass: HomeAssistant) -> None:
-    entry = await _setup(hass, sync_collection=False)
+    builtin = MockConfigEntry(
+        domain="caldav",
+        data={CONF_URL: ENTRY_DATA[CONF_URL], CONF_USERNAME: "iven"},
+        unique_id="builtin",
+    )
+    builtin.add_to_hass(hass)
+    entry = await _setup(hass)
     registry = ir.async_get(hass)
-    issue_id = f"{ISSUE_NO_SYNC_COLLECTION}_{entry.entry_id}"
+    issue_id = f"{ISSUE_BUILTIN_CALDAV}_{entry.entry_id}"
     ir.async_ignore_issue(hass, DOMAIN, issue_id, ignore=True)
 
-    with (
-        patch("custom_components.ha_caldav.caldav.DAVClient") as client,
-        patch(
-            "custom_components.ha_caldav.fetch_sync_collection",
-            return_value={"/remote.php/dav/Personal": False},
-        ),
-    ):
+    with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
         client.return_value.principal.return_value.calendars.return_value = [
             _calendar("Personal")
         ]
@@ -524,20 +411,22 @@ async def test_a_reload_keeps_a_dismissed_issue(hass: HomeAssistant) -> None:
     assert issue.dismissed_version is not None
 
 
-async def test_removing_the_entry_clears_the_issues(hass: HomeAssistant) -> None:
-    entry = await _setup(hass, sync_collection=False)
-    registry = ir.async_get(hass)
-    assert registry.async_get_issue(
-        DOMAIN, f"{ISSUE_NO_SYNC_COLLECTION}_{entry.entry_id}"
+async def test_removing_the_entry_clears_its_issue(hass: HomeAssistant) -> None:
+    builtin = MockConfigEntry(
+        domain="caldav",
+        data={CONF_URL: ENTRY_DATA[CONF_URL], CONF_USERNAME: "iven"},
+        unique_id="builtin",
     )
+    builtin.add_to_hass(hass)
+    entry = await _setup(hass)
+    registry = ir.async_get(hass)
+    issue_id = f"{ISSUE_BUILTIN_CALDAV}_{entry.entry_id}"
+    assert registry.async_get_issue(DOMAIN, issue_id)
 
     await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
 
-    assert (
-        registry.async_get_issue(DOMAIN, f"{ISSUE_NO_SYNC_COLLECTION}_{entry.entry_id}")
-        is None
-    )
+    assert registry.async_get_issue(DOMAIN, issue_id) is None
 
 
 async def test_the_services_are_registered(hass: HomeAssistant) -> None:
@@ -735,14 +624,6 @@ async def test_an_account_with_no_calendars_still_sets_up(hass: HomeAssistant) -
     entry = await _setup_with(hass, [])
 
     assert entry.state is ConfigEntryState.LOADED
-
-
-async def test_an_account_without_calendars_raises_no_issue(
-    hass: HomeAssistant,
-) -> None:
-    entry = await _setup_with(hass, [])
-
-    assert _sync_issue(hass, entry) is None
 
 
 async def test_setup_looks_up_the_reports_once(hass: HomeAssistant) -> None:
@@ -1828,10 +1709,10 @@ async def test_the_older_entity_follows_a_share_kept_in_place_of_a_delegated_cal
     }
 
 
-async def test_the_entity_of_sogos_copy_survives_the_upgrade(
+async def test_the_entity_of_a_share_from_the_delegator_survives_the_upgrade(
     hass: HomeAssistant, principal: Mock
 ) -> None:
-    personal, copied = _calendar("Personal"), _calendar("admin_personal")
+    personal, copied = _calendar("Personal"), _calendar("personal_shared_by_admin")
     principal.calendars.return_value = [personal, copied]
     _home_set(principal)
     theirs = _calendar("admin/personal")
@@ -2106,6 +1987,108 @@ async def test_a_selected_calendar_moved_while_its_home_was_down_comes_back_with
     assert entry.options == {CONF_CALENDARS: selected}
 
 
+async def test_a_calendar_moved_while_its_home_was_down_twice_comes_back_with_it(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry, personal, share, theirs = _team(principal)
+    entry.add_to_hass(hass)
+    selected = [calendar_key(personal.url), calendar_key(theirs.url)]
+    hass.config_entries.async_update_entry(entry, options={CONF_CALENDARS: selected})
+    home = _delegated_home("admin", "team")
+    both = (
+        [personal, theirs],
+        [
+            Delegation(
+                home,
+                [],
+                "admin",
+                copies={calendar_key(share.url): calendar_key(theirs.url)},
+            )
+        ],
+    )
+    await _load_listing(hass, entry, *both)
+    before = _keys(hass, entry)
+    home.get_properties.side_effect = OSError
+    down = [Delegation(home, [], "admin", listed=False)]
+    for _ in range(2):
+        await _load_listing(hass, entry, [personal, share], down)
+        assert _keys(hass, entry)["calendar.admin_team"] == calendar_key(share.url)
+
+    home.get_properties.side_effect = None
+    with (
+        patch("custom_components.ha_caldav.fetch_capabilities", return_value={}),
+        patch("custom_components.ha_caldav.account_calendars", return_value=both),
+    ):
+        for _ in range(2):
+            await _next_poll(hass)
+
+    assert _keys(hass, entry) == before
+    assert entry.options == {CONF_CALENDARS: selected}
+
+
+async def test_a_calendar_moved_while_its_home_was_down_keeps_its_delegated_name(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry, personal, share, theirs = _team(principal)
+    share.name, theirs.name = "Team", "Team (admin)"
+    entry.add_to_hass(hass)
+    home = _delegated_home("admin", "team")
+    copies = {calendar_key(share.url): calendar_key(theirs.url)}
+    await _load_listing(
+        hass, entry, [personal, theirs], [Delegation(home, [], "admin", copies=copies)]
+    )
+    named = {
+        entity_id: hass.states.get(entity_id).name
+        for entity_id, key in _keys(hass, entry).items()
+        if key.startswith(calendar_key(theirs.url))
+    }
+    assert "calendar.team_admin" in named
+    home.get_properties.side_effect = OSError
+    down = [Delegation(home, [], "admin", listed=False)]
+
+    for _ in range(2):
+        await _load_listing(hass, entry, [personal, share], down)
+        assert _keys(hass, entry)["calendar.team_admin"] == calendar_key(share.url)
+        assert {
+            entity_id: hass.states.get(entity_id).name for entity_id in named
+        } == named
+
+    home.get_properties.side_effect = None
+    await _load_listing(
+        hass, entry, [personal, share, theirs], [Delegation(home, [], "admin")]
+    )
+    assert _keys(hass, entry)["calendar.team_admin"] == calendar_key(share.url)
+    assert hass.states.get("calendar.team_admin").name == "Team"
+
+
+async def test_a_calendar_moved_onto_another_delegation_goes_by_the_name_from_there(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry, personal, _, theirs = _team(principal)
+    bobs = _calendar("bob/team")
+    theirs.name, bobs.name = "Team (admin)", "Team (bob)"
+    entry.add_to_hass(hass)
+    admins, bob = _delegated_home("admin", "team"), _delegated_home("bob", "team")
+    copies = {calendar_key(bobs.url): calendar_key(theirs.url)}
+    await _load_listing(
+        hass,
+        entry,
+        [personal, theirs],
+        [Delegation(admins, [], "admin"), Delegation(bob, [], "bob", copies=copies)],
+    )
+    admins.get_properties.side_effect = OSError
+
+    await _load_listing(
+        hass,
+        entry,
+        [personal, bobs],
+        [Delegation(admins, [], "admin", listed=False), Delegation(bob, [], "bob")],
+    )
+
+    assert _keys(hass, entry)["calendar.team_admin"] == calendar_key(bobs.url)
+    assert hass.states.get("calendar.team_admin").name == "Team (bob)"
+
+
 async def test_noting_the_copies_keeps_the_color_and_name_the_entity_tracks(
     hass: HomeAssistant, principal: Mock
 ) -> None:
@@ -2208,7 +2191,7 @@ async def test_a_name_given_while_unloaded_stays_local_when_its_calendar_moves(
 async def test_a_name_given_to_a_copy_while_unloaded_is_not_written_to_the_original(
     hass: HomeAssistant, principal: Mock
 ) -> None:
-    personal, copied = _calendar("Personal"), _calendar("admin_personal")
+    personal, copied = _calendar("Personal"), _calendar("personal_shared_by_admin")
     principal.calendars.return_value = [personal, copied]
     _home_set(principal)
     theirs = _calendar("admin/personal")
@@ -2221,7 +2204,9 @@ async def test_a_name_given_to_a_copy_while_unloaded_is_not_written_to_the_origi
         hass, entry, [personal, copied], [Delegation(home, [], "admin")]
     )
     await hass.config_entries.async_unload(entry.entry_id)
-    er.async_get(hass).async_update_entity("calendar.admin_personal", name="Mine")
+    er.async_get(hass).async_update_entity(
+        "calendar.personal_shared_by_admin", name="Mine"
+    )
 
     await _load_listing(
         hass,
@@ -2238,8 +2223,10 @@ async def test_a_name_given_to_a_copy_while_unloaded_is_not_written_to_the_origi
     )
 
     theirs.set_properties.assert_not_called()
-    assert _keys(hass, entry)["calendar.admin_personal"] == calendar_key(theirs.url)
-    assert hass.states.get("calendar.admin_personal").name == "Mine"
+    assert _keys(hass, entry)["calendar.personal_shared_by_admin"] == calendar_key(
+        theirs.url
+    )
+    assert hass.states.get("calendar.personal_shared_by_admin").name == "Mine"
 
 
 async def test_a_copy_registered_in_the_same_instant_counts_as_the_older(
@@ -2428,11 +2415,13 @@ async def test_setup_records_the_principal_an_older_entry_lacks(
     assert entry.data == {**ENTRY_DATA, CONF_PRINCIPAL: principal}
 
 
-async def test_the_options_of_sogos_copy_move_to_the_calendar_it_copies(
+async def test_the_options_of_a_share_from_the_delegator_move_to_its_calendar(
     hass: HomeAssistant,
 ) -> None:
     own, theirs = _calendar("Personal"), _calendar("admin/personal")
-    copy = calendar_key("https://cloud.example.com/remote.php/dav/admin_personal")
+    copy = calendar_key(
+        "https://cloud.example.com/remote.php/dav/personal_shared_by_admin"
+    )
     delegation = Delegation(
         Mock(url="https://cloud.example.com/remote.php/dav/admin/"),
         ["mailto:admin@example.com"],
@@ -2462,10 +2451,10 @@ async def test_the_options_of_sogos_copy_move_to_the_calendar_it_copies(
     assert hass.states.get("calendar.admin_personal") is not None
 
 
-async def test_sogos_copy_listed_once_without_delegations_keeps_the_migrated_entity(
+async def test_a_share_listed_once_without_delegations_keeps_the_migrated_entity(
     hass: HomeAssistant, principal: Mock
 ) -> None:
-    personal, copied = _calendar("Personal"), _calendar("admin_personal")
+    personal, copied = _calendar("Personal"), _calendar("personal_shared_by_admin")
     principal.calendars.return_value = [personal, copied]
     _home_set(principal)
     theirs = _calendar("admin/personal")

@@ -30,6 +30,7 @@ from .capability import (
     Delegation,
     account_calendars,
     capability_for,
+    delegated_name,
     fetch_address_set,
     fetch_capabilities,
     fetch_sync_collection,
@@ -55,7 +56,6 @@ from .const import (
     CONF_READ_ONLY,
     DOMAIN,
     ISSUE_BUILTIN_CALDAV,
-    ISSUE_NO_SYNC_COLLECTION,
 )
 from .coordinator import (
     HaCaldavColorCoordinator,
@@ -195,6 +195,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
     colors = HaCaldavColorCoordinator(hass, entry, client, scan_interval, delegations)
     await colors.async_refresh()
 
+    standins = _standin_names(hass, entry, calendars, delegations)
     managed: list[ManagedCalendar] = []
     for calendar in calendars:
         if selected and not _is_selected(calendar, selected):
@@ -220,6 +221,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
                 ),
                 read_only=settings[CONF_READ_ONLY],
                 addresses=owner,
+                standin_name=standins.get(calendar_key(calendar.url)),
             )
         )
 
@@ -241,7 +243,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
         calendars=managed,
         address_set=address_set,
         scheduling=scheduling,
-        sync_collection=sync_collection,
         delegations=delegations,
     )
     _async_drop_account_device(hass, entry)
@@ -263,7 +264,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
             left,
         )
     )
-    _async_check_for_issues(hass, entry)
+    _async_check_builtin_conflict(hass, entry)
 
     @callback
     def builtin_changed(change: ConfigEntryChange, other: ConfigEntry) -> None:
@@ -274,6 +275,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
         async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, builtin_changed)
     )
     return True
+
+
+@callback
+def _standin_names(
+    hass: HomeAssistant,
+    entry: HaCaldavConfigEntry,
+    calendars: list[caldav.Calendar],
+    delegations: list[Delegation],
+) -> dict[str, str]:
+    """Return calendar key -> name, for a copy standing in for a delegated calendar.
+
+    That is a calendar of the account's own home whose entities note a copy
+    in a delegated home that is not listed, as a share's do while that home
+    does not answer.
+    """
+    owners = {calendar_key(item.home.url): item.owner for item in delegations}
+    listed = {calendar_key(calendar.url): calendar for calendar in calendars}
+    names: dict[str, str] = {}
+    for key, copies in async_noted_copies(hass, entry).items():
+        if key not in listed or key.rpartition("/")[0] in owners:
+            continue
+        for copy in copies:
+            if copy not in listed and (owner := owners.get(copy.rpartition("/")[0])):
+                names[key] = delegated_name(listed[key], owner)
+                break
+    return names
 
 
 def _owner_addresses(
@@ -390,9 +417,10 @@ def _async_follow_copies(
 
     Earlier versions listed both, and which one is listed follows write access.
     A calendar no longer listed moves onto a copy it was listed in place of,
-    once that copy is listed. Not while the delegations are unknown: the
-    listing then lacks what the account reaches through them. Returns the
-    calendars moved for being no longer listed.
+    once that copy is listed, and its entities note it as a copy to come back
+    to. Not while the delegations are unknown: the listing then lacks what the
+    account reaches through them. Returns the calendars moved for being no
+    longer listed.
     """
     moved = {
         copy: theirs
@@ -411,13 +439,19 @@ def _async_follow_copies(
         if key not in moved:
             continue
         wanted = f"{entry.entry_id}-{moved[key]}{_SUFFIXES.get(record.domain, '')}"
+        kept = record.entity_id
         # Earlier versions registered the copy first, under the plain ids.
         if held := registry.async_get_entity_id(record.domain, DOMAIN, wanted):
             if registry.entities[held].created_at < record.created_at:
                 registry.async_remove(record.entity_id)
-                continue
-            registry.async_remove(held)
-        async_move_entity(registry, record.entity_id, wanted)
+                kept = held
+            else:
+                registry.async_remove(held)
+        if kept == record.entity_id:
+            async_move_entity(registry, kept, wanted)
+        if key in left and (moved_record := registry.async_get(kept)) is not None:
+            noted = noted_copies(moved_record)
+            async_note_copies(registry, kept, list(dict.fromkeys([*noted, key])))
     options = dict(entry.options)
     if selected := options.get(CONF_CALENDARS):
         options[CONF_CALENDARS] = list(
@@ -565,7 +599,7 @@ def _async_follow_the_server(
     It reloads once a loaded calendar is renamed or gone, and once the poll
     finds a calendar the entry should load that the listing left out. One
     whose entities setup moved onto a copy counts, selected or not, and so
-    does a copy noted for a calendar no longer listed. The entities of a
+    does a copy noted for any calendar of the entry. The entities of a
     calendar missing from _GONE_POLLS polls in a row go, not while a copy
     noted for it is found or its home did not answer. The
     delegated homes are None when the server could not tell them; until it
@@ -575,7 +609,7 @@ def _async_follow_the_server(
     previous = colors.data
     missing = dict.fromkeys(_unlisted_keys(hass, entry, listed), 0)
     noted = async_noted_copies(hass, entry)
-    standins = {copy for key in missing for copy in noted.get(key, ())}
+    standins = {copy for copies in noted.values() for copy in copies}
 
     @callback
     def check() -> None:
@@ -773,26 +807,6 @@ def _async_prune_deselected(
 
 
 @callback
-def _async_check_for_issues(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> None:
-    """Raise the repair issues for this entry."""
-    _async_check_builtin_conflict(hass, entry)
-    issue_id = f"{ISSUE_NO_SYNC_COLLECTION}_{entry.entry_id}"
-    data = entry.runtime_data
-    if not data.calendars or data.sync_collection:
-        ir.async_delete_issue(hass, DOMAIN, issue_id)
-        return
-    ir.async_create_issue(
-        hass,
-        DOMAIN,
-        issue_id,
-        is_fixable=False,
-        severity=ir.IssueSeverity.WARNING,
-        translation_key=ISSUE_NO_SYNC_COLLECTION,
-        translation_placeholders={"account": entry.title},
-    )
-
-
-@callback
 def _async_check_builtin_conflict(
     hass: HomeAssistant, entry: HaCaldavConfigEntry
 ) -> None:
@@ -835,9 +849,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) ->
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> None:
-    """Drop the issues raised for this entry.
+    """Drop the issue raised for this entry.
 
     Not on unload: that would drop the record of a dismissal on every reload.
     """
-    for issue in (ISSUE_BUILTIN_CALDAV, ISSUE_NO_SYNC_COLLECTION):
-        ir.async_delete_issue(hass, DOMAIN, f"{issue}_{entry.entry_id}")
+    ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_BUILTIN_CALDAV}_{entry.entry_id}")

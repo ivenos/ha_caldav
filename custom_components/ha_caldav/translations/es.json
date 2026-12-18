@@ -149,10 +149,6 @@
     "builtin_caldav_conflict": {
       "title": "La integración CalDAV incorporada usa la misma cuenta",
       "description": "La cuenta {account} también está configurada en la integración CalDAV incorporada, así que cada calendario y cada lista de tareas aparece dos veces. Elimina una de las dos."
-    },
-    "no_sync_collection": {
-      "title": "El servidor no puede informar de los cambios",
-      "description": "El servidor de {account} no admite el informe sync-collection (RFC 6578), así que cada sondeo tiene que traer toda la ventana en lugar de solo lo que cambió. Todo funciona, pero cuesta más. Un intervalo de sondeo más largo reduce la carga."
     }
   },
   "entity": {
@@ -293,6 +289,21 @@
     },
     "exclusion_rule_not_kept": {
       "message": "Esta tarea periódica tiene una regla de exclusión de otra app que Home Assistant no puede mantener al completarla o cambiarla aquí. Complétala o cámbiala en la app con la que se creó."
+    },
+    "event_exclusion_rule_not_kept": {
+      "message": "Este evento periódico tiene una regla de exclusión de otra app que Home Assistant no puede mantener con este cambio. Cámbialo en la app con la que se creó."
+    },
+    "event_added_dates_not_kept": {
+      "message": "Este evento periódico tiene fechas añadidas por otra app que Home Assistant no puede mantener con este cambio. Cámbialo en la app con la que se creó."
+    },
+    "event_ranged_change_not_kept": {
+      "message": "Este evento periódico tiene un cambio de otra app que se aplica a todas las fechas posteriores y que Home Assistant no puede mantener con este cambio. Cámbialo en la app con la que se creó."
+    },
+    "added_dates_not_kept": {
+      "message": "Esta tarea periódica tiene fechas añadidas por otra app que Home Assistant no puede mantener al completarla o cambiarla aquí. Complétala o cámbiala en la app con la que se creó."
+    },
+    "due_days_not_kept": {
+      "message": "Home Assistant no puede añadir ni quitar el inicio de esta tarea periódica sin mover cuándo vence. Cámbialo en la app con la que se creó."
     },
     "rrule_too_dense": {
       "message": "La regla de recurrencia genera demasiadas ocurrencias para recorrerlas."

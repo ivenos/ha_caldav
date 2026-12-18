@@ -558,48 +558,6 @@ def test_to_event_hands_core_the_status_it_has_a_value_for(
         assert event.status == status
 
 
-def test_each_occurrence_under_a_ranged_exception_carries_the_id_of_its_own_slot() -> (
-    None
-):
-    """The expansion gives every one of them the id of the exception, which
-    would send an edit of a later occurrence to the first."""
-    item = stored(
-        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//test//test//EN\n"
-        "BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
-        "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\n"
-        "RRULE:FREQ=WEEKLY\nSUMMARY:Standup\nEND:VEVENT\n"
-        "BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
-        "RECURRENCE-ID;RANGE=THISANDFUTURE:20260713T090000Z\n"
-        "DTSTART:20260713T110000Z\nDTEND:20260713T120000Z\n"
-        "SUMMARY:Standup moved\nEND:VEVENT\nEND:VCALENDAR\n"
-    )
-
-    found = occurrences(
-        item, datetime(2026, 7, 1, tzinfo=UTC), datetime(2026, 7, 28, tzinfo=UTC)
-    )
-
-    assert [
-        (
-            v.dtstart.value,
-            v.recurrence_id.value if hasattr(v, "recurrence_id") else None,
-        )
-        for v in sorted(found, key=sort_key)
-    ][1:] == [
-        (
-            datetime(2026, 7, 13, 11, 0, tzinfo=UTC),
-            datetime(2026, 7, 13, 9, 0, tzinfo=UTC),
-        ),
-        (
-            datetime(2026, 7, 20, 11, 0, tzinfo=UTC),
-            datetime(2026, 7, 20, 9, 0, tzinfo=UTC),
-        ),
-        (
-            datetime(2026, 7, 27, 11, 0, tzinfo=UTC),
-            datetime(2026, 7, 27, 9, 0, tzinfo=UTC),
-        ),
-    ]
-
-
 def test_a_failed_sync_report_does_not_read_the_whole_collection() -> None:
     client = caldav.DAVClient(url="https://dav.example.com/")
     calendar = caldav.Calendar(client=client, url="https://dav.example.com/cal/")
@@ -643,39 +601,6 @@ def _upcoming(summary: str) -> caldav.Event:
         f"SUMMARY:{summary}\nEND:VEVENT\nEND:VCALENDAR\n",
         f'"{summary}"',
     )
-
-
-async def test_an_own_write_is_read_even_when_the_sync_token_did_not_move(
-    hass: HomeAssistant,
-) -> None:
-    shown = ["Before"]
-    calendar = Mock()
-    calendar.name = "Personal"
-    calendar.url = "https://cloud.example.com/remote.php/dav/personal"
-    calendar.search.side_effect = lambda **kw: (
-        [_upcoming(summary) for summary in shown] if kw.get("event") else []
-    )
-    calendar.objects_by_sync_token.return_value = SimpleNamespace(
-        sync_token="1762890000", objects=[]
-    )
-    entry = MockConfigEntry(domain=DOMAIN, unique_id="x")
-    entry.add_to_hass(hass)
-    coordinator = HaCaldavCoordinator(
-        hass,
-        entry,
-        calendar,
-        Capability(frozenset({"VEVENT"}), writable=True),
-        days=7,
-        include_all_day=True,
-        scan_interval=timedelta(minutes=15),
-    )
-    await coordinator.async_refresh()
-    shown[:] = ["After"]
-
-    coordinator.forget_etags("etags", ())
-    await coordinator.async_refresh()
-
-    assert coordinator.data.next_event.summary == "After"
 
 
 async def test_an_own_write_is_read_once_and_later_polls_stay_quiet(

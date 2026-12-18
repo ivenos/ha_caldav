@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections import deque
 from collections.abc import Collection, Iterator
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
@@ -56,20 +55,19 @@ from .extras import (
     check_rule,
     comparable_address,
     date_values,
+    exact_due,
     framed_rule,
-    holders,
     mailto,
+    move_onto_rule,
     parse_rule,
     replace,
     rule_from,
     shifted,
-    start_of,
-    to_utc,
 )
 from .task import (
     Tree,
     apply_fields,
-    check_span,
+    check_movable,
     closed,
     names_slot,
     parent_uid,
@@ -242,9 +240,9 @@ def create_event(
     )
     vevent = next(iter(instance.walk("VEVENT")))
     if (recur := vevent.get("RRULE")) is not None:
-        start = vevent["DTSTART"].dt
-        replace(vevent, "rrule", framed_rule(recur, start))
-        check_rule(vevent["RRULE"], start)
+        replace(vevent, "rrule", framed_rule(recur, vevent["DTSTART"].dt))
+        move_onto_rule(vevent, vevent["RRULE"])
+        check_rule(vevent["RRULE"], vevent["DTSTART"].dt)
     if extras:
         apply_extras(vevent, extras, own_address)
     save_document(calendar, _zoned(instance, vevent), as_todo=False)
@@ -330,20 +328,16 @@ def update_todo(
     quiet = only_personal(data)
     todo = object_by_uid(calendar, uid, todo=True)
     tag = held_etag(todo, expected_etag)
-    before = _upcoming(collapse_repeated(vtodo_of(todo)))
     vtodo, shown = _shown_of(todo)
     was_closed = closed(shown)
     # Only on the move to done: core sends the status along with every edit.
     closing = status_asked(data) == "COMPLETED" and not was_closed
     rolled = closing and _rolled(todo, vtodo, shown)
-    _keep_days(vtodo, before, rolled)
     if rolled:
         data = {key: value for key, value in data.items() if key not in _ROLLED}
         if shown is not vtodo:
             data = {key: value for key, value in data.items() if key in _SERIES}
             shown = vtodo
-    elif shown is vtodo and (early := _added_before(vtodo)) is not None:
-        data = _dated_from(vtodo, early, data)
     reparented = ATTR_PARENT_UID in data and data[ATTR_PARENT_UID] != parent_uid(vtodo)
     if shown is not vtodo:
         apply_fields(vtodo, {key: data[key] for key in _SERIES if key in data})
@@ -371,9 +365,7 @@ def update_todo(
                 and _status(by_uid[parent]) == "COMPLETED"
             ):
                 closing = True
-                shown, rolled = _close(
-                    todo, vtodo, shown, "COMPLETED", _upcoming(vtodo)
-                )
+                shown, rolled = _close(todo, vtodo, shown, "COMPLETED")
         if closing:
             canceled = str(shown.get("STATUS", "")).upper() == "CANCELLED"
             _close_below(
@@ -398,19 +390,20 @@ def _shown_of(resource: Any) -> tuple[Any, Any]:
     """Return the master of a to-do and the component the list shows for it.
 
     That is the override of the master's current occurrence where there is
-    one, as coordinator.shown_occurrence finds it. An RDATE before the start
-    is the current occurrence; otherwise a series that excludes its own start
-    first moves on to the occurrence the list shows.
+    one, as coordinator.shown_occurrence finds it. A series that excludes its
+    own start first moves on to the occurrence the list shows, unless it
+    can't move; a write that moves it is refused then.
     """
     master = collapse_repeated(vtodo_of(resource))
-    anchor = _added_before(master)
-    if anchor is None and _start_excluded(master):
-        _roll_todo(master)
-        anchor = _added_before(master)
-    if anchor is None:
-        anchor = next(
-            (master[key].dt for key in ("DTSTART", "DUE") if key in master), None
-        )
+    slot = None
+    if _start_excluded(master):
+        try:
+            _roll_todo(master)
+        except Refused:
+            slot = first_slot(master)
+    anchor = slot or next(
+        (master[key].dt for key in ("DTSTART", "DUE") if key in master), None
+    )
     for component in resource.icalendar_instance.walk("VTODO"):
         held = component.get("RECURRENCE-ID")
         if (
@@ -442,42 +435,17 @@ def _start_excluded(vtodo: Any) -> bool:
 def first_slot(vtodo: Any) -> datetime | None:
     """Return the occurrence an open series is on when that is not its start.
 
-    That is its first RDATE before the start, or else the first occurrence
-    after a start the series excludes.
+    That is the first occurrence after a start the series excludes.
     """
-    if (early := _added_before(vtodo)) is not None:
-        return early
     if not _start_excluded(vtodo):
         return None
     anchor = vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt
     start = as_datetime(anchor)
     try:
-        return _next_after(vtodo, rule_from(vtodo["RRULE"], anchor), start)
+        rule = rule_from(vtodo["RRULE"], anchor)
+        return _occurrences(vtodo, rule, start).after(start)
     except Refused, TypeError, ValueError:
         return None
-
-
-def _next_after(vtodo: Any, rule: Any, start: datetime) -> datetime | None:
-    """Return the first occurrence of a series after start, None if none follows.
-
-    An EXRULE can exclude every slot, and dateutil then searches to the year
-    9999, so the search ends at the rule's 100,000th slot.
-    """
-    if not _exrules(vtodo):
-        return _occurrences(vtodo, rule, start).after(start)
-    for reach in (_COMPARED_OCCURRENCES, _MOST_COMPARED, _MOST_SEARCHED):
-        last = deque(enumerate(rule.xafter(start, count=reach), 1), maxlen=1)
-        if not last or last[0][0] < reach:
-            return _occurrences(vtodo, rule, start).after(start)
-        bound = last[0][1]
-        bounded = rule.replace(count=None, until=bound)
-        following = _occurrences(vtodo, bounded, start).after(start)
-        if following is not None and (following <= bound or reach == _MOST_SEARCHED):
-            return following
-    return None
-
-
-_MOST_SEARCHED = 100_000
 
 
 def _rolled(resource: Any, vtodo: Any, shown: Any) -> bool:
@@ -486,7 +454,13 @@ def _rolled(resource: Any, vtodo: Any, shown: Any) -> bool:
     The override of the occurrence completed goes, as it now names one
     before the series starts.
     """
-    if closed(vtodo) or "RRULE" not in vtodo or not _roll_todo(vtodo):
+    if closed(vtodo):
+        return False
+    if "RRULE" not in vtodo:
+        if "RDATE" in vtodo:
+            raise Refused("added_dates_not_kept")
+        return False
+    if not _roll_todo(vtodo):
         return False
     if shown is not vtodo:
         instance = resource.icalendar_instance
@@ -496,16 +470,12 @@ def _rolled(resource: Any, vtodo: Any, shown: Any) -> bool:
     return True
 
 
-def _close(
-    resource: Any, vtodo: Any, shown: Any, status: str, before: list[Any] | None
-) -> tuple[Any, bool]:
+def _close(resource: Any, vtodo: Any, shown: Any, status: str) -> tuple[Any, bool]:
     """Close a to-do, a recurring one by moving it on.
 
-    Return what it shows now and whether it moved on. Before is what
-    _upcoming read of the series before it rolled on at all.
+    Return what it shows now and whether it moved on.
     """
     rolled = status == "COMPLETED" and _rolled(resource, vtodo, shown)
-    _keep_days(vtodo, before, rolled)
     if rolled:
         return vtodo, True
     for part in _parts(vtodo, shown):
@@ -560,16 +530,15 @@ def _close_below(
     open_ones = []
     for each in tree.descendants(uid):
         resource = by_uid[each]
-        before = _upcoming(collapse_repeated(vtodo_of(resource)))
         vtodo, shown = _shown_of(resource)
         if tree.parents[each] in kept or each in spared or closed(shown):
             kept.add(each)
         else:
-            open_ones.append((each, resource, vtodo, shown, before))
+            open_ones.append((each, resource, vtodo, shown))
     closing = []
-    for each, resource, vtodo, shown, before in reversed(open_ones):
+    for each, resource, vtodo, shown in reversed(open_ones):
         tag = held_etag(resource, None)
-        shown, rolled = _close(resource, vtodo, shown, status, before)
+        shown, rolled = _close(resource, vtodo, shown, status)
         _stamp(vtodo, shown, addresses)
         closing.append((each, resource, tag, rolled))
     for each, resource, tag, rolled in closing:
@@ -1014,21 +983,15 @@ def move_event(
         return
     try:
         delete_resource(event, tag, quiet=True)
-    except WRITE_ERRORS as err:
+    except WRITE_ERRORS:
         # The server may have deleted it before the timeout.
         if _still_there(source, uid):
             _undo(copy, quiet=True)
-            raise
-        # SOGo moves an invitation by itself once its uid lands in another calendar.
-        if not isinstance(err, NotFoundError):
-            raise
+        raise
 
 
 def _moved(resource: Any, target: caldav.Calendar, tag: str | None) -> bool:
-    """Move a resource by RFC 4918 9.9 MOVE; False where the server will not.
-
-    SOGo reads the DELETE of a copy and delete as a cancellation to every attendee.
-    """
+    """Move a resource by RFC 4918 9.9 MOVE; False where the server will not."""
     if resource.client is not target.client:
         return False
     name = str(resource.url).rstrip("/").rsplit("/", 1)[-1]
@@ -1371,7 +1334,7 @@ def free_busy(calendar: caldav.Calendar, start: datetime, end: datetime) -> Any:
     try:
         return calendar.freebusy_request(start, end)
     except ReportError as err:
-        # caldav puts the status line where the url belongs; SOGo answers 501.
+        # caldav puts the status line where the url belongs.
         if str(err.url or "").startswith(("405", "501")):
             raise Refused("no_busy_query") from err
         raise
@@ -1449,9 +1412,9 @@ def attendee_free_busy(
         raise PutError(errmsg(response))
     answered: dict[str, list[dict[str, str]] | None] = {}
     for entry in response.tree.iter(ns("C", "response")):
-        # SOGo writes the address into the recipient itself, without an href.
-        named = entry.find(ns("C", "recipient"))
-        recipient = "" if named is None else "".join(named.itertext()).strip()
+        recipient = (
+            entry.findtext(f"{ns('C', 'recipient')}/{dav.Href.tag}") or ""
+        ).strip()
         data = entry.findtext(ns("C", "calendar-data"))
         status = entry.findtext(ns("C", "request-status")) or ""
         periods = None
@@ -1510,30 +1473,20 @@ def _roll_todo(vtodo: Any) -> bool:
 
     The series keeps the occurrences it had, less the one completed.
     """
+    check_movable(vtodo)
     anchor_key = "DTSTART" if "DTSTART" in vtodo else "DUE"
     if anchor_key not in vtodo:
         return False
-    if (early := _added_before(vtodo)) is not None:
-        _drop_dates_through(vtodo, early)
-        _reset_status(vtodo)
-        return True
     anchor = vtodo[anchor_key].dt
     start = as_datetime(anchor)
     zone = anchor.tzinfo if isinstance(anchor, datetime) else None
     rrule = vtodo["RRULE"]
     try:
         rule = rule_from(rrule, anchor)
-        occurrences = _occurrences(vtodo, rule, start)
-        following = _next_after(vtodo, rule, start)
+        following = _occurrences(vtodo, rule, start).after(start)
         if following is None:
             return False
-        nearest = following
-        if following in rule:
-            recur = _counted_down(rrule, rule, start, following)
-        else:
-            following, recur = _onto_added_date(
-                vtodo, anchor, rule, occurrences, following
-            )
+        recur = _counted_down(rrule, rule, start, following)
     except TypeError, ValueError:
         # A rule malformed beyond what rule_from reconciles, or a date that
         # does not compare with the start.
@@ -1541,18 +1494,15 @@ def _roll_todo(vtodo: Any) -> bool:
     if recur is None:
         return False
     delta = _wall_delta(start, following)
-    for key in ("DTSTART", "DUE"):
-        if key in vtodo:
-            replace(vtodo, key.lower(), shifted(vtodo[key].dt, delta, zone))
+    span = {key: vtodo[key].dt for key in ("DTSTART", "DUE") if key in vtodo}
+    for key, value in span.items():
+        replace(vtodo, key.lower(), shifted(value, delta, zone))
+    if "DTSTART" in span and (
+        due := exact_due(span["DTSTART"], span.get("DUE"), vtodo["DTSTART"].dt)
+    ):
+        replace(vtodo, "due", due)
     if recur is not rrule:
         replace(vtodo, "rrule", recur)
-    if exrules := _exrules(vtodo):
-        moved = vtodo[anchor_key].dt
-        del vtodo["EXRULE"]
-        for exrule in exrules:
-            pinned = _pinned(exrule, rule_from(exrule, start), start, following, anchor)
-            vtodo.add("EXRULE", framed_rule(pinned, moved))
-    _drop_dates_through(vtodo, nearest, through=False)
     _reset_status(vtodo)
     return True
 
@@ -1561,233 +1511,6 @@ def _reset_status(vtodo: Any) -> None:
     vtodo["STATUS"] = "NEEDS-ACTION"
     for done in ("COMPLETED", "PERCENT-COMPLETE"):
         vtodo.pop(done, None)
-
-
-def _added_before(vtodo: Any) -> datetime | None:
-    """Return the first RDATE of an open series before its start, None if none.
-
-    RFC 2445 4.8.5.2 counts an EXRULE from DTSTART, so only an EXDATE takes
-    one of these out.
-    """
-    anchor_key = "DTSTART" if "DTSTART" in vtodo else "DUE"
-    if closed(vtodo) or "RRULE" not in vtodo or anchor_key not in vtodo:
-        return None
-    start = as_datetime(vtodo[anchor_key].dt)
-    try:
-        early = [when for when in _added(vtodo, start) if when < start]
-        if not early:
-            return None
-        occurrences = rruleset()
-        for when in early:
-            occurrences.rdate(when)
-        _exclude_dates(occurrences, vtodo, start, early)
-        return next(iter(occurrences), None)
-    except TypeError, ValueError:
-        return None
-
-
-def _dated_from(vtodo: Any, early: datetime, data: dict[str, Any]) -> dict[str, Any]:
-    """Return the fields as meant for a series the list shows on an earlier RDATE.
-
-    A date the list showed is left as it is. A new time on the same day is one
-    for the series, and the RDATE takes it too. Another day moves the series
-    onto that RDATE first, which the series then starts from.
-    """
-    anchor_key = "DTSTART" if "DTSTART" in vtodo else "DUE"
-    anchor = vtodo[anchor_key].dt
-    zone = anchor.tzinfo if isinstance(anchor, datetime) else None
-    delta = _wall_delta(as_datetime(anchor), early)
-    kept = dict(data)
-    shown: dict[str, Any] = {}
-    for name, key in (("start", "DTSTART"), ("due", "DUE")):
-        if key not in vtodo:
-            continue
-        shown[name] = shifted(vtodo[key].dt, delta, zone)
-        wanted = kept.get(name)
-        if isinstance(wanted, date) and (
-            isinstance(wanted, datetime) == isinstance(shown[name], datetime)
-            and to_utc(wanted) == to_utc(shown[name])
-        ):
-            del kept[name]
-    changed = [name for name in ("start", "due") if name in kept]
-    if changed and all(
-        name in shown and _same_day(kept[name], shown[name]) for name in changed
-    ):
-        retyped = any(
-            isinstance(kept[name], datetime) != isinstance(shown[name], datetime)
-            for name in changed
-        )
-        slot = early
-        if isinstance(anchor, datetime) and _whole_day(vtodo, early):
-            if anchor.tzinfo is None:
-                slot = datetime.combine(early.date(), anchor.time())
-            else:
-                slot = datetime.combine(
-                    _local_day(early),
-                    dt_util.as_local(anchor).time(),
-                    dt_util.get_default_time_zone(),
-                ).astimezone(anchor.tzinfo)
-            delta = _wall_delta(anchor, slot)
-            for name, key in (("start", "DTSTART"), ("due", "DUE")):
-                if name in shown:
-                    shown[name] = shifted(vtodo[key].dt, delta, zone)
-        start, due = (kept.get(name, shown.get(name)) for name in ("start", "due"))
-        if start is not None and due is not None:
-            check_span(start, due)
-        own = "start" if anchor_key == "DTSTART" else "due"
-        if not retyped and (own in kept or slot != early):
-            _retime_added(
-                vtodo,
-                early,
-                _wall(kept[own], zone) - _wall(shown[own], zone)
-                if own in kept
-                else timedelta(0),
-                zone,
-                slot,
-            )
-        for name in changed:
-            kept[name] = shifted(kept[name], -delta, zone)
-        return kept
-    if any(kept[name] is not None for name in changed):
-        for key in ("DTSTART", "DUE"):
-            if key in vtodo:
-                replace(vtodo, key.lower(), shifted(vtodo[key].dt, delta, zone))
-        moved = vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt
-        replace(vtodo, "rrule", framed_rule(vtodo["RRULE"], moved))
-        _drop_dates_through(vtodo, early)
-    return kept
-
-
-def _wall(value: datetime, zone: Any) -> datetime:
-    """Return a moment as the series' wall clock reads it, without a zone."""
-    if value.tzinfo is None:
-        return value
-    return value.astimezone(zone or dt_util.get_default_time_zone()).replace(
-        tzinfo=None
-    )
-
-
-def _same_day(wanted: Any, shown: Any) -> bool:
-    """Return whether both are on the same day as Home Assistant shows it."""
-    if not isinstance(wanted, date) or not isinstance(shown, date):
-        return False
-    return _day_of(wanted) == _day_of(shown)
-
-
-def _day_of(value: date) -> date:
-    return _local_day(value) if isinstance(value, datetime) else value
-
-
-def _local_day(value: datetime) -> date:
-    return (dt_util.as_local(value) if value.tzinfo else value).date()
-
-
-def _retime_added(
-    vtodo: Any, moment: datetime, change: timedelta, zone: Any, slot: datetime
-) -> None:
-    """Move the RDATE value at the moment by a change of its wall clock.
-
-    A whole day next to timed dates becomes the time of the slot it stands for.
-    """
-    start = as_datetime(vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt)
-    limit = to_utc(moment)
-    entries = vtodo["RDATE"] if isinstance(vtodo["RDATE"], list) else [vtodo["RDATE"]]
-    kept = []
-    for entry in entries:
-        values, timed = [], []
-        for item in holders(entry):
-            if to_utc(_like(as_datetime(start_of(item.dt)), start)) != limit:
-                values.append(item.dt)
-            elif isinstance(item.dt, date) and not isinstance(item.dt, datetime):
-                timed.append(shifted(slot, change, zone))
-            else:
-                values.append(shifted(item.dt, change, zone))
-        if not timed and values == [item.dt for item in holders(entry)]:
-            kept.append(entry)
-            continue
-        if values:
-            rebuilt = vDDDLists(values)
-            rebuilt.params = entry.params
-            kept.append(rebuilt)
-        if timed:
-            kept.append(vDDDLists(timed))
-    vtodo["RDATE"] = kept if len(kept) > 1 else kept[0]
-
-
-def _whole_day(vtodo: Any, moment: datetime) -> bool:
-    """Return whether the RDATE at the moment is a date without a time."""
-    start = as_datetime(vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt)
-    return any(
-        not isinstance(value, datetime)
-        and to_utc(_like(as_datetime(value), start)) == to_utc(moment)
-        for value in map(start_of, date_values(vtodo, "RDATE"))
-    )
-
-
-def _upcoming(vtodo: Any, until: datetime | None = None) -> list[Any] | None:
-    """Return the occurrences of a series with an EXRULE from its first one on.
-
-    They reach two periods of its longest EXRULE or the 50th slot of its RRULE,
-    whichever is later, or until when given, but no further than the 5000th
-    slot. None for any other to-do, whose days a roll keeps on its own.
-    """
-    anchor_key = "DTSTART" if "DTSTART" in vtodo else "DUE"
-    if not _exrules(vtodo) or "RRULE" not in vtodo or anchor_key not in vtodo:
-        return None
-    anchor = vtodo[anchor_key].dt
-    start = as_datetime(anchor)
-    since = _added_before(vtodo) or start
-    try:
-        rule = rule_from(vtodo["RRULE"], anchor)
-        slots = list(rule.xafter(start, count=_MOST_COMPARED, inc=True))
-        if len(slots) == _MOST_COMPARED:
-            rule = rule.replace(count=None, until=slots[-1])
-        occurrences = _occurrences(vtodo, rule, start)
-        occurrences.rdate(start)
-        if until is None:
-            try:
-                reach = start + 2 * max(_period(exrule) for exrule in _exrules(vtodo))
-            except OverflowError:
-                reach = slots[-1] if slots else start
-            first = occurrences.xafter(since, count=_COMPARED_OCCURRENCES, inc=True)
-            until = max([reach, *deque(first, maxlen=1)])
-        if len(slots) == _MOST_COMPARED:
-            until = min(until, slots[-1])
-        return list(occurrences.between(since, until, inc=True))
-    except TypeError, ValueError:
-        return None
-
-
-_MOST_COMPARED = 5000
-_PERIODS = {
-    "YEARLY": timedelta(days=366),
-    "MONTHLY": timedelta(days=31),
-    "WEEKLY": timedelta(weeks=1),
-    "DAILY": timedelta(days=1),
-    "HOURLY": timedelta(hours=1),
-    "MINUTELY": timedelta(minutes=1),
-    "SECONDLY": timedelta(seconds=1),
-}
-
-
-def _period(rule: Any) -> timedelta:
-    """Return how long one period of a rule lasts at most, its INTERVAL counted."""
-    every = _PERIODS.get(str(rule["FREQ"][0]).upper(), _PERIODS["YEARLY"])
-    return every * int(rule.get("INTERVAL", [1])[0])
-
-
-def _keep_days(vtodo: Any, before: list[Any] | None, completed: bool) -> None:
-    """Refuse a series rolled on that no longer has the days it had, less one done.
-
-    RFC 2445 4.8.5.2 counts an EXRULE from DTSTART, so one with an INTERVAL
-    takes other days once the start moves by other than its period. A roll
-    from a start the series excludes keeps every day it had.
-    """
-    if before is None:
-        return
-    after = _upcoming(vtodo, before[-1] if before else None)
-    if after != before and not (completed and after == before[1:]):
-        raise Refused("exclusion_rule_not_kept")
 
 
 def _counted_down(
@@ -1805,78 +1528,6 @@ def _counted_down(
     return reduced
 
 
-_COMPARED_OCCURRENCES = 50
-
-
-def _onto_added_date(
-    vtodo: Any, anchor: Any, rule: Any, occurrences: rruleset, added: datetime
-) -> tuple[datetime, Any | None]:
-    """Return where a series goes on from an RDATE its rule lacks, and with what rule.
-
-    RFC 5545 3.8.5.3 leaves a DTSTART off its rule undefined, so the rule
-    spells out what it took from the old start, an UNTIL stands in for COUNT,
-    and the date stays an RDATE. A period an INTERVAL skips cannot hold the
-    start without moving the rule's phase; the series then goes on at the
-    next date of its rule, the added date left as an RDATE before it.
-    """
-    start = as_datetime(anchor)
-    rrule = vtodo["RRULE"]
-    zone = anchor.tzinfo if isinstance(anchor, datetime) else None
-    moved = shifted(anchor, _wall_delta(start, added), zone)
-    pinned = framed_rule(_pinned(rrule, rule, start, added, anchor), moved)
-    expected = list(occurrences.xafter(start, count=_COMPARED_OCCURRENCES))
-    candidate = _occurrences(vtodo, rule_from(pinned, moved), start)
-    if list(candidate.xafter(start, count=_COMPARED_OCCURRENCES)) == expected:
-        return added, pinned
-    regular = next((when for when in occurrences.xafter(start) if when in rule), None)
-    if regular is None:
-        return added, pinned
-    return regular, _counted_down(rrule, rule, start, regular)
-
-
-_WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
-_DAY_PARTS = ("BYWEEKNO", "BYYEARDAY", "BYMONTHDAY", "BYDAY")
-_FINER_THAN = {
-    "BYHOUR": ("hour", {"YEARLY", "MONTHLY", "WEEKLY", "DAILY"}),
-    "BYMINUTE": ("minute", {"YEARLY", "MONTHLY", "WEEKLY", "DAILY", "HOURLY"}),
-    "BYSECOND": (
-        "second",
-        {"YEARLY", "MONTHLY", "WEEKLY", "DAILY", "HOURLY", "MINUTELY"},
-    ),
-}
-
-
-def _pinned(
-    rrule: Any, rule: Any, start: datetime, added: datetime, anchor: Any
-) -> Any:
-    """Return the rule with the parts it took from its start written out.
-
-    RFC 5545 3.3.10 fills what a rule leaves open from DTSTART, as dateutil
-    does: the weekday, the day and month together, each part of the time.
-    """
-    pinned = vRecur(dict(rrule))
-    here = added.astimezone(start.tzinfo) if start.tzinfo else added
-    freq = str(rrule["FREQ"][0]).upper()
-    if not any(part in rrule for part in _DAY_PARTS):
-        if freq == "WEEKLY" and here.weekday() != start.weekday():
-            pinned["BYDAY"] = [_WEEKDAYS[start.weekday()]]
-        elif freq == "MONTHLY" and here.day != start.day:
-            pinned["BYMONTHDAY"] = [start.day]
-        elif freq == "YEARLY" and (here.month, here.day) != (start.month, start.day):
-            pinned["BYMONTHDAY"] = [start.day]
-            pinned.setdefault("BYMONTH", [start.month])
-    if isinstance(anchor, datetime):
-        for part, (name, coarser) in _FINER_THAN.items():
-            held = getattr(start, name)
-            if part not in rrule and freq in coarser and getattr(here, name) != held:
-                pinned[part] = [held]
-    if rrule.get("COUNT"):
-        del pinned["COUNT"]
-        last = deque(rule, maxlen=1)
-        pinned["UNTIL"] = [last[0] if last else start]
-    return pinned
-
-
 def _wall_delta(start: datetime, following: datetime) -> timedelta:
     """Return how far the wall clock of the start moves to reach a later moment."""
     if start.tzinfo is None:
@@ -1886,61 +1537,18 @@ def _wall_delta(start: datetime, following: datetime) -> timedelta:
     )
 
 
-def _drop_dates_through(vtodo: Any, moment: datetime, through: bool = True) -> None:
-    """Remove the RDATE values up to the moment, and at it if through."""
-    if "RDATE" not in vtodo:
-        return
-    limit = to_utc(moment)
-    start = as_datetime(vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt)
-    entries = vtodo["RDATE"] if isinstance(vtodo["RDATE"], list) else [vtodo["RDATE"]]
-    kept = []
-    for entry in entries:
-        items = holders(entry)
-        later = [
-            item.dt
-            for item in items
-            if (when := to_utc(_like(as_datetime(start_of(item.dt)), start))) > limit
-            or (not through and when == limit)
-        ]
-        if len(later) == len(items):
-            kept.append(entry)
-        elif later:
-            rebuilt = vDDDLists(later)
-            rebuilt.params = entry.params
-            kept.append(rebuilt)
-    del vtodo["RDATE"]
-    if kept:
-        vtodo["RDATE"] = kept if len(kept) > 1 else kept[0]
-
-
 def _occurrences(vtodo: Any, rule: Any, start: datetime) -> rruleset:
-    """Return the rule with the item's own RDATE, EXDATE and EXRULE values applied."""
+    """Return the rule with the item's own EXDATE values applied."""
     occurrences = rruleset()
     occurrences.rrule(rule)
-    added = _added(vtodo, start)
-    for value in added:
-        occurrences.rdate(value)
-    _exclude_dates(occurrences, vtodo, start, added, rule)
-    for exrule in _exrules(vtodo):
-        occurrences.exrule(rule_from(exrule, start))
+    _exclude_dates(occurrences, vtodo, start, rule)
     return occurrences
 
 
-def _added(vtodo: Any, start: datetime) -> list[datetime]:
-    return [
-        _like(as_datetime(start_of(value)), start)
-        for value in date_values(vtodo, "RDATE")
-    ]
-
-
 def _exclude_dates(
-    occurrences: rruleset,
-    vtodo: Any,
-    start: datetime,
-    added: list[datetime],
-    rule: Any = None,
+    occurrences: rruleset, vtodo: Any, start: datetime, rule: Any
 ) -> None:
-    """Apply the EXDATE values of an item to the occurrences of a rule and RDATEs.
+    """Apply the EXDATE values of an item to the occurrences of a rule.
 
     An EXDATE that is a date beside a timed start excludes that whole day.
     """
@@ -1954,20 +1562,12 @@ def _exclude_dates(
         return
     days.sort()
     whole = timedelta(days=1)
-    ruled = [] if rule is None else rule.between(days[0], days[-1] + whole, inc=True)
-    slots = sorted([*ruled, *added])
+    slots = rule.between(days[0], days[-1] + whole, inc=True)
     for day in days:
         index = bisect_left(slots, day)
         while index < len(slots) and slots[index] < day + whole:
             occurrences.exdate(slots[index])
             index += 1
-
-
-def _exrules(vtodo: Any) -> list[Any]:
-    held = vtodo.get("EXRULE")
-    if held is None:
-        return []
-    return list(held) if isinstance(held, list) else [held]
 
 
 def _like(value: datetime, start: datetime) -> datetime:

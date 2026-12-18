@@ -1792,7 +1792,7 @@ async def test_a_web_page_is_not_set_up_as_an_account(hass: HomeAssistant) -> No
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"],
             {
-                CONF_URL: "https://mail.example.com/SOGo/",
+                CONF_URL: "https://www.example.com/",
                 CONF_USERNAME: "jane",
                 CONF_PASSWORD: "secret",
                 CONF_VERIFY_SSL: True,

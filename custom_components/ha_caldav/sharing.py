@@ -101,6 +101,9 @@ def share_calendar(calendar: caldav.Calendar, user: str, write: bool) -> None:
     dialect, _, props = _invite(calendar)
     _require_owned(calendar, props)
     href = _href(dialect, user)
+    if dialect == _DAV and {"?", "#"} & set(href):
+        # sabre/dav reads the address of a share as a URI.
+        raise Refused("sharee_not_found", user=user)
     access = "read-write" if write else "read"
     found = _principals(calendar.client, user)
     if dialect == _OC and len(found) == 1:
@@ -109,16 +112,15 @@ def share_calendar(calendar: caldav.Calendar, user: str, write: bool) -> None:
     sharees = [href, *found]
     shares = read_shares(calendar)
     before = {(share["href"], share["access"]) for share in shares}
-    try:
-        _post(calendar, dialect, href, access)
-    except PutError:
+    response = _request(calendar, dialect, href, access)
+    if response.status not in (200, 204):
         # sabre/dav keeps one share per account and answers 500 to another address.
-        if dialect == _OC:
-            raise
+        if dialect == _OC or not _duplicate(response):
+            raise PutError(errmsg(response))
         known = _listed_as(calendar.client, user, href, shares)
         retry = _href(dialect, _short(known[0]["href"])) if known else href
         if retry == href:
-            raise
+            raise PutError(errmsg(response))
         href = retry
         sharees.append(href)
         _post(calendar, dialect, href, access)
@@ -258,19 +260,30 @@ def _listed_as(
     return []
 
 
+def _duplicate(response: Any) -> bool:
+    """Return whether sabre/dav refused a share for one the account has already."""
+    # PDO's code for the UNIQUE (calendarid, principaluri) such a share breaks.
+    return response.status == 500 and "SQLSTATE[23000]" in response.raw
+
+
 def _holders(client: caldav.DAVClient, address: str) -> list[str]:
-    """Return the principals whose sabre/dav email address is the address.
+    """Return the principals whose sabre/dav email address may be the address.
 
     sabre/dav searches the address with SQL LIKE, where _ stands for any one
-    character, so a principal it also finds with one more character holds a
-    longer address. It finds none searched for with the mailto: scheme.
+    character and % for any number, so the address is searched with _ in
+    place of each %, and a principal it also finds with one more character
+    holds a longer address. It finds none searched for with the mailto: scheme.
     """
+    if "\\" in address:
+        # MySQL and PostgreSQL take a backslash in LIKE as an escape character.
+        return []
     tag = f"{{{_SABRE}}}email-address"
+    pattern = address.replace("%", "_")
     longer = {
-        *_search(client, tag, f"_{address}"),
-        *_search(client, tag, f"{address}_"),
+        *_search(client, tag, f"_{pattern}"),
+        *_search(client, tag, f"{pattern}_"),
     }
-    return [key for key in _search(client, tag, address) if key not in longer]
+    return [key for key in _search(client, tag, pattern) if key not in longer]
 
 
 def _search(
@@ -329,6 +342,14 @@ def _post(
     calendar: caldav.Calendar, dialect: str, href: str, access: str | None
 ) -> None:
     """Send one sharee with its access, None taking the share away."""
+    response = _request(calendar, dialect, href, access)
+    if response.status not in (200, 204):
+        raise PutError(errmsg(response))
+
+
+def _request(
+    calendar: caldav.Calendar, dialect: str, href: str, access: str | None
+) -> Any:
     if dialect == _OC:
         root = etree.Element(f"{{{_OC}}}share", nsmap={"d": _DAV, "o": _OC})
         change = etree.SubElement(root, f"{{{_OC}}}{'set' if access else 'remove'}")
@@ -344,8 +365,6 @@ def _post(
         etree.SubElement(granted, f"{{{_DAV}}}{access or 'no-access'}")
         content_type = "application/davsharing+xml; charset=utf-8"
     body = etree.tostring(root, xml_declaration=True, encoding="utf-8")
-    response = calendar.client.request(
+    return calendar.client.request(
         str(calendar.url), "POST", body, {"Content-Type": content_type}
     )
-    if response.status not in (200, 204):
-        raise PutError(errmsg(response))

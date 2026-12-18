@@ -149,10 +149,6 @@
     "builtin_caldav_conflict": {
       "title": "The built-in CalDAV integration serves the same account",
       "description": "The account {account} is also set up in the built-in CalDAV integration, so every calendar and to-do list shows up twice. Remove one of the two."
-    },
-    "no_sync_collection": {
-      "title": "The server cannot report what changed",
-      "description": "The server behind {account} does not support the sync-collection report (RFC 6578), so every poll has to fetch the whole window instead of only what changed. Everything works, it just costs more. A longer poll interval keeps the load down."
     }
   },
   "entity": {
@@ -293,6 +289,21 @@
     },
     "exclusion_rule_not_kept": {
       "message": "This repeating to-do has an exclusion rule from another app that Home Assistant cannot keep when the to-do is completed or changed here. Complete or change it in the app that created it."
+    },
+    "event_exclusion_rule_not_kept": {
+      "message": "This repeating event has an exclusion rule from another app that Home Assistant cannot keep through this change. Change it in the app that created it."
+    },
+    "event_added_dates_not_kept": {
+      "message": "This repeating event has dates another app added to it that Home Assistant cannot keep through this change. Change it in the app that created it."
+    },
+    "event_ranged_change_not_kept": {
+      "message": "This repeating event has a change from another app that applies to all later dates, which Home Assistant cannot keep through this change. Change it in the app that created it."
+    },
+    "added_dates_not_kept": {
+      "message": "This repeating to-do has dates another app added to it that Home Assistant cannot keep when the to-do is completed or changed here. Complete or change it in the app that created it."
+    },
+    "due_days_not_kept": {
+      "message": "Home Assistant cannot add or remove the start of this repeating to-do without moving when it is due. Change it in the app that created it."
     },
     "rrule_too_dense": {
       "message": "The recurrence rule produces too many occurrences to work through."

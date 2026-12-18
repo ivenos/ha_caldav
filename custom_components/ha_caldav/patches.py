@@ -1,4 +1,4 @@
-"""Fixes to caldav and vobject that no call of ours can route around."""
+"""Fixes to caldav, vobject and icalendar that no call of ours can route around."""
 
 from __future__ import annotations
 
@@ -8,19 +8,22 @@ import re
 from typing import Any
 import zoneinfo
 
-import caldav
 from caldav.lib import vcal
 from caldav.lib.python_utilities import to_normal_str
-from caldav.lib.url import URL
+from icalendar import vText, vUri
+from icalendar.parser import Contentline
+from icalendar.prop import vCategory
 from vobject import icalendar as vobject_icalendar
-from vobject.base import ContentLine
+from vobject.base import ContentLine, backslashEscape
 
-# caldav's own rule for this eats the line break behind the date, as SOGo writes it.
-_DATE_COMPLETED = re.compile(r"^COMPLETED(?:;VALUE=DATE)?:(\d{8})$", re.MULTILINE)
 _LOOSE_COMPLETED = re.compile(r"(?<=[^\n])COMPL(?=ETED(?:;VALUE=DATE)?:\d+\s)")
 _SET_COOKIE = re.compile(
     r"""('set-cookie':\s*)('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")""", re.IGNORECASE
 )
+# The first colon neither quoted nor escaped, where icalendar 6 starts the value.
+_VALUE_START = re.compile(r'(?:\\:|"[^"]*"|[^":])*+:')
+# RFC 5545 has no escape for a colon; icalendar reads one as the colon, vobject doesn't.
+_ESCAPED_COLON = re.compile(r"(?<!\\)((?:\\\\)*)\\:")
 
 
 class _NoSessionCookies(logging.Filter):
@@ -45,9 +48,13 @@ def apply() -> None:
     text = vobject_icalendar.TextBehavior
     if not getattr(text.decode, "ha_caldav", False) and _cuts_at_commas(text):
         text.decode = _read_whole(text.decode)
-    report = caldav.Calendar._request_report_build_resultlist
-    if not getattr(report, "ha_caldav", False):
-        caldav.Calendar._request_report_build_resultlist = _members_as_named(report)
+    if not getattr(vText.from_ical, "ha_caldav", False) and _reads_text_apart():
+        Contentline.parts = _written_values_kept(Contentline.parts)
+        vText.from_ical = _read_as_shown(vText.from_ical)
+        vUri.from_ical = _uri_as_written(vUri.from_ical)
+        vCategory.from_ical = _categories_as_written(vCategory.from_ical)
+    if vText.to_ical is not _escaped_once and _breaks_lines_at_n():
+        vText.to_ical = _escaped_once
     logger = logging.getLogger("caldav")
     if not any(isinstance(item, _NoSessionCookies) for item in logger.filters):
         logger.addFilter(_NoSessionCookies())
@@ -63,7 +70,6 @@ def _dated_completion_fixed(original: Any) -> Any:
     def fix(event: Any) -> Any:
         text = to_normal_str(event)
         if text is not None:
-            text = _DATE_COMPLETED.sub(r"COMPLETED:\1T120000Z", text)
             text = _LOOSE_COMPLETED.sub("COMPL\n ", text)
         return original(text)
 
@@ -123,34 +129,101 @@ def _read_whole(original: Any) -> Any:
         if not line.encoded or encoding.upper() == cls.base64string:
             original.__func__(cls, line)
             return
-        value = line.value
-        # vobject reads a lone backslash at the end as the text "\\eof".
-        if (len(value) - len(value.rstrip("\\"))) % 2:
-            value += "\\"
-        line.value = vobject_icalendar.stringToTextValues(value, listSeparator=None)[0]
+        line.value = _unescaped(line.value)
         line.encoded = False
 
     decode.ha_caldav = True  # type: ignore[attr-defined]
     return classmethod(decode)
 
 
-def _members_as_named(original: Any) -> Any:
-    """Return caldav's REPORT reader with a slash in a resource name encoded again.
+def _unescaped(value: str) -> str:
+    """Return a text value with its escapes resolved as vobject resolves them."""
+    value = _ESCAPED_COLON.sub(r"\1:", value)
+    # vobject reads a lone backslash at the end as the text "\\eof".
+    if (len(value) - len(value.rstrip("\\"))) % 2:
+        value += "\\"
+    return vobject_icalendar.stringToTextValues(value, listSeparator=None)[0]
 
-    A depth-1 REPORT answers with members of the collection alone, so a path
-    reaching deeper is a name holding a slash: caldav decodes a %2F in an href,
-    and Xandikos sends it decoded to begin with.
+
+_ESCAPES = r"C:\\New\\notes\"q\"\,\:%2C"
+
+
+def _reads_text_apart() -> bool:
+    """Return whether icalendar reads the escapes of a text unlike vobject."""
+    value = Contentline(f"SUMMARY:{_ESCAPES}").parts()[2]
+    return str(vText.from_ical(value)) != _unescaped(_ESCAPES)
+
+
+class _Written(str):
+    """A value as icalendar's parts() returns it, with the text as written."""
+
+    written: str
+
+
+def _written_values_kept(original: Any) -> Any:
+    """Return icalendar's line splitter with the value as written kept alongside.
+
+    icalendar 6 resolves the escapes of every value once there and those of a
+    text again on reading it, so a text read back differs from what was written.
     """
 
-    def build(self: Any, *args: Any, **kwargs: Any) -> Any:
-        response, matches = original(self, *args, **kwargs)
-        base = str(self.url.path).rstrip("/") + "/"
-        for match in matches:
-            path = str(match.url.path)
-            if path.startswith(base) and "/" in (name := path[len(base) :]):
-                named = base + name.replace("/", "%2F")
-                match.url = match.url.join(URL.objectify(named))
-        return response, matches
+    def parts(self: Any) -> tuple[Any, Any, Any]:
+        name, params, values = original(self)
+        if (start := _VALUE_START.match(self)) is None:
+            return name, params, values
+        kept = _Written(values)
+        kept.written = self[start.end() :]
+        return name, params, kept
 
-    build.ha_caldav = True  # type: ignore[attr-defined]
-    return build
+    parts.ha_caldav = True  # type: ignore[attr-defined]
+    return parts
+
+
+def _read_as_shown(original: Any) -> Any:
+    """Return icalendar's text reader resolving escapes once, as vobject does.
+
+    Home Assistant shows the text vobject reads, and an edit compares it with
+    the one icalendar reads.
+    """
+
+    def from_ical(cls: Any, ical: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(ical, _Written):
+            return cls(_unescaped(ical.written))
+        return original.__func__(cls, ical, *args, **kwargs)
+
+    from_ical.ha_caldav = True  # type: ignore[attr-defined]
+    return classmethod(from_ical)
+
+
+def _uri_as_written(original: Any) -> Any:
+    """Return icalendar's URI reader taking the value as written."""
+
+    def from_ical(cls: Any, ical: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(ical, _Written):
+            return cls(ical.written)
+        return original.__func__(cls, ical, *args, **kwargs)
+
+    from_ical.ha_caldav = True  # type: ignore[attr-defined]
+    return classmethod(from_ical)
+
+
+def _categories_as_written(original: Any) -> Any:
+    """Return icalendar's category reader splitting at unescaped commas only."""
+
+    def from_ical(ical: Any) -> Any:
+        if isinstance(ical, _Written):
+            return vobject_icalendar.stringToTextValues(ical.written)
+        return original(ical)
+
+    from_ical.ha_caldav = True  # type: ignore[attr-defined]
+    return staticmethod(from_ical)
+
+
+def _breaks_lines_at_n() -> bool:
+    """Return whether icalendar writes a backslash before N as a line break."""
+    return vText("C:\\New").to_ical() != b"C:\\\\New"
+
+
+def _escaped_once(self: Any) -> bytes:
+    """Write a text with every backslash escaped, one before N included."""
+    return backslashEscape(str(self)).encode(self.encoding)

@@ -35,10 +35,10 @@ from .extras import (
     alarm_moments,
     as_datetime,
     check_expandable,
+    exact_due,
     own_reply,
     read_extras,
     shifted,
-    start_of,
     to_utc,
 )
 from .task import SETTLED, names_slot, parent_of
@@ -125,11 +125,15 @@ class ManagedCalendar:
     read_only: bool
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     addresses: list[str] | None = None
+    standin_name: str | None = None
 
     @property
     def name(self) -> str:
-        """Return the display name, falling back for a nameless collection."""
-        return display_name(self.calendar)
+        """Return the display name, falling back for a nameless collection.
+
+        A copy standing in for a delegated calendar goes by that one's name.
+        """
+        return self.standin_name or display_name(self.calendar)
 
     @property
     def writable(self) -> bool:
@@ -146,7 +150,6 @@ class HaCaldavRuntimeData:
     calendars: list[ManagedCalendar]
     address_set: list[str]
     scheduling: bool = True
-    sync_collection: bool = True
     delegations: list[Any] = field(default_factory=list)
 
 
@@ -276,7 +279,6 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         # Moved by every write that invalidates an etag, so a read that started
         # before the write can be told from one that started after it.
         self._etag_epoch = 0
-        self._epoch_read = 0
         self._todos_epoch = 0
         self._todo_slots: dict[str, Any] = {}
         self._etag_window: set[str] = set()
@@ -449,17 +451,10 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
             self._drop_views()
         start = dt_util.start_of_local_day()
         end = start + timedelta(days=self.days)
-        epoch = self._etag_epoch
         changed, token = await self.hass.async_add_executor_job(self._sync_changed)
-        # SOGo's token counts seconds, so a write in the second of the last read
-        # leaves it as it was.
-        stale = (
-            changed
-            or epoch != self._epoch_read
-            or any(
-                half.cached is None or half.error is not None
-                for half in self.halves.values()
-            )
+        stale = changed or any(
+            half.cached is None or half.error is not None
+            for half in self.halves.values()
         )
         moved = self._window != (start, end)
         # A server may hand back the same token forever.
@@ -469,7 +464,6 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         self._etags_missed = False
         if (stale or moved or aged) and await self._async_fetch(start, end):
             self._fetched_at = dt_util.utcnow()
-            self._epoch_read = epoch
             if not self._etags_missed:
                 self._window = (start, end)
                 self._sync_token = token
@@ -594,8 +588,6 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         known = self._view(view) if reminding is None else {}
         seen: dict[str, _Parsed] = {}
         for item in items:
-            # SOGo numbers the etags of an object from zero again once it is
-            # deleted and put back.
             data = item.data if reminding is None else None
             if not isinstance(data, str):
                 data = None
@@ -895,12 +887,12 @@ def _in_cycle(uid: str | None, parents: dict[str | None, str | None]) -> bool:
 def shown_occurrence(item: Any, master: Any) -> Any:
     """Return the override of a recurring to-do's current occurrence, or the master.
 
-    Thunderbird and Evolution store a change to this occurrence only under a
-    RECURRENCE-ID naming it; the current one starts at the master's DTSTART,
-    or at its DUE without one. One they closed while the series goes on is an
-    occurrence done there, which the series does not wait on. Where the series
-    excludes its own start, as Thunderbird deletes an occurrence, the next one
-    is the current one. An RDATE before the start comes before all of them.
+    Thunderbird stores a change to this occurrence only under a RECURRENCE-ID
+    naming it; the current one starts at the master's DTSTART, or at its DUE
+    without one. One it closed while the series goes on is an occurrence done
+    there, which the series does not wait on. Where the series excludes its
+    own start, as Thunderbird deletes an occurrence, the next one is the
+    current one.
     """
     anchor = get_attr_value(master, "dtstart")
     if not isinstance(anchor, date):
@@ -926,8 +918,7 @@ def shown_occurrence(item: Any, master: Any) -> Any:
 
 
 _SLOT_LINES = frozenset(
-    {"uid", "dtstamp", "recurrence-id", "status", "dtstart", "due"}
-    | {"rrule", "rdate", "exdate", "exrule"}
+    {"uid", "dtstamp", "recurrence-id", "status", "dtstart", "due", "rrule", "exdate"}
 )
 
 
@@ -943,11 +934,6 @@ def _next_slot(item: Any, master: Any, anchor: date | None) -> datetime | None:
         for component in copy.contents.get("vtodo", []):
             for name in set(component.contents) - _SLOT_LINES:
                 del component.contents[name]
-            # vobject can't write a PERIOD back; its start is the occurrence.
-            for line in component.contents.get("rdate", []):
-                if any(isinstance(value, tuple) for value in line.value):
-                    line.value = [start_of(value) for value in line.value]
-                    line.params.pop("VALUE", None)
         document = ICalCalendar.from_ical(copy.serialize())
         vtodo = collapse_repeated(series_vtodo(document))
         return first_slot(vtodo)
@@ -967,6 +953,10 @@ def _moved_on(master: Any, anchor: date, slot: datetime) -> Any:
     for name in ("dtstart", "due"):
         if (line := getattr(moved, name, None)) is not None:
             line.value = shifted(line.value, delta, zone)
+    if hasattr(moved, "dtstart") and hasattr(moved, "due"):
+        start, due = master.dtstart.value, master.due.value
+        if (kept := exact_due(start, due, moved.dtstart.value)) is not None:
+            moved.due.value = kept
     return moved
 
 
@@ -1277,7 +1267,6 @@ def occurrences(item: Any, start: datetime, end: datetime) -> list[Any]:
     without the VTIMEZONEs, and vobject reads a TZID it never saw as floating.
     """
     vevents = _vevents(item)
-    ranged = _ranged_offsets(vevents)
     if any(key in vevent for vevent in vevents for key in _RECURRING):
         try:
             for vevent in vevents:
@@ -1294,46 +1283,7 @@ def occurrences(item: Any, start: datetime, end: datetime) -> list[Any]:
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Skipping a series that cannot be expanded: %s", err)
             return []
-    found = components_of(item, "vevent")
-    if ranged:
-        for vevent in found:
-            _name_own_slot(vevent, ranged)
-    return found
-
-
-def _ranged_offsets(vevents: list[Any]) -> list[tuple[Any, Any]]:
-    """Return the id and the start of every exception that covers later occurrences.
-
-    RFC 5545 3.2.13, RANGE=THISANDFUTURE.
-    """
-    found = []
-    for vevent in vevents:
-        held = vevent.get("RECURRENCE-ID")
-        params = getattr(held, "params", None) or {}
-        if (
-            str(params.get("RANGE", "")).upper() == "THISANDFUTURE"
-            and "DTSTART" in vevent
-        ):
-            found.append((_first(held).dt, _first(vevent["DTSTART"]).dt))
-    return found
-
-
-def _name_own_slot(vevent: Any, ranged: list[tuple[Any, Any]]) -> None:
-    """Give an occurrence under a ranged exception the id of its own slot.
-
-    The expansion hands every one of them the id of the exception itself.
-    """
-    held = getattr(vevent, "recurrence_id", None)
-    start = getattr(getattr(vevent, "dtstart", None), "value", None)
-    if held is None or start is None:
-        return
-    for rid, first in ranged:
-        try:
-            if to_utc(held.value) == to_utc(rid) and to_utc(start) != to_utc(first):
-                held.value = start - (first - rid)
-                return
-        except UNMAPPABLE as err:
-            _LOGGER.debug("Leaving the id of an occurrence as it came: %s", err)
+    return components_of(item, "vevent")
 
 
 def _status(vevent: Any) -> dict[str, Any]:

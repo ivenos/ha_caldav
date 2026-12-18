@@ -324,7 +324,7 @@ class HomeAssistant:
 
     def restart(self, code: Path | None = None) -> None:
         """Restart the container, with other code installed first if given."""
-        docker("stop", self.name)
+        docker("stop", "--timeout", "60", self.name)
         if code is not None:
             self.install(code)
         docker("start", self.name)

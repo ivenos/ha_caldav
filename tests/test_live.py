@@ -710,53 +710,156 @@ def test_an_occurrence_changed_elsewhere_is_shown_renamed_and_ticked_off(
     assert parts[0]["RRULE"]["COUNT"] == [2]
 
 
-def test_completing_a_todo_onto_an_added_date_keeps_the_weekday_of_its_rule(
+def test_a_whole_day_series_given_a_time_keeps_an_occurrence_changed_elsewhere(
     calendar,
 ) -> None:
-    from homeassistant.components.todo import TodoItemStatus
-
     calendar.save_todo(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//test//EN\r\n"
-        "BEGIN:VTODO\r\nUID:rt-added\r\nDTSTAMP:20260101T000000Z\r\n"
-        "DUE:20260706T090000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n"
-        "RDATE:20260708T090000Z\r\nSUMMARY:Bins\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        "BEGIN:VTODO\r\nUID:rt-retyped\r\nDTSTAMP:20260101T000000Z\r\n"
+        "DUE;VALUE=DATE:20260706\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Bins\r\n"
+        "END:VTODO\r\n"
+        "BEGIN:VTODO\r\nUID:rt-retyped\r\nDTSTAMP:20260101T000000Z\r\n"
+        "RECURRENCE-ID;VALUE=DATE:20260713\r\nDUE;VALUE=DATE:20260713\r\n"
+        "SUMMARY:Bins (holiday)\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    )
+
+    update_todo(
+        calendar,
+        "rt-retyped",
+        {"due": datetime(2026, 7, 6, 9, 0, tzinfo=UTC)},
+        as_shown=False,
+    )
+    update_todo(calendar, "rt-retyped", {"status": "COMPLETED"}, as_shown=False)
+
+    shown = stored_todos(calendar)
+    assert list(shown) == ["Bins (holiday)"]
+    assert datetime.fromisoformat(shown["Bins (holiday)"]["due"]) == datetime(
+        2026, 7, 13, 9, 0, tzinfo=UTC
+    )
+
+
+def test_a_start_added_the_evening_before_keeps_the_weekdays_a_series_is_due_on(
+    calendar,
+) -> None:
+    calendar.save_todo(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//test//EN\r\n"
+        "BEGIN:VTODO\r\nUID:rt-weekdays\r\nDTSTAMP:20260101T000000Z\r\n"
+        "DUE:20260707T090000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=TU,FR\r\n"
+        "SUMMARY:Bins\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    )
+
+    update_todo(
+        calendar,
+        "rt-weekdays",
+        {"start": datetime(2026, 7, 6, 18, 0, tzinfo=UTC)},
+        as_shown=False,
     )
     dues = []
-    for _ in range(4):
-        update_todo(calendar, "rt-added", {"status": "COMPLETED"}, as_shown=False)
-        item = todos(calendar)["Bins"]
-        dues.append(
-            item.due.astimezone(UTC)
-            if item.status == TodoItemStatus.NEEDS_ACTION
-            else None
-        )
-    delete_todos(calendar, ["rt-added"], {})
+    for _ in range(2):
+        update_todo(calendar, "rt-weekdays", {"status": "COMPLETED"}, as_shown=False)
+        dues.append(datetime.fromisoformat(stored_todos(calendar)["Bins"]["due"]))
 
     assert dues == [
-        datetime(2026, 7, 8, 9, 0, tzinfo=UTC),
-        datetime(2026, 7, 13, 9, 0, tzinfo=UTC),
-        datetime(2026, 7, 20, 9, 0, tzinfo=UTC),
-        None,
+        datetime(2026, 7, 10, 9, 0, tzinfo=UTC),
+        datetime(2026, 7, 14, 9, 0, tzinfo=UTC),
     ]
 
 
-def test_a_date_added_between_the_days_of_an_interval_is_ticked_off_in_turn(
+def test_a_due_time_beside_a_whole_day_start_gives_the_start_midnight(
     calendar,
 ) -> None:
     calendar.save_todo(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//test//EN\r\n"
-        "BEGIN:VTODO\r\nUID:rt-between\r\nDTSTAMP:20260101T000000Z\r\n"
-        "DUE;VALUE=DATE:20260706\r\nRRULE:FREQ=DAILY;INTERVAL=2\r\n"
-        "RDATE;VALUE=DATE:20260707\r\nSUMMARY:Plants\r\nEND:VTODO\r\n"
-        "END:VCALENDAR\r\n"
+        "BEGIN:VTODO\r\nUID:rt-midnight\r\nDTSTAMP:20260101T000000Z\r\n"
+        "DTSTART;VALUE=DATE:20260706\r\nDUE;VALUE=DATE:20260707\r\n"
+        "RRULE:FREQ=WEEKLY\r\nEXDATE;VALUE=DATE:20260713\r\n"
+        "SUMMARY:Papers\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
     )
-    dues = [stored_todos(calendar)["Plants"]["due"]]
-    for _ in range(3):
-        update_todo(calendar, "rt-between", {"status": "COMPLETED"}, as_shown=False)
-        dues.append(stored_todos(calendar)["Plants"]["due"])
-    delete_todos(calendar, ["rt-between"], {})
 
-    assert dues == ["2026-07-06", "2026-07-07", "2026-07-08", "2026-07-10"]
+    update_todo(
+        calendar,
+        "rt-midnight",
+        {"due": datetime(2026, 7, 7, 9, 0, tzinfo=UTC)},
+        as_shown=False,
+    )
+    update_todo(calendar, "rt-midnight", {"status": "COMPLETED"}, as_shown=False)
+
+    shown = stored_todos(calendar)["Papers"]
+    assert datetime.fromisoformat(shown["start"]) == datetime(2026, 7, 20, tzinfo=UTC)
+    assert datetime.fromisoformat(shown["due"]) == datetime(
+        2026, 7, 21, 9, 0, tzinfo=UTC
+    )
+
+
+def test_a_new_to_do_repeating_on_days_its_due_is_not_on_is_due_on_the_first(
+    calendar,
+) -> None:
+    create_todo(
+        calendar,
+        {
+            "summary": "Bins",
+            "due": datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=3;BYDAY=WE",
+        },
+        as_shown=False,
+    )
+
+    shown = stored_todos(calendar)["Bins"]
+    assert datetime.fromisoformat(shown["due"]) == datetime(
+        2026, 7, 8, 9, 0, tzinfo=UTC
+    )
+    stored = object_by_uid(calendar, shown["uid"], todo=True).icalendar_component
+    assert stored["DUE"].dt == datetime(2026, 7, 8, 9, 0, tzinfo=UTC)
+
+
+def test_clearing_a_floating_start_beside_a_zoned_due_keeps_the_excluded_date(
+    calendar,
+) -> None:
+    from zoneinfo import ZoneInfo
+
+    calendar.save_todo(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//test//EN\r\n"
+        "BEGIN:VTODO\r\nUID:rt-floating\r\nDTSTAMP:20260101T000000Z\r\n"
+        "DTSTART:20260706T090000\r\nDUE;TZID=America/New_York:20260706T050000\r\n"
+        "RRULE:FREQ=WEEKLY\r\nEXDATE:20260713T090000\r\nSUMMARY:Paper\r\n"
+        "END:VTODO\r\nEND:VCALENDAR\r\n"
+    )
+
+    update_todo(calendar, "rt-floating", {"start": None}, as_shown=False)
+    update_todo(calendar, "rt-floating", {"status": "COMPLETED"}, as_shown=False)
+
+    assert datetime.fromisoformat(stored_todos(calendar)["Paper"]["due"]) == (
+        datetime(2026, 7, 20, 5, 0, tzinfo=ZoneInfo("America/New_York"))
+    )
+
+
+@pytest.mark.parametrize(
+    ("line", "key"),
+    [
+        ("RDATE;VALUE=DATE:20260709", "added_dates_not_kept"),
+        ("EXRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=WE", "exclusion_rule_not_kept"),
+    ],
+    ids=["added_date", "exclusion_rule"],
+)
+def test_a_todo_whose_dates_another_app_set_takes_a_title_but_no_tick_or_new_due(
+    calendar, line: str, key: str
+) -> None:
+    calendar.save_todo(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//test//EN\r\n"
+        "BEGIN:VTODO\r\nUID:rt-set\r\nDTSTAMP:20260101T000000Z\r\n"
+        f"DUE;VALUE=DATE:20260706\r\nRRULE:FREQ=DAILY\r\n{line}\r\n"
+        "SUMMARY:Plants\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    )
+
+    update_todo(calendar, "rt-set", {"summary": "Water"}, as_shown=False)
+    for data in ({"status": "COMPLETED"}, {"due": date(2026, 7, 13)}):
+        with pytest.raises(Refused, match=key):
+            update_todo(calendar, "rt-set", data, as_shown=False)
+    stored = object_by_uid(calendar, "rt-set", todo=True).icalendar_component
+    delete_todos(calendar, ["rt-set"], {})
+
+    assert (str(stored["SUMMARY"]), stored["DUE"].dt) == ("Water", date(2026, 7, 6))
+    assert line.partition(":")[0].partition(";")[0] in stored
 
 
 def test_a_todo_without_a_title_or_a_status_reads_back(calendar) -> None:
@@ -793,8 +896,6 @@ def test_calendar_color_round_trips(calendar) -> None:
 
         collections = fetch_collections(client)
     finally:
-        # SOGo answers 400 to a calendar color that is not #RRGGBBAA, an empty one
-        # included.
         calendar.set_properties([ical.CalendarColor("#FFFFFFFF")])
 
     assert collections[calendar_key(calendar.url)].color == "#00679e"
@@ -1297,43 +1398,29 @@ END:VCALENDAR
 """
 
 
-def test_one_occurrence_under_a_ranged_exception_is_edited_alone(calendar) -> None:
-    """RFC 5545 3.2.13: the exception of the 13th stands for every later one too."""
+def test_a_write_under_a_ranged_exception_is_refused_and_changes_nothing(
+    calendar,
+) -> None:
     from custom_components.ha_caldav.api import import_ics
     from custom_components.ha_caldav.coordinator import to_event
 
     import_ics(calendar, RANGED)
+    before = summaries(calendar)
     shown = {to_event(v).start: to_event(v) for v in _expanded(calendar)}
     third = shown[datetime(2026, 7, 20, 11, 0, tzinfo=UTC)]
-    assert third.summary == "Standup later"
 
-    update_event(
-        calendar, "live-ranged", {"summary": "Once"}, recurrence_id=third.recurrence_id
-    )
+    with pytest.raises(Refused, match="event_ranged_change_not_kept"):
+        update_event(
+            calendar,
+            "live-ranged",
+            {"summary": "Once"},
+            recurrence_id=third.recurrence_id,
+        )
+    with pytest.raises(Refused, match="event_ranged_change_not_kept"):
+        delete_event(calendar, "live-ranged", "2026-07-13 09:00:00+00:00")
 
-    assert summaries(calendar) == {
-        datetime(2026, 7, 6, 9, 0, tzinfo=UTC): "Standup",
-        datetime(2026, 7, 13, 11, 0, tzinfo=UTC): "Standup later",
-        datetime(2026, 7, 20, 11, 0, tzinfo=UTC): "Once",
-        datetime(2026, 7, 27, 11, 0, tzinfo=UTC): "Standup later",
-        datetime(2026, 8, 3, 11, 0, tzinfo=UTC): "Standup later",
-    }
-
-
-def test_the_occurrence_a_ranged_exception_sits_on_is_deleted_alone(calendar) -> None:
-    from custom_components.ha_caldav.api import import_ics
-
-    # Nextcloud refuses a uid while an object deleted under it sits in its trash.
-    import_ics(calendar, RANGED.replace("live-ranged", "live-ranged-2"))
-
-    delete_event(calendar, "live-ranged-2", "2026-07-13 09:00:00+00:00")
-
-    assert summaries(calendar) == {
-        datetime(2026, 7, 6, 9, 0, tzinfo=UTC): "Standup",
-        datetime(2026, 7, 20, 11, 0, tzinfo=UTC): "Standup later",
-        datetime(2026, 7, 27, 11, 0, tzinfo=UTC): "Standup later",
-        datetime(2026, 8, 3, 11, 0, tzinfo=UTC): "Standup later",
-    }
+    assert before[datetime(2026, 7, 20, 11, 0, tzinfo=UTC)] == "Standup later"
+    assert summaries(calendar) == before
 
 
 DATED = """BEGIN:VCALENDAR
@@ -1352,27 +1439,26 @@ END:VCALENDAR
 """
 
 
-def test_a_series_is_split_at_a_date_added_by_hand(calendar) -> None:
+def test_a_split_at_a_date_added_by_hand_is_refused_and_changes_nothing(
+    calendar,
+) -> None:
     from custom_components.ha_caldav.api import import_ics
 
     import_ics(calendar, DATED)
+    before = summaries(calendar)
 
-    update_event(
-        calendar,
-        "live-dated",
-        {"summary": "Onwards"},
-        recurrence_id="2026-07-09 09:00:00+00:00",
-        this_and_future=True,
-    )
+    with pytest.raises(Refused, match="event_added_dates_not_kept"):
+        update_event(
+            calendar,
+            "live-dated",
+            {"summary": "Onwards"},
+            recurrence_id="2026-07-09 09:00:00+00:00",
+            this_and_future=True,
+        )
 
-    assert summaries(calendar) == {
-        datetime(2026, 7, 6, 9, 0, tzinfo=UTC): "Standup",
-        datetime(2026, 7, 9, 9, 0, tzinfo=UTC): "Onwards",
-        datetime(2026, 7, 13, 9, 0, tzinfo=UTC): "Onwards",
-        datetime(2026, 7, 20, 9, 0, tzinfo=UTC): "Onwards",
-        datetime(2026, 7, 27, 9, 0, tzinfo=UTC): "Onwards",
-    }
-    assert len(calendar.events()) == 3
+    assert before[datetime(2026, 7, 9, 9, 0, tzinfo=UTC)] == "Standup"
+    assert summaries(calendar) == before
+    assert len(calendar.events()) == 1
 
 
 FIRST_MOVED = """BEGIN:VCALENDAR
@@ -1492,34 +1578,142 @@ def test_an_edit_from_the_first_occurrence_left_keeps_the_series_whole(
     assert calendar.events() == []
 
 
-def test_a_new_rule_from_an_added_first_date_left_keeps_the_series_whole(
+def test_an_edit_from_a_canceled_date_with_none_shown_before_keeps_the_series(
     calendar,
 ) -> None:
-    from custom_components.ha_caldav.api import import_ics
-
-    import_ics(calendar, DATED)
-    delete_event(calendar, "live-dated", "2026-07-06 09:00:00+00:00")
+    uid = series(calendar, "FREQ=WEEKLY;COUNT=5")
+    for day in (6, 13):
+        delete_event(calendar, uid, f"2026-07-{day:02d} 09:00:00+00:00")
 
     update_event(
         calendar,
-        "live-dated",
+        uid,
+        {"summary": "Renamed"},
+        recurrence_id="2026-07-13 09:00:00+00:00",
+        this_and_future=True,
+    )
+    update_event(
+        calendar,
+        uid,
         {
-            "summary": "Daily",
-            "dtstart": datetime(2026, 7, 9, 9, 0, tzinfo=UTC),
-            "dtend": datetime(2026, 7, 9, 10, 0, tzinfo=UTC),
-            "rrule": "FREQ=DAILY;COUNT=3",
+            "summary": "Renamed",
+            "dtstart": datetime(2026, 7, 13, 10, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 13, 11, 0, tzinfo=UTC),
         },
-        recurrence_id="2026-07-09 09:00:00+00:00",
+        recurrence_id="2026-07-13 09:00:00+00:00",
         this_and_future=True,
         from_editor=True,
     )
 
     assert summaries(calendar) == {
-        datetime(2026, 7, day, 9, 0, tzinfo=UTC): "Daily" for day in (9, 10, 11)
+        datetime(2026, month, day, 10, 0, tzinfo=UTC): "Renamed"
+        for month, day in ((7, 20), (7, 27), (8, 3))
+    }
+    assert [str(e.icalendar_component["UID"]) for e in calendar.events()] == [uid]
+
+
+MOVED_BY_ANOTHER_APP = (
+    "BEGIN:VEVENT\nUID:live-dated\nDTSTAMP:20260101T000000Z\n"
+    "RECURRENCE-ID:20260713T090000Z\nDTSTART:20260715T090000Z\n"
+    "DTEND:20260715T100000Z\nSUMMARY:Standup\nEND:VEVENT\nEND:VCALENDAR"
+)
+
+
+def test_a_new_time_from_a_stale_canceled_date_keeps_the_first_date_left_where_it_is(
+    calendar,
+) -> None:
+    from custom_components.ha_caldav.api import import_ics
+
+    import_ics(
+        calendar,
+        DATED.replace(
+            "RRULE:FREQ=WEEKLY;COUNT=4\nRDATE:20260709T090000Z\n",
+            "RRULE:FREQ=WEEKLY;COUNT=5\nEXDATE:20260706T090000Z\n",
+        ).replace("END:VCALENDAR", MOVED_BY_ANOTHER_APP),
+    )
+
+    update_event(
+        calendar,
+        "live-dated",
+        {
+            "summary": "Later",
+            "dtstart": datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 6, 11, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=5;BYDAY=MO",
+        },
+        recurrence_id="2026-07-06 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert summaries(calendar) == {
+        datetime(2026, month, day, 10, 0, tzinfo=UTC): "Later"
+        for month, day in ((7, 15), (7, 20), (7, 27), (8, 3))
     }
     assert [str(e.icalendar_component["UID"]) for e in calendar.events()] == [
         "live-dated"
     ]
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["create", "first_date"])
+def test_a_rule_the_start_is_not_on_starts_the_series_on_its_first_date(
+    calendar, edited: bool
+) -> None:
+    rule = "FREQ=WEEKLY;COUNT=3;BYDAY=WE"
+    uid = series(calendar, "FREQ=WEEKLY;COUNT=3" if edited else rule)
+
+    if edited:
+        update_event(
+            calendar,
+            uid,
+            {
+                "summary": "Standup",
+                "dtstart": datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+                "dtend": datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
+                "rrule": rule,
+            },
+            recurrence_id="2026-07-06 09:00:00+00:00",
+            this_and_future=True,
+            from_editor=True,
+        )
+
+    assert starts(calendar) == [
+        datetime(2026, 7, day, 9, 0, tzinfo=UTC) for day in (8, 15, 22)
+    ]
+    stored = calendar.events()[0].icalendar_component
+    assert stored["DTSTART"].dt == datetime(2026, 7, 8, 9, 0, tzinfo=UTC)
+
+
+def test_a_new_time_from_the_editor_keeps_the_days_another_app_gave_a_series(
+    calendar,
+) -> None:
+    from custom_components.ha_caldav.api import import_ics
+
+    import_ics(
+        calendar,
+        DATED.replace(
+            "RRULE:FREQ=WEEKLY;COUNT=4\nRDATE:20260709T090000Z\n",
+            "RRULE:FREQ=WEEKLY;COUNT=3;BYDAY=WE\n",
+        ),
+    )
+
+    update_event(
+        calendar,
+        "live-dated",
+        {
+            "summary": "Later",
+            "dtstart": datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 6, 11, 0, tzinfo=UTC),
+            "rrule": "FREQ=WEEKLY;COUNT=3;BYDAY=MO",
+        },
+        recurrence_id="2026-07-06 09:00:00+00:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    assert summaries(calendar) == {
+        datetime(2026, 7, day, 10, 0, tzinfo=UTC): "Later" for day in (6, 8, 15, 22)
+    }
 
 
 TEXTS_WITH_COPIES = """BEGIN:VCALENDAR
@@ -1567,6 +1761,92 @@ def test_a_rename_keeps_the_texts_and_a_new_location_drops_its_position(
     assert "GEO" in renamed
     assert "GEO" not in moved
     assert "X-ALT-DESC" in moved
+
+
+ESCAPED_TEXTS = [
+    r"SUMMARY:Backup to \\\\nas\\new",
+    r"DESCRIPTION;LANGUAGE=de:Copy to C:\\New",
+    "X-ALT-DESC;FMTTYPE=text/html:<p>Copy</p>",
+    r'LOCATION;ALTREP="https://example.com/room":Room \\nas',
+    "GEO:52.520008;13.404954",
+]
+
+
+def _escaped(kind: str, uid: str, *lines: str) -> str:
+    return "\r\n".join(
+        [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//live//EN",
+            f"BEGIN:{kind}",
+            f"UID:{uid}",
+            "DTSTAMP:20260101T000000Z",
+            *lines,
+            f"END:{kind}",
+            "END:VCALENDAR",
+            "",
+        ]
+    )
+
+
+def _text_lines(calendar, name: str) -> list[str]:
+    """The text lines of an item as the server holds it, folds joined."""
+    import re
+
+    body = calendar.client.request(str(calendar.url.join(name))).raw
+    lines = re.sub(r"\r?\n[ \t]", "", body).splitlines()
+    names = {line.split(":")[0].split(";")[0] for line in ESCAPED_TEXTS}
+    return sorted(line for line in lines if re.split("[;:]", line)[0] in names)
+
+
+def test_an_edit_keeps_texts_with_escapes_and_what_they_carry(calendar) -> None:
+    from dataclasses import replace
+
+    from homeassistant.components.todo import TodoItemStatus
+
+    from custom_components.ha_caldav.coordinator import to_event, to_todo
+    from custom_components.ha_caldav.todo import _item_data
+
+    event = _escaped(
+        "VEVENT",
+        "live-escaped",
+        "DTSTART:20260706T090000Z",
+        "DTEND:20260706T100000Z",
+        *ESCAPED_TEXTS,
+    )
+    todo = _escaped("VTODO", "live-escaped-todo", *ESCAPED_TEXTS[:3])
+    assert _put_raw(calendar, "live-escaped.ics", event) < 300
+    assert _put_raw(calendar, "live-escaped-todo.ics", todo) < 300
+    held = _text_lines(calendar, "live-escaped.ics")
+    held_todo = _text_lines(calendar, "live-escaped-todo.ics")
+    shown = to_event(object_by_uid(calendar, "live-escaped").vobject_instance.vevent)
+    item = to_todo(
+        object_by_uid(calendar, "live-escaped-todo", todo=True).vobject_instance.vtodo
+    )
+
+    update_event(
+        calendar,
+        "live-escaped",
+        {
+            "summary": shown.summary,
+            "dtstart": datetime(2026, 7, 6, 8, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+            "description": shown.description,
+            "location": shown.location,
+        },
+        from_editor=True,
+    )
+    update_todo(
+        calendar,
+        "live-escaped-todo",
+        _item_data(replace(item, status=TodoItemStatus.COMPLETED)),
+    )
+
+    assert _text_lines(calendar, "live-escaped.ics") == held
+    assert _text_lines(calendar, "live-escaped-todo.ics") == held_todo
+    moved = object_by_uid(calendar, "live-escaped").icalendar_component
+    assert moved["DTSTART"].dt == datetime(2026, 7, 6, 8, 0, tzinfo=UTC)
+    assert todos(calendar)[item.summary].status == TodoItemStatus.COMPLETED
 
 
 def test_one_occurrence_of_an_invitation_is_answered_alone(calendar) -> None:
@@ -2051,8 +2331,6 @@ def _invitee(calendar) -> tuple[list[str], str, object, list[str], str]:
     them = next((a for a in theirs if a.lower().startswith("mailto:")), None)
     if mail is None or them is None:
         missing("email", "an account has no email address to invite")
-    # SOGo creates the calendar of an account on its first visit, not on delivery.
-    other.principal().calendars()
     return own, mail, other, theirs, them
 
 
@@ -2265,9 +2543,6 @@ def test_an_import_leaves_an_object_stored_under_its_resource_name_alone(
     """A uid lookup cannot see an object whose resource is named after another uid."""
     from custom_components.ha_caldav.api import import_ics
 
-    if "/SOGo/" in (URL or ""):
-        pytest.skip("SOGo ignores If-None-Match and overwrites")
-
     assert _put_raw(calendar, "taken.ics", _raw("someone-else")) in (200, 201, 204)
 
     with pytest.raises(Refused, match="uid_clash"):
@@ -2346,19 +2621,13 @@ async def test_a_trigger_window_in_any_zone_finds_what_starts_in_it(
         True,
         timedelta(minutes=15),
     )
-    if "/SOGo/" in (URL or ""):
-        # SOGo stores a floating time in the zone of its own user.
-        windows = {at: expected - {"Floating"} for at, expected in windows.items()}
-
     found = {}
-    # Xandikos misplaces zoned times once its index takes over, after five searches.
-    for attempt in range(2):
-        for at, expected in windows.items():
-            start = datetime(2026, 7, 8, *at, tzinfo=ZoneInfo(zone))
-            events = await coordinator.async_get_events(
-                start, start + timedelta(minutes=15)
-            )
-            found[attempt, at] = ({event.summary for event in events}, expected)
+    for at, expected in windows.items():
+        start = datetime(2026, 7, 8, *at, tzinfo=ZoneInfo(zone))
+        events = await coordinator.async_get_events(
+            start, start + timedelta(minutes=15)
+        )
+        found[at] = ({event.summary for event in events}, expected)
 
     assert all(got == expected for got, expected in found.values()), found
 

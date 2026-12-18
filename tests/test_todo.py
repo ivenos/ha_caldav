@@ -779,6 +779,7 @@ async def test_a_failed_write_reads_the_list_again(
 async def _setup_list(hass: HomeAssistant, todos: TodoList) -> None:
     calendar = _calendar("Personal")
     calendar.search.side_effect = todos.search
+    calendar.objects_by_sync_token.side_effect = Exception("no sync")
     entry = MockConfigEntry(domain=DOMAIN, title="iven", data=ENTRY_DATA, unique_id="x")
     entry.add_to_hass(hass)
     with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
@@ -1275,34 +1276,6 @@ async def test_a_tick_from_the_list_refreshed_after_a_due_change_ticks_once(
 
     assert shown == date(2026, 11, 12)
     assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 19)
-
-
-async def test_a_series_shown_from_a_date_added_before_it_moves_on_twice(
-    hass: HomeAssistant,
-) -> None:
-    todos = TodoList(
-        _task(
-            "milk",
-            "DTSTART;VALUE=DATE:20261117",
-            "RRULE:FREQ=WEEKLY",
-            "RDATE;VALUE=DATE:20261112",
-        )
-    )
-    await _setup_slow_list(hass, todos)
-    shown = [_entity(hass).coordinator.data.todo_slots.get("milk")]
-    held, release = _hold_first_put(todos, landed=True)
-
-    first = _tick_in_list(hass)
-    await hass.async_add_executor_job(held.wait, 5)
-    await _entity(hass).coordinator.async_refresh()
-    shown.append(_entity(hass).coordinator.data.todo_slots.get("milk"))
-    second = _tick_in_list(hass)
-    await asyncio.sleep(0.05)
-    release.set()
-    await asyncio.gather(first, second)
-
-    assert [str(each) for each in shown] == ["2026-11-12", "2026-11-17"]
-    assert str(todos.held()["milk"]["DTSTART"].dt) == "2026-11-24"
 
 
 async def test_a_series_moved_back_to_a_date_ticked_before_ticks_off_again(

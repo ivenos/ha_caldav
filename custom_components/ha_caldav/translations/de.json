@@ -149,10 +149,6 @@
     "builtin_caldav_conflict": {
       "title": "Die eingebaute CalDAV-Integration nutzt dasselbe Konto",
       "description": "Das Konto {account} ist auch in der eingebauten CalDAV-Integration eingerichtet, sodass jeder Kalender und jede To-do-Liste doppelt erscheint. Entferne eine der beiden."
-    },
-    "no_sync_collection": {
-      "title": "Der Server kann keine Änderungen melden",
-      "description": "Der Server hinter {account} unterstützt den sync-collection-Report (RFC 6578) nicht. Deshalb muss bei jeder Abfrage der gesamte Zeitraum geladen werden statt nur der Änderungen. Es funktioniert alles, kostet aber mehr. Ein längeres Abfrageintervall hält die Last klein."
     }
   },
   "entity": {
@@ -293,6 +289,21 @@
     },
     "exclusion_rule_not_kept": {
       "message": "Diese wiederkehrende Aufgabe hat eine Ausschlussregel aus einer anderen App, die Home Assistant beim Erledigen oder Ändern nicht erhalten kann. Erledige oder ändere sie in der App, in der sie angelegt wurde."
+    },
+    "event_exclusion_rule_not_kept": {
+      "message": "Dieser wiederkehrende Termin hat eine Ausschlussregel aus einer anderen App, die Home Assistant bei dieser Änderung nicht erhalten kann. Ändere ihn in der App, in der er angelegt wurde."
+    },
+    "event_added_dates_not_kept": {
+      "message": "Dieser wiederkehrende Termin hat zusätzliche Termine aus einer anderen App, die Home Assistant bei dieser Änderung nicht erhalten kann. Ändere ihn in der App, in der er angelegt wurde."
+    },
+    "event_ranged_change_not_kept": {
+      "message": "Dieser wiederkehrende Termin hat eine Änderung aus einer anderen App, die für alle späteren Termine gilt und die Home Assistant bei dieser Änderung nicht erhalten kann. Ändere ihn in der App, in der er angelegt wurde."
+    },
+    "added_dates_not_kept": {
+      "message": "Diese wiederkehrende Aufgabe hat zusätzliche Termine aus einer anderen App, die Home Assistant beim Erledigen oder Ändern nicht erhalten kann. Erledige oder ändere sie in der App, in der sie angelegt wurde."
+    },
+    "due_days_not_kept": {
+      "message": "Home Assistant kann den Start dieser wiederkehrenden Aufgabe nicht hinzufügen oder entfernen, ohne zu verschieben, wann sie fällig ist. Ändere ihn in der App, in der sie angelegt wurde."
     },
     "rrule_too_dense": {
       "message": "Die Wiederholungsregel erzeugt zu viele Wiederholungen, um sie durchzugehen."

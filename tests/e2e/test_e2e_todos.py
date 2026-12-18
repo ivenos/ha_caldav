@@ -188,6 +188,159 @@ def test_a_repeating_to_do_moves_on_to_its_next_date_when_completed(
     assert hass.problems("repeating to-do needs") == []
 
 
+SET_ELSEWHERE = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//e2e//EN\r\n"
+    "BEGIN:VTODO\r\nUID:{name}\r\nDTSTAMP:20270101T000000Z\r\nSUMMARY:{name}\r\n"
+    "DUE;VALUE=DATE:20270308\r\nRRULE:FREQ=DAILY\r\n{line}\r\n"
+    "END:VTODO\r\nEND:VCALENDAR\r\n"
+)
+
+
+def test_a_repeating_to_do_whose_dates_another_app_set_is_renamed_but_not_moved(
+    home_assistant, radicale
+) -> None:
+    hass = home_assistant
+    calendar = radicale.make_calendar("iven", "Iven")
+    calendar.add_todo(
+        SET_ELSEWHERE.format(name="Bins", line="RDATE;VALUE=DATE:20270310")
+    )
+    calendar.add_todo(
+        SET_ELSEWHERE.format(
+            name="Plants", line="EXRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=WE"
+        )
+    )
+    hass.add_entry()
+    names = {"Bins": "Take out bins", "Plants": "Water plants"}
+    refusals = ("dates another app added", "exclusion rule from another app")
+
+    for (item, name), refusal in zip(names.items(), refusals, strict=True):
+        hass.call(
+            "todo.update_item",
+            {"entity_id": "todo.iven", "item": item, "rename": name},
+        )
+        for change in ({"status": "completed"}, {"due_date": "2027-03-15"}):
+            with pytest.raises(ServiceError, match=refusal):
+                hass.call(
+                    "todo.update_item",
+                    {"entity_id": "todo.iven", "item": name, **change},
+                )
+
+    stored = {
+        str(vtodo["SUMMARY"]): (
+            str(vtodo["DUE"].dt),
+            "RDATE" in vtodo,
+            "EXRULE" in vtodo,
+        )
+        for vtodo in (todo.icalendar_component for todo in calendar.todos())
+    }
+    assert stored == {
+        "Take out bins": ("2027-03-08", True, False),
+        "Water plants": ("2027-03-08", False, True),
+    }
+    assert hass.problems(*refusals) == []
+
+
+WATERING = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//e2e//EN\r\n"
+    "BEGIN:VTODO\r\nUID:watering\r\nDTSTAMP:20270101T000000Z\r\n"
+    "SUMMARY:Water plants\r\nDUE;VALUE=DATE:20270308\r\nRRULE:FREQ=WEEKLY\r\n"
+    "END:VTODO\r\n"
+    "BEGIN:VTODO\r\nUID:watering\r\nDTSTAMP:20270101T000000Z\r\n"
+    "RECURRENCE-ID;VALUE=DATE:20270315\r\nSUMMARY:Water plants and repot\r\n"
+    "DUE;VALUE=DATE:20270315\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+)
+
+
+def test_an_occurrence_changed_elsewhere_keeps_its_change_once_the_series_gets_a_time(
+    home_assistant, radicale
+) -> None:
+    hass = home_assistant
+    hass.set_time_zone("Europe/Berlin")
+    radicale.make_calendar("iven", "Iven").add_todo(WATERING)
+    hass.add_entry()
+
+    hass.call(
+        "todo.update_item",
+        {
+            "entity_id": "todo.iven",
+            "item": "Water plants",
+            "due_datetime": "2027-03-08 10:00:00",
+        },
+    )
+    hass.call(
+        "todo.update_item",
+        {"entity_id": "todo.iven", "item": "Water plants", "status": "completed"},
+    )
+
+    listed = hass.ws_result({"type": "todo/item/list", "entity_id": "todo.iven"})
+    assert [(item["summary"], item["due"]) for item in listed["items"]] == [
+        ("Water plants and repot", "2027-03-15T10:00:00+01:00")
+    ]
+    assert hass.problems() == []
+
+
+PAPERS = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//e2e//EN\r\n"
+    "BEGIN:VTODO\r\nUID:papers\r\nDTSTAMP:20270101T000000Z\r\nSUMMARY:Papers\r\n"
+    "DTSTART;VALUE=DATE:20271213\r\nDUE;VALUE=DATE:20271214\r\n"
+    "RRULE:FREQ=WEEKLY;COUNT=8\r\nEXDATE;VALUE=DATE:20271220\r\n"
+    "END:VTODO\r\nEND:VCALENDAR\r\n"
+)
+
+
+def test_a_due_time_given_in_the_dialog_beside_a_whole_day_start_is_kept(
+    home_assistant, radicale
+) -> None:
+    hass = home_assistant
+    hass.set_time_zone("Europe/Berlin")
+    radicale.make_calendar("iven", "Iven").add_todo(PAPERS)
+    hass.add_entry()
+
+    hass.call(
+        "todo.update_item",
+        {
+            "entity_id": "todo.iven",
+            "item": "Papers",
+            "due_datetime": "2027-12-14 10:00:00",
+        },
+    )
+    hass.call(
+        "todo.update_item",
+        {"entity_id": "todo.iven", "item": "Papers", "status": "completed"},
+    )
+
+    listed = hass.ws_result({"type": "todo/item/list", "entity_id": "todo.iven"})
+    assert [(item["summary"], item["due"]) for item in listed["items"]] == [
+        ("Papers", "2027-12-28T10:00:00+01:00")
+    ]
+    assert hass.problems() == []
+
+
+def test_a_rename_right_after_a_new_due_date_keeps_both(
+    home_assistant, radicale
+) -> None:
+    hass = home_assistant
+    radicale.make_calendar("iven", "Iven")
+    hass.add_entry()
+
+    hass.call("todo.add_item", {"entity_id": "todo.iven", "item": "Milk"})
+    for change in (
+        {"description": "Two litres"},
+        {"due_date": "2027-10-01"},
+        {"rename": "Oat milk"},
+    ):
+        hass.call(
+            "todo.update_item", {"entity_id": "todo.iven", "item": "Milk", **change}
+        )
+
+    listed = hass.call("todo.get_items", {"entity_id": "todo.iven"}, response=True)
+    assert [
+        (item["summary"], item.get("due"), item.get("description"))
+        for item in listed["todo.iven"]["items"]
+    ] == [("Oat milk", "2027-10-01", "Two litres")]
+    assert hass.problems() == []
+
+
 def test_a_to_do_moves_with_its_subtasks_to_a_list_without_events(
     home_assistant, radicale
 ) -> None:

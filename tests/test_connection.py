@@ -734,14 +734,14 @@ def test_a_redirect_the_write_does_not_follow_is_answered_as_it_came(
 @pytest.mark.parametrize("method", ["PROPFIND", "GET"])
 def test_an_account_entered_over_https_is_never_sent_over_http(method: str) -> None:
     """caldav moves the client onto a calendar home set on another host, scheme
-    included, as a SOGo behind a proxy names its backend."""
+    included, as a server behind a proxy may name its backend."""
     session = build_client("https://cloud.example.com/dav/", "u", "p", {}).session
 
     with (
         patch.object(requests.Session, "request") as sent,
         pytest.raises(requests.exceptions.InvalidURL),
     ):
-        session.request(method, "http://backend.internal:20000/SOGo/dav/")
+        session.request(method, "http://backend.internal:20000/dav/")
 
     sent.assert_not_called()
 

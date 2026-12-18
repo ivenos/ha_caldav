@@ -85,23 +85,23 @@ Called as `ha_caldav.<action>` on a calendar or to-do list, `create_calendar` an
 | `share_calendar`, `unshare_calendar`, `get_calendar_shares` | Share one of the account's own calendars with another account on the server for reading or writing, stop sharing it, or return the `shares` of a calendar, administrators only |
 | `create_calendar`, `delete_calendar` | Create a calendar for events, to-dos or journal entries, or delete one of the account's own, administrators only |
 
-An alarm of an event in the next 35 days, or in the days ahead if that is longer, or of an open to-do fires the event `ha_caldav_reminder` with `entity_id`, `uid`, `summary`, `description`, `start` and the `alarm`, plus `recurrence_id`, `location` and `end` for an event or `due` for a to-do. Each calendar with events or to-dos also gets a reminder entity named after it, which gets the same fields except `entity_id`, with the event type `event` or `todo`, and can be picked as a trigger in the automation editor. Completing, canceling or deleting a to-do does the same to its subtasks, and reopening one reopens the to-dos above it. A subtask without a position of its own is listed right under its parent. When another app changed only the current occurrence of a recurring to-do, the list shows that occurrence, and an edit in Home Assistant changes it. When it deleted that occurrence, the list shows the next one. Home Assistant refuses to complete or change a recurring to-do when its exclusion rule (EXRULE) from another app would then skip other days.
+An alarm of an event in the next 35 days, or in the days ahead if that is longer, or of an open to-do fires the event `ha_caldav_reminder` with `entity_id`, `uid`, `summary`, `description`, `start` and the `alarm`, plus `recurrence_id`, `location` and `end` for an event or `due` for a to-do. Each calendar with events or to-dos also gets a reminder entity named after it, which gets the same fields except `entity_id`, with the event type `event` or `todo`, and can be picked as a trigger in the automation editor. Completing, canceling or deleting a to-do does the same to its subtasks, and reopening one reopens the to-dos above it. A subtask without a position of its own is listed right under its parent. When another app changed only the current occurrence of a recurring to-do, the list shows that occurrence, and an edit in Home Assistant changes it. When it deleted that occurrence, the list shows the next one. A recurring to-do with extra dates (RDATE) or an exclusion rule (EXRULE) from another app can't be completed or get another start or due date.
 
-Changing only the alarms of an event or to-do, or the order of a to-do list, sends nothing to the attendees, and neither does copying a to-do to another list. Changing the time of an event you organize, or how it repeats, asks the attendees to answer again. An event with attendees can be moved to another calendar of the same account but not copied. An invitation from someone else can be changed or deleted for the whole series or one occurrence, but not from a later occurrence on. The same goes for changing only the alarms of a series with attendees.
+Changing only the alarms of an event or to-do, or the order of a to-do list, sends nothing to the attendees, and neither does copying a to-do to another list. Changing the time of an event you organize, or how it repeats, asks the attendees to answer again. An event with attendees can be moved to another calendar of the same account but not copied. An invitation from someone else can be changed or deleted for the whole series or one occurrence, but not from a later occurrence on. The same goes for changing only the alarms of a series with attendees. A series with extra dates (RDATE) or a change for all later dates (RANGE=THISANDFUTURE) from another app can only be changed or deleted as a whole. It can't be moved or given another rule. A series with an exclusion rule (EXRULE) from another app can't be changed from a later date on, moved or given another rule.
 
 ## Compatibility
 
-| | Nextcloud | [Baikal](https://sabre.io/baikal/) | [Radicale](https://radicale.org/) | [Xandikos](https://www.xandikos.org/) | [SOGo](https://www.sogo.nu/) |
-|---|:-:|:-:|:-:|:-:|:-:|
-| Events, to-dos, calendar names and colors | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Journal entries | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Invitations | ✅ | ✅ | ❌ | ❌ | ✅ |
-| Busy times of a calendar | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Free/busy of other people | ✅ | 🟡 | ❌ | ❌ | ❌ |
-| Sharing a calendar | ✅ | ✅ | ❌ | ❌ | ❌ |
-| Delegated calendars | ✅ | ✅ | ❌ | ❌ | ✅ |
+| | Nextcloud | [Baikal](https://sabre.io/baikal/) | [Radicale](https://radicale.org/) |
+|---|:-:|:-:|:-:|
+| Events, to-dos, calendar names and colors | ✅ | ✅ | ✅ |
+| Journal entries | ✅ | ✅ | ✅ |
+| Invitations | ✅ | ✅ | ❌ |
+| Busy times of a calendar | ✅ | ✅ | ✅ |
+| Free/busy of other people | ✅ | 🟡 | ❌ |
+| Sharing a calendar | ✅ | ✅ | ❌ |
+| Delegated calendars | ✅ | ✅ | ❌ |
 
-✅ is tested, 🟡 is expected to work but not tested, ❌ is not available on the server. Other servers are not tested, [iCloud](https://www.icloud.com/calendar/) is in use with the integration. Not supported: signing in with OAuth, and publishing a calendar under a public link.
+✅ is tested, 🟡 is expected to work but not tested, ❌ is not available on the server. [iCloud](https://www.icloud.com/calendar/) and [Synology Calendar](https://www.synology.com/en-global/dsm/feature/calendar) are supported but not tested. [ADR-0001](docs/decisions/0001-supported-servers-apps-and-features.md) lists the supported servers and apps. Not supported: signing in with OAuth, and publishing a calendar under a public link.
 
 ## Roadmap to Home Assistant Core
 

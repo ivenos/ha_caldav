@@ -497,18 +497,30 @@ def test_nextcloud_is_sent_a_mailto_address_as_the_email_address_it_resolves() -
 SABRE = "{http://sabredav.org/ns}"
 
 
+DUPLICATE = (
+    "<s:message>SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE "
+    "constraint failed: calendarinstances.calendarid, "
+    "calendarinstances.principaluri</s:message>"
+)
+
+
 class Sabre(SharedCalendar):
     """sabre/dav with email addresses on its accounts: it keeps one share per
-    account, answers 500 to another address of one, finds a principal by SQL
-    LIKE on its email address without showing the address, and finds none by
-    the full path it lists a principal under."""
+    account, answers 500 to another address of one, reads a sharee as a URI,
+    finds a principal by SQL LIKE on its email address without showing the
+    address, with a backslash as the escape character where it escapes as
+    MySQL does, and finds none by the full path it lists a principal under."""
 
-    def __init__(self, emails: dict[str, str] | None = None, **kwargs) -> None:
+    def __init__(
+        self, emails: dict[str, str] | None = None, escapes: bool = False, **kwargs
+    ) -> None:
         super().__init__("dav", **kwargs)
         self.emails = {"ann@example.com": "ann"} if emails is None else emails
+        self.escapes = escapes
         self.unresolved: dict[str, str] = {}
 
     def _account(self, href: str) -> str | None:
+        href = re.split("[?#]", href)[0]
         if href.lower().startswith("mailto:"):
             address = href.split(":", 1)[1].lower()
             return next(
@@ -551,7 +563,9 @@ class Sabre(SharedCalendar):
             and any(self._account(held) == account for held in self.sharees)
         ):
             self.posts.append((headers["Content-Type"], body))
-            return SimpleNamespace(status=500, reason="Internal Server Error", raw="")
+            return SimpleNamespace(
+                status=500, reason="Internal Server Error", raw=DUPLICATE
+            )
         return super().request(url, method, body, headers)
 
     def report(self, url, body, depth=0):
@@ -560,7 +574,9 @@ class Sabre(SharedCalendar):
         if query.find(f"{D}property-search/{D}prop/{SABRE}email-address") is None:
             return SimpleNamespace(status=207, tree=root)
         searched = query.findtext(f"{D}property-search/{D}match")
-        pattern = re.escape(searched).replace("_", ".").replace("%", ".*")
+        wildcards = {"_": ".", "%": ".*"}
+        parts = re.findall(r"\\.|." if self.escapes else ".", searched)
+        pattern = "".join(wildcards.get(part) or re.escape(part[-1]) for part in parts)
         like = re.compile(f".*{pattern}.*", re.I)
         for address, user in self.emails.items():
             if not like.fullmatch(address):
@@ -620,6 +636,21 @@ def test_sabre_changes_a_share_by_its_email_address_in_another_case() -> None:
     share_calendar(calendar, "ann@example.com", write=True)
 
     assert calendar.sharees == {"mailto:Ann@Example.com": "read-write"}
+
+
+@pytest.mark.parametrize(
+    "user", ["ann?x", "ann#x", "ann@example.com?x", "mailto:ann@example.com#x"]
+)
+def test_sabre_does_not_share_with_the_account_a_part_of_the_name_names(
+    user: str,
+) -> None:
+    calendar = Sabre()
+
+    with pytest.raises(Refused, match="sharee_not_found"):
+        share_calendar(calendar, user, write=False)
+
+    assert calendar.sharees == {}
+    assert calendar.unresolved == {}
 
 
 @pytest.mark.parametrize(
@@ -717,6 +748,73 @@ def test_sabre_still_reports_a_failure_no_other_address_explains() -> None:
 
     with pytest.raises(PutError):
         share_calendar(calendar, "ann@example.com", write=False)
+
+
+@pytest.mark.parametrize(
+    ("status", "raw"),
+    [(500, "SQLSTATE[HY000]: General error: 5 database is locked"), (409, DUPLICATE)],
+)
+def test_sabre_takes_only_its_500_for_a_second_share_as_proof(
+    status: int, raw: str
+) -> None:
+    calendar = Sabre({"john_doe@example.com": "jd"}, known=("jd",))
+    share_calendar(calendar, "jd", write=False)
+    answers = [SimpleNamespace(status=status, reason="", raw=raw)]
+    sent = calendar.request
+
+    def request(*args):
+        return answers.pop() if answers else sent(*args)
+
+    with (
+        patch.object(calendar, "request", side_effect=request),
+        pytest.raises(PutError),
+    ):
+        share_calendar(calendar, "john_doe@example.co_", write=True)
+
+    assert calendar.sharees == {"/dav.php/principals/jd": "read"}
+
+
+@pytest.mark.parametrize(
+    ("address", "other"),
+    [
+        ("%b@example.com", "b@example.com"),
+        ("_%b@example.com", "ab@example.com"),
+        ("b@example.com%", "b@example.com"),
+    ],
+)
+def test_sabre_changes_the_share_of_an_address_with_a_percent_sign_not_its_look_alike(
+    address: str, other: str
+) -> None:
+    calendar = Sabre({address: "own", other: "other"}, known=("own", "other"))
+    share_calendar(calendar, "own", write=False)
+    share_calendar(calendar, "other", write=False)
+
+    share_calendar(calendar, address, write=True)
+
+    assert calendar.sharees == {
+        "/dav.php/principals/own": "read-write",
+        "/dav.php/principals/other": "read",
+    }
+
+
+def test_sabre_on_mysql_takes_no_other_account_for_an_address_with_a_backslash() -> (
+    None
+):
+    calendar = Sabre(
+        {"a\\_b@example.com": "own", "a_b@example.com": "other"},
+        escapes=True,
+        known=("own", "other"),
+    )
+    share_calendar(calendar, "own", write=False)
+    share_calendar(calendar, "other", write=False)
+
+    with pytest.raises(PutError):
+        share_calendar(calendar, "a\\_b@example.com", write=True)
+
+    assert calendar.sharees == {
+        "/dav.php/principals/own": "read",
+        "/dav.php/principals/other": "read",
+    }
 
 
 def test_nextcloud_finds_a_share_again_by_an_upper_case_mailto_address() -> None:

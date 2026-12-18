@@ -40,7 +40,7 @@ def rule_from(recur: Any, dtstart: datetime | date) -> Any:
     """Return the dateutil rule for an RRULE anchored at a start.
 
     dateutil refuses a rule whose UNTIL and start disagree about carrying a
-    zone, which is how Google writes every all-day series.
+    zone.
     """
     # RFC 5545 3.3.10 wants a positive INTERVAL; on a zero dateutil re-yields
     # the start forever and .after() never returns.
@@ -116,6 +116,38 @@ def check_rule(recur: Any, dtstart: datetime | date) -> None:
         raise Refused("invalid_rrule", reason=recur.to_ical().decode("utf-8"))
 
 
+def move_onto_rule(
+    component: Any, recur: Any, keys: tuple[str, ...] = ("DTSTART", "DTEND")
+) -> None:
+    """Move a start its rule doesn't give onto the first date the rule gives after it.
+
+    RFC 5545 3.8.5.3 leaves such a recurrence set undefined, so clients disagree
+    on whether the start is one of its dates. The rule counts from the first of
+    the keys the component has; the others keep their distance.
+    """
+    start = next(component[key].dt for key in keys if key in component)
+    first = next(iter(rule_from(recur, start)), None)
+    if first is None:
+        return
+    delta = first.replace(tzinfo=None) - as_datetime(start).replace(tzinfo=None)
+    zone = start.tzinfo if isinstance(start, datetime) else None
+    for key in keys if delta else ():
+        if key in component:
+            replace(component, key.lower(), shifted(component[key].dt, delta, zone))
+
+
+def rule_parts(rule: Any) -> dict[str, frozenset[str]]:
+    """Return a rule's parts other than its end, spelled alike."""
+    parts = {
+        key: frozenset(str(value).upper().lstrip("+") for value in values)
+        for key, values in rule.items()
+        if key not in ("COUNT", "UNTIL")
+    }
+    if parts.get("INTERVAL") == {"1"}:
+        del parts["INTERVAL"]
+    return parts
+
+
 def _check_ranges(recur: Any) -> None:
     """Refuse a rule whose BY parts name something no calendar has.
 
@@ -179,8 +211,8 @@ def framed_rule(recur: Any, dtstart: datetime | date) -> Any:
 def until_frame(dtstart: datetime | date, until: datetime | date) -> datetime | date:
     """Return an UNTIL read in the frame the DTSTART beside it is written in.
 
-    Google writes an aware UNTIL against an all-day start; read as an instant
-    it names the day before everywhere west of UTC.
+    An aware UNTIL beside an all-day start, read as an instant, names the day
+    before everywhere west of UTC.
     """
     if not isinstance(until, datetime):
         return until
@@ -224,6 +256,23 @@ def shifted(value: Any, delta: timedelta, zone: Any) -> Any:
     anchor = zone or dt_util.get_default_time_zone()
     wall = value.astimezone(anchor).replace(tzinfo=None) + delta
     return wall.replace(tzinfo=anchor).astimezone(value.tzinfo)
+
+
+def exact_due(start: Any, due: Any, moved_start: datetime) -> datetime | None:
+    """Return the due of an occurrence moved to a new start, if it's in another zone.
+
+    RFC 5545 3.8.5.3 keeps the exact duration. A due in another zone can't hold
+    a wall time in the hour a DST change skips, so wall clock shifts would drift.
+    """
+    if not (
+        isinstance(start, datetime)
+        and isinstance(due, datetime)
+        and start.tzinfo is not None
+        and due.tzinfo is not None
+        and str(start.tzinfo) != str(due.tzinfo)
+    ):
+        return None
+    return (moved_start.astimezone(UTC) + (due - start)).astimezone(due.tzinfo)
 
 
 def holders(entry: Any) -> list[Any]:
@@ -412,10 +461,6 @@ def _offset(base: datetime | date, trigger: timedelta) -> datetime:
     return to_utc(shifted(base, days, zone)) + (trigger - days)
 
 
-# RFC 8607 names the file FILENAME; Thunderbird and Evolution have their own.
-_FILE_NAMES = ("FILENAME", "X-FILENAME", "X-LABEL")
-
-
 def _read_attachments(vevent: Any) -> list[dict[str, Any]]:
     """Return the attachments, a link by its url and an embedded file by its size."""
     attachments = []
@@ -427,7 +472,7 @@ def _read_attachments(vevent: Any) -> list[dict[str, Any]]:
             entry["size"] = len(value) * 3 // 4 - value.count("=")
         else:
             entry["url"] = value
-        if name := next(filter(None, (_param(params, key) for key in _FILE_NAMES)), ""):
+        if name := _param(params, "FILENAME"):
             entry["name"] = name
         if media_type := _param(params, "FMTTYPE"):
             entry["media_type"] = media_type
@@ -735,9 +780,7 @@ def _binary(line: Any) -> bool:
 
 
 def _file_name(line: Any) -> str | None:
-    return next(
-        (str(line.params[key]) for key in _FILE_NAMES if key in line.params), None
-    )
+    return str(line.params["FILENAME"]) if "FILENAME" in line.params else None
 
 
 def _embedded(path: str) -> Any:
@@ -762,17 +805,25 @@ def mailto(address: str) -> str:
     return f"{_MAILTO}{address}" if "@" in address else address
 
 
-# Copies other clients keep beside a text: the HTML description of Outlook and
-# Thunderbird, RFC 9073's styled one, and the map pin and GEO of the location.
+# Copies other clients keep beside a text: the HTML description of Outlook
+# invitations and the map pin and GEO of the location.
 _COPIES = {
-    "DESCRIPTION": ("X-ALT-DESC", "STYLED-DESCRIPTION"),
+    "DESCRIPTION": ("X-ALT-DESC",),
     "LOCATION": ("X-APPLE-STRUCTURED-LOCATION", "GEO"),
 }
 
 
+# The panel edits these in a one-line field, which drops line breaks
+# (HTML value sanitization).
+_ONE_LINE = {"SUMMARY", "LOCATION"}
+
+
 def replace_text(component: Any, key: str, value: str | None) -> None:
     """Overwrite a text property, dropping the copies of it that went stale."""
-    if str(component.get(key) or "") == (value or ""):
+    held = str(component.get(key) or "")
+    if held == (value or ""):
+        return
+    if key.upper() in _ONE_LINE and held.replace("\r", "").replace("\n", "") == value:
         return
     for copy in _COPIES.get(key.upper(), ()):
         component.pop(copy, None)

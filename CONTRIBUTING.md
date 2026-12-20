@@ -72,13 +72,12 @@ E2E_CODE=/path/to/custom_components .venv/bin/pytest -m e2e                     
 ```
 
 - CI doesn't run the end-to-end tests. Run them when a change alters what Home Assistant shows or does, and before every release.
-- `.github/scripts/screenshots.sh` rebuilds the README screenshots from a throwaway Home Assistant and Radicale with sample calendars. Run it when a change alters what the calendar or the to-do list shows.
 
 ### Code style
 
 - Python 3.14, formatted with ruff, line length 88.
 - Formatters run with their defaults and `.editorconfig`, and CI checks the formatting.
-- Shell scripts pass [ShellCheck](https://www.shellcheck.net/) and [shfmt](https://github.com/mvdan/sh): `shellcheck -S warning $(git ls-files '*.sh')` and `shfmt -d $(git ls-files '*.sh')`.
+- Shell scripts pass [ShellCheck](https://www.shellcheck.net/) and [shfmt](https://github.com/mvdan/sh): `bash .github/scripts/shell-scripts.sh | xargs -0 shellcheck -S warning` and `bash .github/scripts/shell-scripts.sh | xargs -0 shfmt -d`.
 - Docstrings on public functions. Private helpers only get one when the behavior is not obvious.
 - American English in code, comments, tests and docs.
 - A comment records only what the code can't show, in one or two lines.
@@ -132,6 +131,7 @@ Fixed
 
 - `CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), with the sections in the order Security, Removed, Changed, Deprecated, Fixed, Added.
 - Every commit that changes something for users adds its entry under `Unreleased`. CI, tests and refactoring stay out.
+- The `Unreleased` heading can name the next version, such as `## [Unreleased] (1.2.0)`. It is higher than the last release. A release then takes only that version or a prerelease of it.
 - An entry is one short sentence in plain words that anyone understands. Details belong in the README.
 - What users have to act on after an update starts with `**Breaking:**` and goes under `Changed` or `Removed`.
 - An entry that goes back to an issue or a pull request ends with its number: `(#12)`. The release turns the numbers into links.
@@ -163,23 +163,23 @@ Fixed
 
 ### Releases
 
-- Run the Release workflow with the new version, such as `1.5.0`. It runs the tests, turns `Unreleased` into that version, tags the commit and builds a draft release with `ha_caldav.zip` and the notes from `CHANGELOG.md`.
+- Run the Release workflow with the new version, such as `1.5.0`, or leave it empty to take the version that the `Unreleased` heading names. It runs the tests, turns `Unreleased` into that version, tags the commit and builds a draft release with `ha_caldav.zip` and the notes from `CHANGELOG.md`.
 - A prerelease such as `2.0.0-beta.1` or `2.0.0-rc.1` tags the commit without a section of its own. Its notes come from `Unreleased`, which the next release turns into its version.
 - A tag pushed by hand builds the draft too, from the section of its version.
 - A published release is final. Its tag and files can't change.
 - The release notes also link the roadmap to Home Assistant Core on ivenos.de.
 - The workflow sets the version in `manifest.json`. The one in the repository is a placeholder.
 - HACS and the Marketplace show the README of the latest release, the Marketplace without the parts between the `ha-marketplace:exclude` comments.
-- Rebuild the README screenshots before every release.
 
 ### Dependencies
 
 - [Renovate](https://docs.renovatebot.com/) opens the bumps and the fixes for known vulnerabilities. [Dependabot](https://docs.github.com/en/code-security/dependabot) stays off.
 - Renovate merges every update on its own once CI passes, except for these, which the maintainer merges:
   - major updates, other than those of [GitHub Actions](https://docs.github.com/en/actions) and of tools that only build or test
-  - updates of actions that only a release runs
+  - updates of `actions/attest` and `softprops/action-gh-release`
   - a package that replaces another
-- From the first release on, Renovate adds the bumps that reach users to the changelog under `Changed`, not GitHub Actions or test tools. The release adds the numbers of their pull requests. Other pull requests don't bump dependencies.
+- Renovate opens lock file maintenance and updates of test tools only on Saturdays and Sundays.
+- From the first release on, Renovate adds the bumps that reach users to the changelog under `Changed`, not GitHub Actions, test tools or lock file refreshes. The release adds the numbers of their pull requests. Other pull requests don't bump dependencies.
 - GitHub Actions and base images stay on version tags, not commit SHAs or digests.
 - A dependency that Renovate doesn't track goes into the changelog with `sh .github/scripts/changelog.sh dependency NAME FROM TO`.
 - [hassfest](https://github.com/home-assistant/actions#hassfest) has no tagged release and runs from `master`.

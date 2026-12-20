@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: The new version, such as 1.5.0 or 2.0.0-rc.1
-        required: true
+        description: The new version, such as 1.5.0 or 2.0.0-rc.1. Empty takes the version that the Unreleased heading names
+        required: false
         type: string
   push:
     tags: ["v*"]
@@ -16,31 +16,40 @@ permissions:
 concurrency:
   group: release
 
-env:
-  VERSION: ${{ inputs.version || github.ref_name }}
-
 jobs:
   test:
     uses: ./.github/workflows/test.yml
 
-  release:
+  tag:
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
-      id-token: write
-      attestations: write
+    outputs:
+      name: ${{ steps.stamp.outputs.name }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Stamp the changelog and tag the commit
-        if: github.event_name == 'workflow_dispatch'
+        id: stamp
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            sh .github/scripts/changelog.sh notes "${GITHUB_REF_NAME#v}" > /dev/null
+            echo "name=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$GITHUB_REF" != refs/heads/main ]; then
             echo "::error::A release is started from main"
+            exit 1
+          fi
+          [ -n "$VERSION" ] || VERSION=$(sed -n 's/^## \[Unreleased\] (\(.*\))$/\1/p' CHANGELOG.md)
+          if [ -z "$VERSION" ]; then
+            echo "::error::Enter the version, or name it in the Unreleased heading"
             exit 1
           fi
           sh .github/scripts/changelog.sh release "$VERSION"
@@ -48,14 +57,32 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git diff --quiet CHANGELOG.md || git commit -m "chore: release $VERSION" CHANGELOG.md
           git tag -a "v$VERSION" -m "v$VERSION"
+          git push --atomic origin HEAD:main "v$VERSION"
+          echo "name=v$VERSION" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      NAME: ${{ needs.tag.outputs.name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.tag.outputs.name }}
 
       - name: Write the release notes
-        run: sh .github/scripts/changelog.sh notes "${VERSION#v}" > "$RUNNER_TEMP/notes.md"
+        run: sh .github/scripts/changelog.sh notes "${NAME#v}" > "$RUNNER_TEMP/notes.md"
 
       - name: Set version from tag
         run: |
           tmp=$(mktemp)
-          jq --arg v "${VERSION#v}" '.version = $v' custom_components/ha_caldav/manifest.json > "$tmp"
+          jq --arg v "${NAME#v}" '.version = $v' custom_components/ha_caldav/manifest.json > "$tmp"
           cat "$tmp" > custom_components/ha_caldav/manifest.json
           rm "$tmp"
 
@@ -82,15 +109,12 @@ jobs:
           } > "$notes.new"
           mv "$notes.new" "$notes"
 
-      - name: Push the commit and the tag
-        if: github.event_name == 'workflow_dispatch'
-        run: git push --atomic origin HEAD:main "v$VERSION"
-
       - name: Publish release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
+          tag_name: ${{ needs.tag.outputs.name }}
           body_path: ${{ runner.temp }}/notes.md
           files: ha_caldav.zip
+          fail_on_unmatched_files: true
           draft: true
-          prerelease: ${{ contains(env.VERSION, '-') }}
+          prerelease: ${{ contains(needs.tag.outputs.name, '-') }}

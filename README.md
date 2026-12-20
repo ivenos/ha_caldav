@@ -2,14 +2,11 @@
 
 <img alt="CalDAV Complete" src="https://raw.githubusercontent.com/ivenos/ha_caldav/main/.github/assets/ha_caldav-logo-auto.svg" width="50%">
 
-<a href="#installation"><img alt="Home Assistant compatibility" src="https://shieldcn.dev/badge/Home_Assistant-2026.3%2B.svg?variant=secondary&amp;mode=dark&amp;logo=homeassistant"></a>
-<a href="https://github.com/ivenos/ha_caldav/releases"><img alt="Downloads" src="https://shieldcn.dev/github/downloads/ivenos/ha_caldav.svg?variant=secondary&amp;mode=dark"></a>
-<a href="https://github.com/ivenos/ha_caldav/blob/main/LICENSE"><img alt="License" src="https://shieldcn.dev/badge/license-GPL_3.0.svg?variant=secondary&amp;mode=dark"></a>
+<a href="#installation"><img alt="Home Assistant compatibility" src="https://shieldcn.dev/badge/Home_Assistant-2026.3%2B.svg?variant=outline&amp;mode=dark&amp;logo=homeassistant&amp;logoColor=18BCF2"></a>
+<a href="https://github.com/ivenos/ha_caldav/releases"><img alt="Downloads" src="https://shieldcn.dev/github/downloads/ivenos/ha_caldav.svg?variant=outline&amp;mode=dark&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMjEgMTV2NGEyIDIgMCAwIDEtMiAySDVhMiAyIDAgMCAxLTItMnYtNCIvPjxwYXRoIGQ9Im03IDEwIDUgNSA1LTUiLz48cGF0aCBkPSJNMTIgMTVWMyIvPjwvc3ZnPg%3D%3D&amp;logoColor=3FB950"></a>
+<a href="https://github.com/sponsors/ivenos"><img alt="Sponsor" src="https://shieldcn.dev/badge/Sponsor.svg?variant=outline&amp;mode=dark&amp;logo=githubsponsors&amp;logoColor=DB61A2"></a>
 
-CalDAV Complete is a [Home Assistant](https://www.home-assistant.io/) integration that connects calendars and to-do lists on CalDAV servers such as [Nextcloud](https://nextcloud.com/), including editing and deleting events and changing recurring series, which the built-in [CalDAV integration](https://www.home-assistant.io/integrations/caldav/) cannot do.
-
-<img alt="Updating one occurrence of a recurring event, over a month of calendars in their server colors" src="https://raw.githubusercontent.com/ivenos/ha_caldav/main/.github/assets/event-editor.png" width="48%">
-<img alt="Two to-do lists with due dates and descriptions next to the events of the week" src="https://raw.githubusercontent.com/ivenos/ha_caldav/main/.github/assets/todo-list.png" width="48%">
+CalDAV Complete is a [Home Assistant](https://www.home-assistant.io/) integration that connects calendars and to-do lists on CalDAV servers, including editing and deleting events and changing recurring series, which the built-in [CalDAV integration](https://www.home-assistant.io/integrations/caldav/) cannot do.
 
 </div>
 
@@ -67,41 +64,25 @@ The calendar entity shows the upcoming event with its `url`, `status`, `transpar
 
 ## Actions
 
-Called as `ha_caldav.<action>` on a calendar or to-do list, `create_calendar` and `delete_calendar` on the account.
+CalDAV Complete adds actions for events, to-dos, journal entries, invitations, free/busy and calendars. [docs/actions.md](docs/actions.md) lists them and the rules for changing to-dos, series and invitations.
 
-| Action | What it does |
-|---|---|
-| `create_event`, `update_event`, `delete_event` | Create, change or delete an event, a single occurrence of a series or an occurrence and everything after it |
-| `search_events` | Search by summary, description, location, category, status or UID, or list a time span. Returns `events`, one per occurrence within a start and end |
-| `get_free_busy` | Returns the busy `periods` in a time window, and those of other people as `attendees` |
-| `get_invitations`, `respond_to_invitation` | Returns the `invitations` that wait for an answer, and accepts, declines or tentatively accepts one or a single occurrence of it |
-| `create_todo`, `update_todo` | Create or change a to-do or a subtask, found by its name or UID, with the fields of `todo.add_item` and `todo.update_item` |
-| `search_todos` | Returns the `todos` of a list with all their properties and `parent_uid`, optionally filtered by text or status |
-| `create_journal`, `update_journal`, `delete_journal` | Create, change or delete a journal entry |
-| `search_journals` | Returns the `journals` of a calendar, optionally filtered by text or a start and end |
-| `move_event`, `move_todo` | Move or copy an event to another calendar, or a to-do and its subtasks to another list |
-| `import_ics`, `export_ics` | Import iCalendar data without sending invitations, or return it as `ics` |
-| `set_calendar_color` | Set the calendar color on the server |
-| `share_calendar`, `unshare_calendar`, `get_calendar_shares` | Share one of the account's own calendars with another account on the server for reading or writing, stop sharing it, or return the `shares` of a calendar, administrators only |
-| `create_calendar`, `delete_calendar` | Create a calendar for events, to-dos or journal entries, or delete one of the account's own, administrators only |
+## Reminders
 
-An alarm of an event in the next 35 days, or in the days ahead if that is longer, or of an open to-do fires the event `ha_caldav_reminder` with `entity_id`, `uid`, `summary`, `description`, `start` and the `alarm`, plus `recurrence_id`, `location` and `end` for an event or `due` for a to-do. Each calendar with events or to-dos also gets a reminder entity named after it, which gets the same fields except `entity_id`, with the event type `event` or `todo`, and can be picked as a trigger in the automation editor. Completing, canceling or deleting a to-do does the same to its subtasks, and reopening one reopens the to-dos above it. A subtask without a position of its own is listed right under its parent. When another app changed only the current occurrence of a recurring to-do, the list shows that occurrence, and an edit in Home Assistant changes it. When it deleted that occurrence, the list shows the next one. A recurring to-do with extra dates (RDATE) or an exclusion rule (EXRULE) from another app can't be completed or get another start or due date.
-
-Changing only the alarms of an event or to-do, or the order of a to-do list, sends nothing to the attendees, and neither does copying a to-do to another list. Changing the time of an event you organize, or how it repeats, asks the attendees to answer again. An event with attendees can be moved to another calendar of the same account but not copied. An invitation from someone else can be changed or deleted for the whole series or one occurrence, but not from a later occurrence on. The same goes for changing only the alarms of a series with attendees. A series with extra dates (RDATE) or a change for all later dates (RANGE=THISANDFUTURE) from another app can only be changed or deleted as a whole. It can't be moved or given another rule. A series with an exclusion rule (EXRULE) from another app can't be changed from a later date on, moved or given another rule.
+An alarm of an event in the next 35 days, or in the days ahead if that is longer, or of an open to-do fires the event `ha_caldav_reminder` with `entity_id`, `uid`, `summary`, `description`, `start` and the `alarm`, plus `recurrence_id`, `location` and `end` for an event or `due` for a to-do. Each calendar with events or to-dos also gets a reminder entity named after it, which gets the same fields except `entity_id`, with the event type `event` or `todo`, and can be picked as a trigger in the automation editor.
 
 ## Compatibility
 
-| | Nextcloud | [Baikal](https://sabre.io/baikal/) | [Radicale](https://radicale.org/) |
-|---|:-:|:-:|:-:|
-| Events, to-dos, calendar names and colors | ✅ | ✅ | ✅ |
-| Journal entries | ✅ | ✅ | ✅ |
-| Invitations | ✅ | ✅ | ❌ |
-| Busy times of a calendar | ✅ | ✅ | ✅ |
-| Free/busy of other people | ✅ | 🟡 | ❌ |
-| Sharing a calendar | ✅ | ✅ | ❌ |
-| Delegated calendars | ✅ | ✅ | ❌ |
+| | [Nextcloud](https://nextcloud.com/) | [Baikal](https://sabre.io/baikal/) | [Radicale](https://radicale.org/) | [iCloud](https://www.icloud.com/calendar/) | [Synology Calendar](https://www.synology.com/en-global/dsm/feature/calendar) |
+|---|:-:|:-:|:-:|:-:|:-:|
+| Events, to-dos, calendar names and colors | ✅ | ✅ | ✅ | 🟡 | 🟡 |
+| Journal entries | ✅ | ✅ | ✅ | ❌ | 🟡 |
+| Invitations | ✅ | ✅ | ❌ | 🟡 | 🟡 |
+| Busy times of a calendar | ✅ | ✅ | ✅ | ❌ | 🟡 |
+| Free/busy of other people | ✅ | 🟡 | ❌ | 🟡 | 🟡 |
+| Sharing a calendar | ✅ | ✅ | ❌ | ❌ | 🟡 |
+| Delegated calendars | ✅ | ✅ | ❌ | ❌ | 🟡 |
 
-✅ is tested, 🟡 is expected to work but not tested, ❌ is not available on the server. [iCloud](https://www.icloud.com/calendar/) and [Synology Calendar](https://www.synology.com/en-global/dsm/feature/calendar) are supported but not tested. [ADR-0001](docs/decisions/0001-supported-servers-apps-and-features.md) lists the supported servers and apps. Not supported: signing in with OAuth, and publishing a calendar under a public link.
+✅ is tested, 🟡 is expected to work but not tested, ❌ is not available. [ADR-0001](docs/decisions/0001-supported-servers-apps-and-features.md) lists the supported servers and apps. Not supported: signing in with OAuth, and publishing a calendar under a public link.
 
 ## Roadmap to Home Assistant Core
 

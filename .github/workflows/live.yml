@@ -81,7 +81,10 @@ jobs:
           cache-dependency-path: requirements_test.txt
 
       - name: Install test dependencies
-        run: pip install -r requirements_test.txt
+        run: |
+          version=$(sed -n 's/^pytest-homeassistant==//p' requirements_test.txt)
+          pip install -r requirements_test.txt \
+            -c "https://raw.githubusercontent.com/home-assistant/core/$version/homeassistant/package_constraints.txt"
 
       - name: Run live tests against ${{ matrix.server }} ${{ matrix.tag }}
         run: tests/live-test.sh ${{ matrix.server }} ${{ matrix.tag }} -- -v -rs

@@ -42,33 +42,27 @@ Install it, restart Home Assistant and add the integration:
 
 Or open **Settings → Devices & services → Add integration** and search for **CalDAV Complete**.
 
+Setup asks for the server URL, username and password. The host name of the server is usually enough. An account with two-factor authentication needs an app password.
+
+## Usage
+
+- Calendars and to-do lists appear under **Calendar** and **To-do lists** in Home Assistant.
+- Each calendar also has a reminder entity. Pick it as the trigger of an automation that runs when a reminder is due.
+- [Actions](docs/actions.md) let automations and scripts search, change, import, export, move and share.
+
 ## Configuration
 
-Setup asks for the server URL, username and password, and whether to verify the SSL certificate. An account with two-factor authentication needs an app password. A host name is usually enough, a server without TLS needs `http://` in front, and under **Certificates** a CA bundle and a client certificate and key can be set. Once the server refuses the password, the account stops asking the server until the new password is entered.
+These options are in the settings of the integration:
 
 | Option | Default | Description |
 |---|---|---|
-| Calendars to include | `all` | The calendars that get entities. With every calendar ticked, one added on the server gets them at the next poll too |
+| Calendars to include | `all` | The calendars that get entities. `all` includes calendars added later |
 | Minutes between polls | `15` | How often to look for changes made outside Home Assistant, 1-1440 |
 | Seconds a request may take | `30` | How long to wait for the server to answer, 5-120 |
 | Days ahead | `7` | How far ahead to look for the upcoming event, 1-365 |
 | Include all-day events | `on` | Whether an all-day event can be the upcoming event |
-| Only busy events | `off` | Leaves out events that show as free and invitations you declined or passed on, in the state, the calendar view, automations and reminders |
+| Only busy events | `off` | Leaves out events that show as free and invitations you declined or passed on |
 | Read-only | `off` | Hides the create, edit and delete controls, and the actions refuse to write |
-
-The last four options can also be set per calendar, only Read-only for a to-do list or journal without events. Changing the connection drops the calendars the server doesn't have from the selection and the per-calendar settings. A selection with none left includes all calendars again.
-
-Renaming a calendar or to-do list in Home Assistant renames it on the server, and its other entities follow. A rename made while the account isn't loaded reaches the server once it is. If the account then reaches the calendar another way, such as a share instead of a delegation, the name stays in Home Assistant. A read-only calendar keeps its name there.
-
-The calendar entity shows the upcoming event with its `url`, `status`, `transparency`, `classification`, `priority`, `categories`, `attendees`, `organizer`, `alarms` and `attachments` as attributes.
-
-## Actions
-
-CalDAV Complete adds actions for events, to-dos, journal entries, invitations, free/busy and calendars. [docs/actions.md](docs/actions.md) lists them and the rules for changing to-dos, series and invitations.
-
-## Reminders
-
-An alarm of an event in the next 35 days, or in the days ahead if that is longer, or of an open to-do fires the event `ha_caldav_reminder` with `entity_id`, `uid`, `summary`, `description`, `start` and the `alarm`, plus `recurrence_id`, `location` and `end` for an event or `due` for a to-do. Each calendar with events or to-dos also gets a reminder entity named after it, which gets the same fields except `entity_id`, with the event type `event` or `todo`, and can be picked as a trigger in the automation editor.
 
 ## Compatibility
 
@@ -82,15 +76,20 @@ An alarm of an event in the next 35 days, or in the days ahead if that is longer
 | Sharing a calendar | ✅ | ✅ | ❌ | ❌ | 🟡 |
 | Delegated calendars | ✅ | ✅ | ❌ | ❌ | 🟡 |
 
-✅ is tested, 🟡 is expected to work but not tested, ❌ is not available. [ADR-0001](docs/decisions/0001-supported-servers-apps-and-features.md) lists the supported servers and apps. Not supported: signing in with OAuth, and publishing a calendar under a public link.
+✅ is tested, 🟡 is expected to work but not tested, ❌ is not available. Signing in with OAuth and publishing a calendar under a public link are not supported.
 
 ## Roadmap to Home Assistant Core
 
 The goal is to bring these features into the built-in CalDAV integration of Home Assistant. Each step is a small pull request that waits for a review by the Home Assistant team. Until then CalDAV Complete gets fixes and new features as usual. The [roadmap](https://ivenos.de/blog/2026/full-caldav-support) shows what is already in Home Assistant and what each step waits for.
 
-## Contributing
+## Documentation
 
-[CONTRIBUTING.md](CONTRIBUTING.md) explains how to contribute and how the project is maintained.
+- [Configuration](docs/configuration.md): certificates, options per calendar, and renaming calendars
+- [Automations](docs/automations.md): the data of reminders and the attributes of calendars
+- [Actions](docs/actions.md): every action, and the rules for to-dos, series and invitations
+- [Supported servers and apps](docs/architecture/supported-servers-apps-and-features.md): what is supported and why
+- [Architecture](docs/architecture/README.md): how CalDAV Complete works, its goals and its decisions
+- [Contributing](CONTRIBUTING.md): how to contribute and how the project is maintained
 
 ## License
 

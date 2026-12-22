@@ -7,7 +7,7 @@ body:
       value: |
         Debug logging can be turned on in the menu of CalDAV Complete under Settings > Devices & services.
 
-        Check anything an AI tool wrote against your own setup before you post it.
+        If an AI tool wrote any of this, check it against your own setup before you post it.
 
   - type: textarea
     id: description

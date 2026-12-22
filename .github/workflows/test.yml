@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      revision:
+        description: The tag or commit to test. If empty, the commit of this run
+        required: false
+        type: string
   workflow_dispatch:
   schedule:
     - cron: "0 5 * * *"
@@ -19,7 +24,8 @@ concurrency:
 
 env:
   PYTHON_VERSION: "3.14"
-  # Home Assistant 2026.3.1; no harness pins the 2026.3.0 hacs.json sets, and pytest-homeassistant starts at 2026.11.
+  # No harness pins the 2026.3.0 hacs.json sets, and pytest-homeassistant starts at 2026.11.
+  OLDEST_HOMEASSISTANT: "2026.3.1"
   OLDEST_HARNESS: "0.13.317"
 
 jobs:
@@ -30,6 +36,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ inputs.revision }}
       # Upstream publishes no tags; @master is the documented usage.
       - uses: home-assistant/actions/hassfest@master
 
@@ -48,6 +55,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ inputs.revision }}
 
       # No moving major tag upstream.
       - uses: astral-sh/ruff-action@v4.1.0
@@ -70,10 +78,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ inputs.revision }}
 
       - name: Pin the oldest supported Home Assistant and the minimum requirements
         if: matrix.homeassistant == 'oldest'
         run: |
+          echo "HOMEASSISTANT=$OLDEST_HOMEASSISTANT" >> "$GITHUB_ENV"
           sed -i "s/^pytest-homeassistant==.*/pytest-homeassistant-custom-component==$OLDEST_HARNESS/" requirements_test.txt
           sed -i 's/\bpytest_homeassistant\b/pytest_homeassistant_custom_component/' tests/*.py
           jq -r '.requirements[]' custom_components/ha_caldav/manifest.json | while read -r minimum; do
@@ -87,7 +97,10 @@ jobs:
           cache-dependency-path: requirements_test.txt
 
       - name: Install test dependencies
-        run: pip install -r requirements_test.txt
+        run: |
+          version=${HOMEASSISTANT:-$(sed -n 's/^pytest-homeassistant==//p' requirements_test.txt)}
+          pip install -r requirements_test.txt \
+            -c "https://raw.githubusercontent.com/home-assistant/core/$version/homeassistant/package_constraints.txt"
 
       - name: Check that this is the oldest Home Assistant hacs.json allows
         if: matrix.homeassistant == 'oldest'

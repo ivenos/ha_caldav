@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] (1.7.0)
+## [Unreleased]
+
+## [1.7.0] - 2026-12-23
 
 ### Security
 
@@ -38,7 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `search_events` finds a text in upper or lower case and a UID in full, as the to-do and journal searches do, and within a start and end returns only the occurrences that contain the text.
 - A calendar renamed in Home Assistant while its account wasn't loaded is renamed on the server once the account loads.
 - A calendar view kept to open faster takes far less memory, and one with many events opens faster the second time too.
-- Calendars that can't report what changed, such as Deck boards in Nextcloud, no longer cause an error in the server log on every poll (#97).
+- Calendars that can't report what changed, such as Deck boards in Nextcloud, no longer cause an error in the server log on every poll ([#97]).
 - Moving a repeating event in the Home Assistant dialog keeps the parts of its rule the dialog can't show, such as every weekday, its weekdays in another time zone, and its deleted and changed dates.
 - Moving a monthly series in the Home Assistant dialog is refused where it would change the rule: to a day the rule doesn't give, to another week for a weekday such as the second Tuesday from Nextcloud Calendar, or by some days when it repeats on several days of the month, such as the 7th and the 21st.
 - Renaming a series from an occurrence another length or an all-day time was given to no longer passes that on to the rest, and a new length reaches an occurrence that was moved.
@@ -89,13 +91,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- A calendar view opens faster when the events in it have not changed since it was last shown (#76).
+- A calendar view opens faster when the events in it have not changed since it was last shown ([#76]).
 
 ## [1.6.1] - 2026-11-15
 
 ### Fixed
 
-- An account could get stuck setting up when the server kept sending an answer without ever finishing it (#70).
+- An account could get stuck setting up when the server kept sending an answer without ever finishing it ([#70]).
 
 ## [1.6.0] - 2026-11-13
 
@@ -200,13 +202,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Listing invitations on Radicale gave nothing instead of a clear message.
-- Changing or deleting an event took minutes on a large iCloud calendar (#31).
+- Changing or deleting an event took minutes on a large iCloud calendar ([#31]).
 
 ## [1.5.0] - 2026-10-08
 
 ### Changed
 
-- Completing, reopening or deleting a to-do does the same to its subtasks, as in Nextcloud Tasks (#24).
+- Completing, reopening or deleting a to-do does the same to its subtasks, as in Nextcloud Tasks ([#24]).
 - A recurring event can be switched between all-day and timed.
 - A series can be split at a date that was added to it by hand.
 - Series with "this and all later" exceptions from Apple Calendar or Outlook can be edited.
@@ -215,13 +217,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- iCloud calendars with events were unavailable on Home Assistant 2026.10 (#27).
+- iCloud calendars with events were unavailable on Home Assistant 2026.10 ([#27]).
 - A time with a UTC offset was stored with a time zone no other app understands.
 
 ### Added
 
-- Subtasks for to-dos, and more fields such as start, priority, progress, categories and reminders (#24).
-- Search the to-dos of a list with all their details (#24).
+- Subtasks for to-dos, and more fields such as start, priority, progress, categories and reminders ([#24]).
+- Search the to-dos of a list with all their details ([#24]).
 - Move or copy a to-do with its subtasks to another list.
 - Import, export and the calendar color also work on a list without events.
 - A reminder that comes due fires the event `ha_caldav_reminder`.
@@ -240,7 +242,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Editing and deleting failed with "This item changed on the server" behind a proxy that compresses responses, such as Caddy or Apache (#21).
+- Editing and deleting failed with "This item changed on the server" behind a proxy that compresses responses, such as Caddy or Apache ([#21]).
 - `update_event` and `delete_event` failed after another app had changed the event.
 
 ## [1.4.1] - 2026-10-01
@@ -268,7 +270,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Breaking:** Renaming a calendar or to-do list in Home Assistant renames it on the server, for every other app too.
-- Calendars and to-do lists are named after the calendar alone, without the account in front, so Assist finds them by that name (#14).
+- Calendars and to-do lists are named after the calendar alone, without the account in front, so Assist finds them by that name ([#14]).
 - A write is refused when the item changed on the server in the meantime, and a new item never overwrites an existing one.
 - Reading a calendar takes one request instead of two.
 - A recurrence rule that repeats more often than hourly is refused.
@@ -359,7 +361,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- A request timeout option, 30 seconds by default and up to 120 (#2).
+- A request timeout option, 30 seconds by default and up to 120 ([#2]).
 - The certificate paths sit in a collapsed "Certificates" section during setup.
 - A new account is named `username@host`, so two accounts with the same username can be told apart.
 - `search_events` returns the extra event details such as attendees, alarms and categories.
@@ -446,7 +448,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Options for calendar selection, poll interval, days ahead, all-day events and read-only.
 - English and German translations.
 
-[Unreleased]: https://github.com/ivenos/ha_caldav/compare/v1.6.2...HEAD
+[Unreleased]: https://github.com/ivenos/ha_caldav/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/ivenos/ha_caldav/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/ivenos/ha_caldav/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/ivenos/ha_caldav/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/ivenos/ha_caldav/compare/v1.5.1...v1.6.0
@@ -461,3 +464,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 [1.1.0]: https://github.com/ivenos/ha_caldav/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/ivenos/ha_caldav/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/ivenos/ha_caldav/releases/tag/v0.1.0
+[#97]: https://github.com/ivenos/ha_caldav/issues/97
+[#76]: https://github.com/ivenos/ha_caldav/issues/76
+[#70]: https://github.com/ivenos/ha_caldav/issues/70
+[#31]: https://github.com/ivenos/ha_caldav/issues/31
+[#27]: https://github.com/ivenos/ha_caldav/issues/27
+[#24]: https://github.com/ivenos/ha_caldav/issues/24
+[#21]: https://github.com/ivenos/ha_caldav/issues/21
+[#14]: https://github.com/ivenos/ha_caldav/issues/14
+[#2]: https://github.com/ivenos/ha_caldav/issues/2

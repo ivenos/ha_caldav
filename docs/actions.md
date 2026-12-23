@@ -20,8 +20,18 @@ Called as `ha_caldav.<action>` on a calendar or to-do list, `create_calendar` an
 
 ## To-dos
 
-Completing, canceling or deleting a to-do does the same to its subtasks, and reopening one reopens the to-dos above it. A subtask without a position of its own is listed right under its parent. When another app changed only the current occurrence of a recurring to-do, the list shows that occurrence, and an edit in [Home Assistant](https://www.home-assistant.io/) changes it. When it deleted that occurrence, the list shows the next one. A recurring to-do with extra dates (RDATE) or an exclusion rule (EXRULE) from another app can't be completed or get another start or due date.
+Completing, canceling or deleting a to-do does the same to its subtasks, and reopening one reopens the to-dos above it. Deleting a completed to-do leaves its open subtasks. A subtask without a position of its own is listed right under its parent. When another app changed only the current occurrence of a recurring to-do, the list shows that occurrence, and an edit in [Home Assistant](https://www.home-assistant.io/) changes it. When it deleted or completed that occurrence, the list shows the next one. A recurring to-do with extra dates (RDATE) or an exclusion rule (EXRULE) from another app can't be completed or get another start or due date.
 
 ## Series and invitations
 
-Changing only the alarms of an event or to-do, or the order of a to-do list, sends nothing to the attendees, and neither does copying a to-do to another list. Changing the time of an event you organize, or how it repeats, asks the attendees to answer again. An event with attendees can be moved to another calendar of the same account but not copied. An invitation from someone else can be changed or deleted for the whole series or one occurrence, but not from a later occurrence on. The same goes for changing only the alarms of a series with attendees. A series with extra dates (RDATE) or a change for all later dates (RANGE=THISANDFUTURE) from another app can only be changed or deleted as a whole. It can't be moved or given another rule. A series with an exclusion rule (EXRULE) from another app can't be changed from a later date on, moved or given another rule.
+Attendees:
+
+- Changing the time of an event you organize, or how it repeats, asks the attendees to answer again.
+- Changing only the alarms of an event or to-do, or the order of a to-do list, sends nothing to the attendees, and neither does copying a to-do to another list.
+- An event with attendees can be moved to another calendar of the same account but not copied.
+- An invitation from someone else can be changed or deleted for the whole series or one occurrence, but not from a later occurrence on. The same goes for changing only the alarms of a series with attendees.
+
+A series from another app:
+
+- With extra dates (RDATE) or a change for all later dates (RANGE=THISANDFUTURE), it can only be changed or deleted as a whole. It can't be moved or given another rule.
+- With an exclusion rule (EXRULE), it can't be changed from a later date on, moved or given another rule.

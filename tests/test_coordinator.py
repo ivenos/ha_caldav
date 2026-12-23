@@ -29,6 +29,7 @@ from custom_components.ha_caldav.coordinator import (
     is_over,
     master_of,
     occurrences,
+    shown_occurrence,
     sort_key,
     to_event,
     to_local,
@@ -493,29 +494,6 @@ def test_an_all_day_event_whose_exclusive_end_is_today_counts_as_over() -> None:
     assert is_over(vevent(body))
 
 
-def test_a_uid_cache_is_bounded() -> None:
-    from custom_components.ha_caldav.coordinator import _CACHE_LIMIT, _bounded
-
-    cache = {f"uid-{n}": f'"e{n}"' for n in range(_CACHE_LIMIT + 10)}
-
-    trimmed = _bounded(cache)
-
-    assert len(trimmed) == _CACHE_LIMIT
-    assert "uid-0" in trimmed
-    assert f"uid-{_CACHE_LIMIT + 9}" not in trimmed
-
-
-def test_a_freshly_read_window_survives_a_cache_at_its_limit() -> None:
-    from custom_components.ha_caldav.coordinator import _CACHE_LIMIT, _bounded
-
-    old = {f"old-{n}": f'"o{n}"' for n in range(_CACHE_LIMIT)}
-    window = {f"new-{n}": f'"n{n}"' for n in range(10)}
-
-    trimmed = _bounded(window | old)
-
-    assert all(uid in trimmed for uid in window)
-
-
 def test_the_rule_is_read_off_the_master_not_whichever_component_came_first() -> None:
     """RFC 5545 leaves the order open, and a detached instance carries no rule."""
     from custom_components.ha_caldav.coordinator import master_of
@@ -855,6 +833,86 @@ async def test_a_view_parses_only_the_object_that_changed(hass: HomeAssistant) -
     assert parsed.call_count == 1
 
 
+async def test_a_poll_parses_only_the_object_that_changed(hass: HomeAssistant) -> None:
+    start = dt_util.start_of_local_day() + timedelta(days=1, hours=9)
+    lines = (
+        f"DTSTART:{start:%Y%m%dT%H%M%S}\nDTEND:{start:%Y%m%dT%H%M%S}\n"
+        "BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:x\nTRIGGER:-PT15M\nEND:VALARM"
+    )
+    objects = [
+        (_object("a", "Dentist", lines), '"1"'),
+        (_object("b", "Lunch", lines), '"2"'),
+    ]
+    coordinator = _serving(hass, objects)
+    await coordinator.async_refresh()
+    objects[1] = (_object("b", "Dinner", lines), '"3"')
+    coordinator.calendar.objects_by_sync_token.return_value.sync_token = "changed"
+
+    with patch(
+        "custom_components.ha_caldav.coordinator.occurrences", wraps=occurrences
+    ) as parsed:
+        await coordinator.async_refresh()
+
+    assert parsed.call_count == 1
+    assert coordinator.etags == {"a": '"1"', "b": '"3"'}
+    assert [each.data["summary"] for each in coordinator.reminders["events"]] == [
+        "Dentist",
+        "Dinner",
+    ]
+
+
+async def test_a_poll_parses_only_the_to_do_that_changed(hass: HomeAssistant) -> None:
+    def item(uid: str, summary: str, etag: str) -> caldav.Event:
+        return stored(
+            "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//test//test//EN\nBEGIN:VTODO\n"
+            f"UID:{uid}\nDTSTAMP:20260101T000000Z\nSUMMARY:{summary}\nEND:VTODO\n"
+            "END:VCALENDAR\n",
+            etag,
+        )
+
+    objects = [("a", "Milk", '"1"'), ("b", "Bread", '"2"')]
+    coordinator = _polled(hass, minutes=15)
+    coordinator.calendar.search.side_effect = lambda **kw: (
+        [item(*each) for each in objects] if kw.get("todo") else []
+    )
+    await coordinator.async_refresh()
+    objects[1] = ("b", "Butter", '"3"')
+    coordinator.calendar.objects_by_sync_token.return_value.sync_token = "changed"
+
+    with patch(
+        "custom_components.ha_caldav.coordinator.shown_occurrence",
+        wraps=shown_occurrence,
+    ) as parsed:
+        await coordinator.async_refresh()
+
+    assert parsed.call_count == 1
+    assert [each.summary for each in coordinator.data.todos] == ["Milk", "Butter"]
+    assert len(coordinator._todos) == 2
+    assert coordinator.todo_etags == {"a": '"1"', "b": '"3"'}
+
+
+async def test_a_whole_day_to_do_reminds_by_the_new_zone_once_it_changes(
+    hass: HomeAssistant,
+) -> None:
+    data = (
+        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//test//test//EN\nBEGIN:VTODO\n"
+        "UID:a\nDTSTAMP:20260101T000000Z\nSUMMARY:Rent\nDUE;VALUE=DATE:20260710\n"
+        "BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:x\nTRIGGER;RELATED=END:PT0S\n"
+        "END:VALARM\nEND:VTODO\nEND:VCALENDAR\n"
+    )
+    coordinator = _polled(hass, minutes=15)
+    coordinator.calendar.search.side_effect = lambda **kw: (
+        [stored(data, '"1"')] if kw.get("todo") else []
+    )
+    moments = []
+    for zone in ("Europe/Berlin", "Pacific/Auckland"):
+        await hass.config.async_set_time_zone(zone)
+        await coordinator.async_refresh()
+        moments.append(coordinator.reminders["todos"][0].at)
+
+    assert moments[0] - moments[1] == timedelta(hours=10)
+
+
 async def test_an_object_put_back_under_the_etag_it_had_before_is_read_again(
     hass: HomeAssistant,
 ) -> None:
@@ -946,7 +1004,7 @@ async def test_the_poll_reads_the_alarms_of_an_object_a_view_has_parsed(
     ]
 
 
-async def test_a_view_keeps_what_its_last_read_saw_and_nothing_of_an_empty_one(
+async def test_a_view_forgets_an_object_its_last_read_did_not_see(
     hass: HomeAssistant,
 ) -> None:
     objects = [(_object("a", "Dentist"), '"1"'), (_object("b", "Lunch"), '"2"')]
@@ -955,31 +1013,25 @@ async def test_a_view_keeps_what_its_last_read_saw_and_nothing_of_an_empty_one(
     del objects[1]
 
     await _viewed(coordinator)
-    kept = [list(seen) for _, seen in coordinator._views.values()]
-    del objects[0]
-    await _viewed(coordinator)
-    await _viewed(coordinator, days=3)
 
-    assert kept == [[_object("a", "Dentist")]]
-    assert coordinator._views == {}
+    [kept] = coordinator._views.values()
+    assert [event.summary for read in kept.values() for event in read.events] == [
+        "Dentist"
+    ]
 
 
-async def test_the_views_read_longest_ago_make_room_past_the_limit(
-    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+async def test_the_poll_of_a_new_day_drops_the_window_of_the_day_before(
+    hass: HomeAssistant, freezer
 ) -> None:
-    from custom_components.ha_caldav import coordinator as module
-
     coordinator = _serving(hass, [(_object("a", "Dentist"), '"1"')])
-    await _viewed(coordinator, days=3)
-    one = module._held(next(iter(coordinator._views.values()))[1])
-    monkeypatch.setattr(module, "_VIEW_LIMIT", 2 * one)
+    await _viewed(coordinator)
+    await coordinator.async_refresh()
 
-    await _viewed(coordinator, days=4)
-    await _viewed(coordinator, days=3)
-    await _viewed(coordinator, days=5)
+    freezer.tick(timedelta(days=1))
+    await coordinator.async_refresh()
 
-    ends = [view[1] for view in coordinator._views]
-    assert ends == [(WEEK + timedelta(days=days)).isoformat() for days in (3, 5)]
+    today = dt_util.start_of_local_day().isoformat()
+    assert [view[0] for view in coordinator._views] == [WEEK.isoformat(), today]
 
 
 async def test_a_window_that_keeps_moving_leaves_only_its_latest_views_behind(
@@ -991,75 +1043,10 @@ async def test_a_window_that_keeps_moving_leaves_only_its_latest_views_behind(
 
     for minutes in range(_VIEWS + 5):
         await _viewed(coordinator, WEEK + timedelta(minutes=minutes))
+        await _viewed(coordinator)
 
     starts = [view[0] for view in coordinator._views]
     assert starts == [
         (WEEK + timedelta(minutes=minutes)).isoformat()
-        for minutes in range(5, _VIEWS + 5)
+        for minutes in [*range(6, _VIEWS + 5), 0]
     ]
-
-
-async def test_a_view_larger_than_the_limit_is_not_kept(
-    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from custom_components.ha_caldav import coordinator as module
-
-    daily = "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\nRRULE:FREQ=DAILY"
-    coordinator = _serving(hass, [(_object("a", "Standup", daily), '"1"')])
-    monkeypatch.setattr(module, "_VIEW_LIMIT", 3 * module._OCCURRENCE)
-
-    shown = await _viewed(coordinator)
-
-    assert len(shown) == 7
-    assert coordinator._views == {}
-
-
-async def test_a_view_read_after_every_poll_stays_while_one_left_unread_goes(
-    hass: HomeAssistant, freezer
-) -> None:
-    freezer.move_to(WEEK + timedelta(hours=12))
-    coordinator = _serving(hass, [(_object("a", "Dentist"), '"1"')])
-    await coordinator.async_refresh()
-    await _viewed(coordinator, days=3)
-
-    with patch(
-        "custom_components.ha_caldav.coordinator.occurrences", wraps=occurrences
-    ) as parsed:
-        for _ in range(2):
-            await _viewed(coordinator)
-            freezer.tick(timedelta(minutes=16))
-            await coordinator.async_refresh()
-
-    ends = [view[1] for view in coordinator._views]
-    assert ends == [(WEEK + timedelta(days=7)).isoformat()]
-    assert parsed.call_count == 1
-
-
-async def test_keeping_a_view_drops_one_left_unread_for_two_poll_intervals(
-    hass: HomeAssistant, freezer
-) -> None:
-    coordinator = _serving(hass, [(_object("a", "Dentist"), '"1"')])
-    await _viewed(coordinator, days=3)
-    freezer.tick(timedelta(minutes=31))
-
-    await _viewed(coordinator)
-
-    ends = [view[1] for view in coordinator._views]
-    assert ends == [(WEEK + timedelta(days=7)).isoformat()]
-
-
-async def test_an_hourly_poll_drops_a_view_only_after_two_intervals_unread(
-    hass: HomeAssistant, freezer
-) -> None:
-    freezer.move_to(WEEK + timedelta(hours=12))
-    coordinator = _serving(hass, [(_object("a", "Dentist"), '"1"')], minutes=60)
-    await coordinator.async_refresh()
-    await _viewed(coordinator)
-    held = []
-
-    for _ in range(2):
-        freezer.tick(timedelta(minutes=61))
-        await coordinator.async_refresh()
-        held.append(len(coordinator._views))
-
-    assert held == [1, 0]

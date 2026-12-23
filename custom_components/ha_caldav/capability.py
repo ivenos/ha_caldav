@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from functools import cache, partial
 import logging
 from typing import Any, ClassVar, NamedTuple
@@ -89,18 +89,14 @@ UNKNOWN = Capability(frozenset({COMPONENT_EVENT, COMPONENT_TODO}), writable=True
 class Delegation:
     """An account this one acts for, by its calendars and its addresses.
 
-    Copies map the key of each calendar the listing leaves out to the one it
-    lists in its place, for a calendar the account reaches more than once:
-    through its own home as a share, or through several accounts it acts
-    for. Own holds the keys of the account's own calendars it shared into
-    this home, which the listing leaves out too. Listed is False when the
-    home could not be listed.
+    Own holds the keys of the account's own calendars it shared into this
+    home, which the listing leaves out. Listed is False when the home could
+    not be listed.
     """
 
     home: Any
     addresses: list[str]
     owner: str
-    copies: Mapping[str, str] = field(default_factory=dict)
     own: frozenset[str] = frozenset()
     listed: bool = True
 
@@ -156,27 +152,18 @@ def account_calendars(
 ) -> tuple[list[caldav.Calendar], list[Delegation] | None]:
     """Return the calendars of the account and of those it is a delegate of.
 
-    A delegated calendar is named with its owner, as it may share its name
-    with one of the account's own. A calendar reached more than once, in the
-    account's own home as a share, or through several accounts it acts for,
-    is listed once, and an own calendar shared with the delegator is not
-    listed again. The delegations are None when the server could not tell
-    them.
+    A delegated calendar is named with its owner unless its name holds it, as
+    it may share its name with one of the account's own. An own calendar shared
+    with the delegator is not listed again. The delegations are None when the
+    server could not tell them.
     """
     principal = client.principal()
     # caldav moves the client to the host of the home on reading it, as on iCloud.
     principal.calendar_home_set  # noqa: B018
-    own = list(principal.calendars())
-    calendars = list(own)
+    calendars = list(principal.calendars())
     delegations = fetch_delegations(client, principal)
     seen = {calendar_key(calendar.url) for calendar in calendars}
-    own_names = {_name(calendar.url): calendar_key(calendar.url) for calendar in own}
     owners = cache(partial(_owners, principal.calendar_home_set))
-    links: list[tuple[str, str]] = []
-    places: dict[str, int | None] = {}
-    held: dict[str, _Holder] = {}
-    kinds: dict[tuple[str, ...], set[str]] = {}
-    instances: set[str] = set()
     for index, delegation in enumerate(delegations or []):
         try:
             delegated = delegation.home.calendars()
@@ -186,159 +173,40 @@ def account_calendars(
             )
             delegations[index] = replace(delegation, listed=False)
             continue
-        theirs = _owners(delegation.home) if delegated else {}
-        held.update(theirs)
-        for copy, original in {
-            **_copies(own_names, delegation, delegated, theirs, owners),
-            **_shared_with_us(theirs, owners),
-        }.items():
-            links.append((copy, original))
-            places[copy] = None
-            places.setdefault(original, index)
-        mine = _shared_back(theirs, principal, owners)
+        mine = _shared_back(delegation.home, principal, owners) if delegated else set()
         if mine:
             delegations[index] = replace(delegation, own=frozenset(mine))
         for calendar in delegated:
-            key = calendar_key(calendar.url)
-            places.setdefault(key, index)
-            if key not in mine and (kind := _kind(key, theirs, delegation.owner)):
-                kinds.setdefault(kind, set()).add(key)
-            if (holder := theirs.get(key)) and (
-                holder.shared_in or holder.owner not in (None, delegation.owner)
-            ):
-                instances.add(key)
-            if key not in seen and key not in mine:
+            if (key := calendar_key(calendar.url)) not in seen and key not in mine:
                 seen.add(key)
+                name = display_name(calendar)
+                if delegation.owner.lower() not in name.lower():
+                    name = f"{name} ({delegation.owner})"
                 calendars.append(
                     caldav.Calendar(
                         client=client,
                         url=calendar.url,
                         parent=calendar.parent,
-                        name=delegated_name(calendar, delegation.owner),
+                        name=name,
                     )
                 )
-    links += [
-        (key, min(keys)) for keys in kinds.values() if len(keys) > 1 for key in keys
-    ]
-    if delegations and links:
-        if None in places.values():
-            held.update(owners())
-        for index, copies in _kept(links, places, held, instances).items():
-            delegations[index] = replace(delegations[index], copies=copies)
-    hidden = {key for delegation in delegations or [] for key in delegation.copies}
-    return [
-        calendar for calendar in calendars if calendar_key(calendar.url) not in hidden
-    ], delegations
-
-
-def delegated_name(calendar: Any, owner: str) -> str:
-    """Return the name a calendar goes by as delegated, with its owner."""
-    return f"{display_name(calendar)} ({owner})"
-
-
-def _copies(
-    own: dict[str, str],
-    delegation: Delegation,
-    delegated: list[Any],
-    theirs: dict[str, _Holder],
-    owners: Callable[[], dict[str, _Holder]],
-) -> dict[str, str]:
-    """Return own calendar key -> delegated calendar key, for copies by name.
-
-    Nextcloud keeps a calendar shared with the account in its own home as
-    <name>_shared_by_<owner>, and one a third account shared with both under
-    that name in each home. Each copy names the account it copies from as the
-    owner.
-    """
-    found = {}
-    for calendar in delegated:
-        name, key = _name(calendar.url), calendar_key(calendar.url)
-        named = {f"{name}_shared_by_{delegation.owner}": delegation.owner}
-        holder = theirs.get(key)
-        if holder and holder.owner and name.endswith(f"_shared_by_{holder.owner}"):
-            named[name] = holder.owner
-        for copy, owner in named.items():
-            if (
-                (mine := own.get(copy)) is not None
-                and (ours := owners().get(mine)) is not None
-                and ours.owner == owner
-            ):
-                found[mine] = key
-    return found
-
-
-def _kind(key: str, holders: dict[str, _Holder], account: str) -> tuple[str, ...]:
-    """Return what a delegated calendar is the same as, empty if unknown.
-
-    sabre/dav names the resource every instance of a calendar shares.
-    Nextcloud names an instance <name>_shared_by_<owner>, after the original.
-    """
-    if (holder := holders.get(key)) is None:
-        return ()
-    if holder.resource:
-        return (holder.resource,)
-    name = _name(key)
-    if holder.owner and name.endswith(suffix := f"_shared_by_{holder.owner}"):
-        return (holder.owner, name.removesuffix(suffix))
-    return (account, name) if holder.owner == account else ()
-
-
-def _kept(
-    links: list[tuple[str, str]],
-    places: dict[str, int | None],
-    held: dict[str, _Holder],
-    instances: set[str],
-) -> dict[int, dict[str, str]]:
-    """Return delegation index -> key left out -> key listed in its place.
-
-    Linked keys show the same calendar. The one listed is one the account can
-    write through, a delegated one before its own copy, a delegator's original
-    before an instance shared with a delegator, and the first by key among
-    equals, so a poll does not flip it.
-    """
-    root: dict[str, str] = {}
-
-    def find(key: str) -> str:
-        while (up := root.get(key, key)) != key:
-            key = up
-        return key
-
-    for one, other in links:
-        root[find(one)] = find(other)
-    groups: dict[str, set[str]] = {}
-    for key in {key for link in links for key in link}:
-        groups.setdefault(find(key), set()).add(key)
-
-    def rank(key: str) -> tuple[bool, bool, bool, str]:
-        holder = held.get(key)
-        writable = holder is None or holder.writable
-        return not writable, places[key] is None, key in instances, key
-
-    copies: dict[int, dict[str, str]] = {}
-    for keys in groups.values():
-        if len(keys) < 2:
-            continue
-        kept = min(keys, key=rank)
-        index = min(place for key in keys if (place := places[key]) is not None)
-        copies.setdefault(index, {}).update({key: kept for key in keys if key != kept})
-    return copies
+    return calendars, delegations
 
 
 class _Holder(NamedTuple):
     owner: str | None
     resource: str | None
     shared_in: bool
-    writable: bool
 
 
 def _owners(home: Any) -> dict[str, _Holder]:
-    """Return calendar key -> owner, shared resource and access, for a home.
+    """Return calendar key -> who owns it and the resource it shares, for a home.
 
     Shared in means another account shared it with this one.
     """
     try:
         response = home.get_properties(
-            [dav.Owner(), ShareResourceUri(), ShareAccess(), CurrentUserPrivilegeSet()],
+            [dav.Owner(), ShareResourceUri(), ShareAccess()],
             depth=1,
             parse_response_xml=False,
         )
@@ -353,7 +221,6 @@ def _owners(home: Any) -> dict[str, _Holder]:
             _name(owner) if owner else None,
             href_in(props.get(ShareResourceUri.tag)),
             shared_in(props.get(ShareAccess.tag)),
-            _writable(props.get(CurrentUserPrivilegeSet.tag)),
         )
     return holders
 
@@ -371,34 +238,15 @@ def href_in(holder: Any) -> str | None:
     return None if holder is None else holder.findtext(dav.Href.tag) or None
 
 
-def _shared_with_us(
-    theirs: dict[str, _Holder], owners: Callable[[], dict[str, _Holder]]
-) -> dict[str, str]:
-    """Return own calendar key -> delegated calendar key, by sabre/dav's resource.
-
-    sabre/dav keeps a calendar shared with an account in that account's home,
-    owned by it and naming the resource of the calendar shared, which is the
-    delegator's own or one shared with the delegator too.
-    """
-    resources = {item.resource: key for key, item in theirs.items() if item.resource}
-    if not resources:
-        return {}
-    return {
-        key: resources[item.resource]
-        for key, item in owners().items()
-        if item.shared_in and item.resource in resources
-    }
-
-
 def _shared_back(
-    theirs: dict[str, _Holder], principal: Any, owners: Callable[[], dict[str, _Holder]]
+    home: Any, principal: Any, owners: Callable[[], dict[str, _Holder]]
 ) -> set[str]:
     """Return the keys in a delegator's home of calendars the account owns.
 
     Nextcloud names the account as their owner, sabre/dav names the resource
     of one of the account's own calendars.
     """
-    if not theirs:
+    if not (theirs := _owners(home)):
         return set()
     login = _name(principal.url)
     shared: set[str] = set()

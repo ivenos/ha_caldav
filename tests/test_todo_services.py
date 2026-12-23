@@ -11,7 +11,11 @@ import vobject
 import voluptuous as vol
 
 from custom_components.ha_caldav.capability import Capability
-from custom_components.ha_caldav.const import CONF_READ_ONLY, DOMAIN
+from custom_components.ha_caldav.const import (
+    CONF_CALENDAR_OPTIONS,
+    CONF_READ_ONLY,
+    DOMAIN,
+)
 from custom_components.ha_caldav.coordinator import master_of, shown_occurrence, to_todo
 
 ENTRY_DATA = {
@@ -589,21 +593,31 @@ async def test_a_move_to_anything_but_another_list_of_ours_is_refused(
     move.assert_not_called()
 
 
-async def test_a_read_only_list_refuses_every_write_action(hass: HomeAssistant) -> None:
-    await _setup(
-        hass, [_groceries(), _todo_list("Work")], options={CONF_READ_ONLY: True}
-    )
-
-    for service, data in (
+@pytest.mark.parametrize(
+    ("service", "data"),
+    [
         ("create_todo", {"item": "x"}),
         ("update_todo", {"item": "g1", "priority": 1}),
         ("move_todo", {"item": "g1", "target_entity_id": "todo.work"}),
-    ):
-        with pytest.raises(ServiceValidationError) as refusal:
-            await hass.services.async_call(
-                DOMAIN, service, {"entity_id": "todo.personal", **data}, blocking=True
-            )
-        assert refusal.value.translation_key == "read_only", service
+    ],
+)
+async def test_a_read_only_list_refuses_every_write_action(
+    hass: HomeAssistant, service: str, data: dict[str, str]
+) -> None:
+    await _setup(
+        hass,
+        [_groceries(), _todo_list("Work")],
+        options={
+            CONF_CALENDAR_OPTIONS: {"/remote.php/dav/Personal": {CONF_READ_ONLY: True}}
+        },
+    )
+
+    with pytest.raises(ServiceValidationError) as refusal:
+        await hass.services.async_call(
+            DOMAIN, service, {"entity_id": "todo.personal", **data}, blocking=True
+        )
+
+    assert refusal.value.translation_key == "read_only"
 
 
 async def test_a_list_that_holds_no_events_is_exported_through_its_todo_entity(

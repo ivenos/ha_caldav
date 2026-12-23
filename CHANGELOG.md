@@ -4,11 +4,10 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased] (1.7.0)
 
 ### Security
 
-- On Baikal, sharing a calendar again by an email address no longer changes the share of another account whose address only looks like it.
 - On Baikal, sharing with a user name or email address that contains `?` or `#` is refused instead of sharing with the account named by the part before it.
 
 ### Removed
@@ -22,75 +21,64 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- An event with attendees, including an invitation from someone else, can no longer be copied and can only be moved to another calendar of the same account.
-- An invitation from someone else can be changed or deleted for the whole series or one occurrence, but no longer from a later occurrence on.
+- **Breaking:** An event with attendees, including an invitation from someone else, can no longer be copied and can only be moved to another calendar of the same account.
+- **Breaking:** An invitation from someone else can be changed or deleted for the whole series or one occurrence, but no longer from a later occurrence on.
 - Changing only the reminders of a series with attendees from a later occurrence on is refused, as the attendees would later get those occurrences twice.
+- Changing or deleting a repeating event from a later date onwards is refused when another app deleted that date in the meantime, instead of splitting the series there.
 - The setup and options dialogs say CalDAV Complete, so they're told apart from the built-in CalDAV integration.
 - The account options list the calendars by name, as the list of calendars with their own settings does.
 - A calendar with repeating events that have reminders is read faster, as a series is only read as far ahead as its reminders can come due. While the server can't be reached, the reminders read before fire up to a day past the days ahead instead of up to 35 days.
 
 ### Fixed
 
-- A calendar you can reach more than once, such as one shared with you by someone who delegated their calendars to you, is listed once, keeps its entities when one of the ways to it is taken back, and its reminders fire once.
+- Reminders read before the server went down reach the reminder entity too, instead of only the `ha_caldav_reminder` event once the calendar is unavailable.
+- A long to-do list or a full calendar updates faster after a change, as only the events and to-dos that changed are processed again.
 - After the connection is changed to a server with other calendar paths, the account no longer keeps the selection and settings of calendars that are gone.
 - Sharing or unsharing a calendar someone else shared with you gives a clear message instead of a server error.
-- On Nextcloud, sharing a calendar again by email with the same access no longer says the account is unknown.
+- `search_events` finds a text in upper or lower case and a UID in full, as the to-do and journal searches do, and within a start and end returns only the occurrences that contain the text.
 - A calendar renamed in Home Assistant while its account wasn't loaded is renamed on the server once the account loads.
-- A calendar view kept to open faster is dropped once it goes unread for two poll intervals, instead of holding memory until the next reload.
+- A calendar view kept to open faster takes far less memory, and one with many events opens faster the second time too.
 - Calendars that can't report what changed, such as Deck boards in Nextcloud, no longer cause an error in the server log on every poll (#97).
-- Moving a repeating event in the Home Assistant dialog keeps the parts of its rule the dialog can't show, such as every weekday.
-- Moving a repeating event of another time zone in the Home Assistant dialog keeps its weekday.
-- Other apps no longer show the old description, map pin or coordinates after the description or location is changed in Home Assistant.
-- Changing an event in Home Assistant keeps the language and links other apps stored with a description or location that wasn't changed.
-- Changing the description of a journal entry no longer leaves the old formatted description of other apps behind.
+- Moving a repeating event in the Home Assistant dialog keeps the parts of its rule the dialog can't show, such as every weekday, its weekdays in another time zone, and its deleted and changed dates.
+- Moving a monthly series in the Home Assistant dialog is refused where it would change the rule: to a day the rule doesn't give, to another week for a weekday such as the second Tuesday from Nextcloud Calendar, or by some days when it repeats on several days of the month, such as the 7th and the 21st.
+- Renaming a series from an occurrence another length or an all-day time was given to no longer passes that on to the rest, and a new length reaches an occurrence that was moved.
+- Moving a series or making it all-day no longer moves an occurrence that was made all-day to the day before, and an edit from such an occurrence on keeps the days of the rest.
+- Making a series all-day, or renaming one without a time zone, in the Home Assistant dialog keeps its last day, and an occurrence that was moved earlier keeps its day. A series in another time zone keeps the days shown.
+- The last day picked for a repeating event with a time in the Home Assistant dialog is kept. The series could end a day early west of UTC, in another time zone or from an occurrence moved earlier, and move its end on by a day with a later edit east of UTC.
+- `update_event` with only an end, from a moved occurrence on, makes the events as long as from the start of that occurrence to the new end, instead of far too long.
+- Changing a description or location in Home Assistant drops the old formatted description, map pin and coordinates other apps stored with it, also in journal entries, and changing something else keeps them.
 - Changing the time of a repeating event in the Home Assistant dialog from an occurrence another app moved to another day keeps the series on its own weekday instead of moving it there, picking another day moves the series to the day picked, and neither shows that occurrence twice.
-- Moving a repeating event that another app set to several days of the month, such as the 7th and the 21st, by a day in the Home Assistant dialog is refused instead of dropping all but one of the days.
 - When the first date of a repeating event was canceled, changing or deleting it from the first date left applies to the whole series, so an invitation from someone else can be changed or deleted and renaming one you organize keeps the attendees' answers.
 - A repeating to-do with a day excluded by another app no longer skips an occurrence when ticked off, and can be renamed again.
+- Removing the completed to-dos of a list no longer deletes open subtasks, such as a repeating one that moved on when its parent was ticked off.
+- A due time changed in Nextcloud Tasks no longer shifts by the UTC offset when the to-do is changed in Home Assistant.
+- A repeating to-do that starts before it's due, as Tasks.org and Nextcloud Tasks write it, stays on its weekday or day of the month when ticked off, and keeps the time between start and due date across daylight saving time changes.
+- An occurrence of a repeating to-do is completed only once when it's ticked off twice at once, together with its parent, or on another device before Home Assistant reads the list again.
+- A repeating to-do with occurrences completed in Thunderbird shows the next one left.
+- Ticking off a repeating to-do moves a reminder at a fixed time, as Apple Reminders sets it, along.
+- To-dos without a position are listed where Nextcloud Tasks and Tasks.org show them, and the first drag no longer writes every to-do of the list.
 - Two changes to to-dos sent at the same time, such as ticking off a parent while renaming a subtask, no longer undo each other.
-- Ticking off a repeating to-do twice at once, in the list or by action, or together with its parent, no longer completes two occurrences.
 - `todo.update_item` with nothing to change no longer writes the to-do to the server.
-- Switching a repeating to-do between all-day and timed keeps the days excluded from it.
+- Switching a repeating to-do between all-day and timed keeps its excluded days, its last day and the occurrences another app changed.
 - A repeating to-do due far in the future that excludes its first occurrence no longer empties the whole list.
-- A to-do whose repeat or exclusion rule has an interval of 0 no longer stops the account from loading.
-- A repeat rule on a day its months don't have, such as February 30, no longer slows down every poll.
+- A to-do whose repeat or exclusion rule has an interval of 0 no longer stops the account from loading, and a repeat rule on a day its months don't have, such as February 30, no longer slows down every poll.
 - A series another app wrote in minutes, such as every 1440 minutes, now shows as long as it repeats at most hourly.
-- A calendar delegated to you keeps its entities when the server once fails to list the delegations at startup.
 - A to-do copy that fails part way is taken back without notifying the attendees.
-- `export_ics` with a `uid` that a template left empty exports the whole calendar.
-- `create_event` and `update_event` read a `time_zone` that a template left empty as left out, and find one with spaces around it.
-- `create_journal` and `update_journal` read an empty `status` as the event actions do instead of refusing it.
-- `delete_calendar` finds a calendar by a name with spaces around it.
-- On Baikal, a calendar can be shared again and unshared under the other name of an account, its user name or its email address, without a server error.
-- On Nextcloud, sharing or unsharing with a user given as a `mailto:` address no longer does nothing.
-- Sharing a calendar by email address, changing that share and taking it back work again on Nextcloud 35.0.4, which no longer takes the address in place of the account.
-- Sharing with an address that starts with `MAILTO:` in capitals works on Baikal and Nextcloud like one with `mailto:`.
+- A field that a template left empty is read as left out: `time_zone` in `create_event` and `update_event`, `status` in `create_journal` and `update_journal`, and `uid` in `export_ics`, which then exports the whole calendar. Spaces around a `time_zone` or the name in `delete_calendar` no longer matter.
+- On Baikal, `unshare_calendar` takes back a share with an account whose user name is an email address, an address that starts with `MAILTO:` in capitals works, and sharing again under the other name of an account, its user name or its email address, gives a clear message instead of a server error.
+- On Nextcloud, a calendar can be shared, shared again and taken back by email address, on 35.0.4 too and with `mailto:` in front, instead of saying that the account is unknown. An address that two accounts have is refused instead of sharing with one of them.
 - On Nextcloud, a share with a group is listed by the group's name, spaces included, and can be taken back by that name. When a user and a group carry the same name, taking back a share by that name is refused instead of removing the user's share.
-- A location, description or title another app wrote with a comma it didn't escape, such as `Main St 1, Berlin`, is shown in full and kept when the event is changed in Home Assistant.
-- A location, description or title that ends in a backslash is no longer shown and saved with `eof` added.
-- Switching a repeating event between all-day and timed from the first date left after canceled ones no longer moves the series later by one date for each canceled one.
-- A repeating event created or changed to repeat on days that leave out its start, such as weekly on Wednesday from a Monday, starts on the first of those days, so every app shows the same dates.
+- A repeating event or to-do created or changed to repeat on days that leave out its start or due date, such as weekly on Wednesday from a Monday, begins on the first of those days, so every app shows the same dates.
 - A new time for a repeating event that another app started on a day its rule doesn't repeat on, such as a Monday start of a series on Wednesdays, keeps the series on its days, in the Home Assistant dialog and by action, instead of moving it to Mondays or being refused.
 - Changing the time or day of a repeating to-do moves the days other apps excluded, the occurrences they changed and the end of the series with it, as it does for events.
-- A repeating to-do in a time zone such as America/New_York no longer shows an hour late in summer time after an excluded first date, and changing its title there no longer moves it by an hour.
-- A repeating to-do with a time whose end another app wrote as a date is shown and ticked off through that last day, and making a timed repeating to-do all-day keeps its last day.
+- A repeating to-do with a time whose end another app wrote as a date is shown and ticked off through that last day.
 - Unpacking the release zip by hand no longer leaves `manifest.json` readable only by the user who unpacked it.
-- A calendar you can reach a second way after the account loaded, such as one you share with someone who delegated their calendars to you, no longer makes every poll list all calendars again.
-- A calendar shared with you by someone who delegated their calendars to you goes back to the delegation once their calendars answer again, even after Home Assistant restarted more than once while they didn't.
-- A delegated calendar keeps its name, such as "Team (admin)", while Home Assistant reaches it through a share because the delegator's calendars don't answer.
-- Changing or deleting a repeating event from a canceled date before every date left, by action or from an outdated view, applies to the whole series instead of splitting it.
-- A repeating to-do keeps the occurrences another app changed when it's switched between all-day and timed.
-- Clearing or adding the start of a repeating to-do keeps the due date of an occurrence another app changed.
-- Clearing the start of a repeating to-do without a time zone keeps its excluded dates when its due date has a time zone.
-- Adding or clearing the start of a repeating to-do keeps the days it's due on, and is refused where its rule can't keep them.
-- Adding or clearing the start of a repeating to-do whose start and due date are in different time zones keeps its due times across daylight saving time changes.
-- Ticking off a repeating to-do whose start and due date are in different time zones keeps the time between them across daylight saving time changes.
+- A calendar you share with someone who delegated their calendars to you no longer makes every poll list all calendars again.
+- Adding or clearing the start of a repeating to-do keeps when it's due, across daylight saving time changes and for an occurrence another app changed too, and is refused where its rule can't keep it.
 - A to-do with an all-day start from another app can be given a due time in Home Assistant: the start moves to midnight that day, and becomes all-day again when the due loses its time.
-- A repeating to-do created or changed to repeat on days that leave out its due date, such as weekly on Wednesday from a Monday, is due on the first of those days, so every app shows the same dates.
-- A title, description or location with a backslash, such as a Windows path, or with a code such as `%2C` is shown and saved as written.
-- Changing an event or to-do in Home Assistant keeps the language and links of an unchanged description or location with a backslash in it.
-- Changing an event or to-do in Home Assistant keeps a link with a code such as `%2C` and no longer splits a category with a comma.
-- Changing an event or to-do in Home Assistant keeps the line breaks another app put in its title or location, which the edit dialog shows on one line.
+- A title, description or location with a backslash, a code such as `%2C` or a comma another app didn't escape, such as `Main St 1, Berlin`, is shown in full and saved as written.
+- Changing an event or to-do in Home Assistant keeps a link with a code such as `%2C`, a category with a comma, and the line breaks another app put in its title or location.
+- `set_calendar_color` called on a to-do list, or on a calendar and its to-do list together, also gives the calendar the new color in Home Assistant when it had one of its own there.
 
 ### Added
 

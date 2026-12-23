@@ -250,7 +250,7 @@ def test_the_calendar_editor_changes_a_series_from_one_of_its_occurrences(
             "summary": "Standup",
             "dtstart": "2027-10-04T09:00:00+02:00",
             "dtend": "2027-10-04T10:00:00+02:00",
-            "rrule": "FREQ=WEEKLY;UNTIL=20271101T080000",
+            "rrule": "FREQ=WEEKLY;UNTIL=20271101T090000",
         },
     )
     expected = [
@@ -290,7 +290,7 @@ def test_the_calendar_editor_changes_a_series_from_one_of_its_occurrences(
             "summary": "Standup",
             "dtstart": "2027-10-04T10:00:00+02:00",
             "dtend": "2027-10-04T11:00:00+02:00",
-            "rrule": "FREQ=WEEKLY;BYDAY=MO;UNTIL=20271101T090000",
+            "rrule": "FREQ=WEEKLY;BYDAY=MO;UNTIL=20271101T100000",
         },
     )
     expected = [
@@ -381,7 +381,7 @@ def test_the_calendar_editor_keeps_a_moved_occurrence_while_the_series_changes(
             "summary": "Standup",
             "dtstart": "2027-10-04T09:00:00+02:00",
             "dtend": "2027-10-04T10:00:00+02:00",
-            "rrule": "FREQ=WEEKLY;UNTIL=20271101T080000",
+            "rrule": "FREQ=WEEKLY;UNTIL=20271101T090000",
         },
     )
     expected = [
@@ -413,7 +413,7 @@ def test_the_calendar_editor_keeps_a_moved_occurrence_while_the_series_changes(
         {
             "dtstart": "2027-10-04T09:00:00+02:00",
             "dtend": "2027-10-04T10:00:00+02:00",
-            "rrule": "FREQ=WEEKLY;BYDAY=MO;UNTIL=20271206T080000",
+            "rrule": "FREQ=WEEKLY;BYDAY=MO;UNTIL=20271206T090000",
         },
         recurrence_range="THISANDFUTURE",
     )
@@ -426,7 +426,7 @@ def test_the_calendar_editor_keeps_a_moved_occurrence_while_the_series_changes(
         {
             "dtstart": "2027-11-02T09:00:00+01:00",
             "dtend": "2027-11-02T10:00:00+01:00",
-            "rrule": "FREQ=WEEKLY;BYDAY=TU;UNTIL=20271207T080000",
+            "rrule": "FREQ=WEEKLY;BYDAY=TU;UNTIL=20271207T090000",
         },
         recurrence_range="THISANDFUTURE",
     )
@@ -669,23 +669,6 @@ def test_escaped_texts_keep_their_language_and_copies_when_something_else_change
     assert hass.problems() == []
 
 
-CANCELED_TWICE = (
-    "BEGIN:VEVENT\r\nUID:canceled\r\nDTSTAMP:20260901T000000Z\r\n"
-    "DTSTART:20270301T090000Z\r\nDTEND:20270301T100000Z\r\n"
-    "RRULE:FREQ=WEEKLY;COUNT=5\r\nEXDATE:20270301T090000Z,20270308T090000Z\r\n"
-    "SUMMARY:Standup\r\nEND:VEVENT\r\n"
-)
-CALLED_OFF = (
-    "BEGIN:VEVENT\r\nUID:called-off\r\nDTSTAMP:20260901T000000Z\r\n"
-    "DTSTART:20270302T130000Z\r\nDTEND:20270302T140000Z\r\n"
-    "RRULE:FREQ=WEEKLY;COUNT=3\r\nSUMMARY:Review\r\nEND:VEVENT\r\n"
-) + "".join(
-    "BEGIN:VEVENT\r\nUID:called-off\r\nDTSTAMP:20260901T000000Z\r\n"
-    f"RECURRENCE-ID:202703{day}T130000Z\r\nDTSTART:202703{day}T130000Z\r\n"
-    f"DTEND:202703{day}T140000Z\r\nSTATUS:CANCELLED\r\nSUMMARY:Review\r\n"
-    "END:VEVENT\r\n"
-    for day in ("02", "09")
-)
 ADDED_DATES = (
     "BEGIN:VEVENT\r\nUID:added\r\nDTSTAMP:20260901T000000Z\r\n"
     "DTSTART:20270301T090000Z\r\nDTEND:20270301T091500Z\r\n"
@@ -701,89 +684,6 @@ RANGED = (
     "DTSTART:20270309T150000Z\r\nDTEND:20270309T160000Z\r\n"
     "SUMMARY:Review later\r\nEND:VEVENT\r\n"
 )
-
-
-def test_a_series_changed_from_a_canceled_date_with_none_before_stays_one_event(
-    home_assistant, radicale
-) -> None:
-    hass = home_assistant
-    radicale.make_calendar("iven", "Iven")
-    _put(radicale, "iven", "canceled.ics", CANCELED_TWICE)
-    _put(radicale, "iven", "called-off.ics", CALLED_OFF)
-    hass.add_entry()
-
-    def shown() -> list[tuple]:
-        return _shown(
-            hass, "calendar.iven", "2027-02-01T00:00:00Z", "2027-05-01T00:00:00Z"
-        )
-
-    def at(day: int, hour: int = 9) -> datetime:
-        return datetime(2027, 3, day, hour, tzinfo=UTC)
-
-    def uids() -> list[str]:
-        return sorted(
-            str(item.icalendar_component["UID"])
-            for item in radicale.calendar("iven").get_events()
-        )
-
-    review = ("Review", at(16, 13))
-    assert shown() == [
-        ("Standup", at(15)),
-        review,
-        ("Standup", at(22)),
-        ("Standup", at(29)),
-    ]
-
-    hass.call(
-        "ha_caldav.update_event",
-        {
-            "entity_id": "calendar.iven",
-            "uid": "canceled",
-            "recurrence_id": "2027-03-08T09:00:00+00:00",
-            "recurrence_range": "THISANDFUTURE",
-            "summary": "Renamed",
-        },
-    )
-    expected = [("Renamed", at(15)), review, ("Renamed", at(22)), ("Renamed", at(29))]
-    assert _settled(shown, expected) == expected
-    assert uids() == ["called-off", "canceled"]
-
-    _editor(
-        hass,
-        "update",
-        entity_id="calendar.iven",
-        uid="canceled",
-        recurrence_id="2027-03-08 09:00:00+00:00",
-        recurrence_range="THISANDFUTURE",
-        event={
-            "summary": "Renamed",
-            "dtstart": "2027-03-08T10:00:00+00:00",
-            "dtend": "2027-03-08T11:00:00+00:00",
-            "rrule": "FREQ=WEEKLY;COUNT=5;BYDAY=MO",
-        },
-    )
-    expected = [
-        ("Renamed", at(15, 10)),
-        review,
-        ("Renamed", at(22, 10)),
-        ("Renamed", at(29, 10)),
-    ]
-    assert _settled(shown, expected) == expected
-    assert uids() == ["called-off", "canceled"]
-
-    hass.call(
-        "ha_caldav.delete_event",
-        {
-            "entity_id": "calendar.iven",
-            "uid": "called-off",
-            "recurrence_id": "2027-03-09T13:00:00+00:00",
-            "recurrence_range": "THISANDFUTURE",
-        },
-    )
-    expected = expected[:1] + expected[2:]
-    assert _settled(shown, expected) == expected
-    assert uids() == ["canceled"]
-    assert hass.problems() == []
 
 
 def test_a_series_created_on_other_days_than_its_start_begins_on_the_first(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 import logging
 from typing import Any
 
@@ -20,11 +20,8 @@ from .errors import Refused, as_reported
 
 _LOGGER = logging.getLogger(__name__)
 
-_LATE = timedelta(minutes=15)
-
 PRIVATE = f"{DOMAIN}.private"
 _SYNCED_NAME = "name"
-_COPIES = "copies"
 
 
 class RemindingEntity(CoordinatorEntity[HaCaldavCoordinator]):
@@ -69,7 +66,7 @@ class RemindingEntity(CoordinatorEntity[HaCaldavCoordinator]):
         """
         self._async_stop_reminding()
         now = dt_util.utcnow()
-        earliest = now - (self.coordinator.update_interval or _LATE)
+        earliest = now - self.coordinator.update_interval
         if self._reminding_since is not None:
             earliest = max(earliest, self._reminding_since)
         upcoming: datetime | None = None
@@ -241,45 +238,3 @@ class HaCaldavEntity(RemindingEntity):
                 raise as_reported(err, action) from err
             self.coordinator.forget_etags(*(forget or ("etags", ())))
             await self.coordinator.async_refresh()
-
-
-def noted_copies(record: er.RegistryEntry) -> list[str]:
-    """Return the keys the listing left out for an entity's calendar, as noted."""
-    return list(record.options.get(PRIVATE, {}).get(_COPIES, ()))
-
-
-@callback
-def async_note_copies(
-    registry: er.EntityRegistry, entity_id: str, copies: list[str]
-) -> None:
-    """Note the keys the listing leaves out for an entity's calendar."""
-    record = registry.async_get(entity_id)
-    if record is None or noted_copies(record) == copies:
-        return
-    private = {
-        key: value
-        for key, value in record.options.get(PRIVATE, {}).items()
-        if key != _COPIES
-    }
-    if copies:
-        private[_COPIES] = copies
-    registry.async_update_entity_options(entity_id, PRIVATE, private)
-
-
-@callback
-def async_move_entity(
-    registry: er.EntityRegistry, entity_id: str, unique_id: str
-) -> None:
-    """Move an entity onto another key of its calendar.
-
-    A name given while it was not added stays in Home Assistant: it was meant
-    for the calendar it leaves.
-    """
-    if (record := registry.async_get(entity_id)) is None:
-        return
-    private = record.options.get(PRIVATE, {})
-    if private.get(_SYNCED_NAME, record.name) != record.name:
-        registry.async_update_entity_options(
-            entity_id, PRIVATE, {**private, _SYNCED_NAME: record.name}
-        )
-    registry.async_update_entity(entity_id, new_unique_id=unique_id)

@@ -42,7 +42,7 @@ version=$(sed -n 's/^pytest-homeassistant==//p' requirements_test.txt)
 .venv/bin/pip install -r requirements_test.txt -c "https://raw.githubusercontent.com/home-assistant/core/$version/homeassistant/package_constraints.txt"
 ```
 
-- `package_constraints.txt` holds the versions Home Assistant pins for its own dependencies, so the tests run on what users have instead of the newest release of each. CI installs the same way, with the file of the Home Assistant each run tests against.
+- `package_constraints.txt` holds the versions Home Assistant pins for its own dependencies, so the tests run on what users have instead of the newest release of each. CI takes the same file from the `homeassistant` package each run tests against.
 - There is nothing to compile. [Home Assistant](https://www.home-assistant.io/) loads `custom_components/ha_caldav/` from its own `custom_components` folder.
 
 ### Tests
@@ -64,7 +64,7 @@ tests/live-test.sh nextcloud 31 -- -v    # an image tag, then pytest arguments
 
 - CI runs the live tests against the current and previous [Nextcloud](https://nextcloud.com/) major, [Radicale](https://radicale.org/) and [Baikal](https://sabre.io/baikal/), on changes and weekly.
 - No hosted test accounts, [iCloud](https://www.icloud.com/calendar/) included.
-- The end-to-end tests in `tests/e2e/` run a real Home Assistant and a real Radicale in throwaway Docker containers and use them through the same API as the Home Assistant frontend:
+- The end-to-end tests in `tests/e2e/` run a real Home Assistant with a real Radicale or Nextcloud in throwaway Docker containers and use them through the same API as the Home Assistant frontend:
 
 ```bash
 .venv/bin/pytest -m e2e                                                            # the Home Assistant pinned in requirements_test.txt
@@ -133,7 +133,7 @@ Fixed
 - `CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), with the sections in the order Security, Removed, Changed, Deprecated, Fixed, Added.
 - Every commit that changes something for users adds an entry under `Unreleased`. Changes to CI, tests and internal code get none.
 - An entry is one short sentence in plain words that anyone understands. Details belong in the README.
-- If users have to do something after an update, the entry starts with `**Breaking:**` and goes under `Changed` or `Removed`.
+- If users have to do something after an update or can no longer do something that worked before, the entry starts with `**Breaking:**` and goes under `Changed` or `Removed`.
 - If an entry comes from an issue or a pull request, it ends with the number: `(#12)`. The release turns the numbers into links.
 - `sh .github/scripts/changelog.sh check` checks the format.
 
@@ -180,4 +180,4 @@ Fixed
 - [hassfest](https://github.com/home-assistant/actions#hassfest) has no tagged release and runs from `master`.
 - [caldav](https://github.com/python-caldav/caldav), [icalendar](https://github.com/PyCalendar/icalendar) and [vobject](https://github.com/py-vobject/vobject) follow Home Assistant core. `manifest.json` lists them as minimum versions, the ones the oldest supported Home Assistant pins. `requirements_test.txt` pins the versions the newest Home Assistant pins, its beta included, and Renovate takes them from the `rc` branch of core. The minimums move by hand.
 - CI checks the pins in `requirements_test.txt` against the beta daily and on pushes to `main`, not when a release runs the tests.
-- [python-dateutil](https://github.com/dateutil/dateutil) and [recurring-ical-events](https://github.com/niccokunzmann/python-recurring-ical-events) are not listed in `manifest.json` or `requirements_test.txt`.
+- [python-dateutil](https://github.com/dateutil/dateutil) and [recurring-ical-events](https://github.com/PyCalendar/recurring-ical-events) are not listed in `manifest.json` or `requirements_test.txt`.

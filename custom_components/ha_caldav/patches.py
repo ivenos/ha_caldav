@@ -12,7 +12,7 @@ from caldav.lib import vcal
 from caldav.lib.python_utilities import to_normal_str
 from icalendar import vText, vUri
 from icalendar.parser import Contentline
-from icalendar.prop import vCategory
+from icalendar.prop import vCategory, vDatetime
 from vobject import icalendar as vobject_icalendar
 from vobject.base import ContentLine, backslashEscape
 
@@ -55,6 +55,8 @@ def apply() -> None:
         vCategory.from_ical = _categories_as_written(vCategory.from_ical)
     if vText.to_ical is not _escaped_once and _breaks_lines_at_n():
         vText.to_ical = _escaped_once
+    if not getattr(vDatetime.from_ical, "ha_caldav", False):
+        vDatetime.from_ical = _utc_as_written(vDatetime.from_ical)
     logger = logging.getLogger("caldav")
     if not any(isinstance(item, _NoSessionCookies) for item in logger.filters):
         logger.addFilter(_NoSessionCookies())
@@ -227,3 +229,19 @@ def _breaks_lines_at_n() -> bool:
 def _escaped_once(self: Any) -> bytes:
     """Write a text with every backslash escaped, one before N included."""
     return backslashEscape(str(self)).encode(self.encoding)
+
+
+def _utc_as_written(original: Any) -> Any:
+    """Return icalendar's time reader taking a UTC time as UTC beside a TZID.
+
+    Nextcloud Tasks leaves the old TZID on a due date it writes in UTC.
+    """
+
+    def from_ical(ical: Any, timezone: Any = None) -> Any:
+        if timezone is None or not str(ical).endswith("Z"):
+            return original(ical, timezone)
+        zone = original(ical, timezone).tzinfo
+        return original(ical).astimezone(zone)
+
+    from_ical.ha_caldav = True  # type: ignore[attr-defined]
+    return staticmethod(from_ical)

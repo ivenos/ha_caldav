@@ -372,7 +372,7 @@
       "message": "Ce calendrier n'est pas partagé avec {user}."
     },
     "sharee_unclear": {
-      "message": "Le serveur ne peut pas dire avec certitude quel partage correspond à {user}. Indiquez plutôt son `href` tiré de la liste des partages."
+      "message": "Le serveur ne peut pas dire avec certitude quel compte {user} désigne. Indiquez son nom d'utilisateur ou le `href` tiré de la liste des partages."
     },
     "unknown_time_zone": {
       "message": "{time_zone} n'est pas un fuseau horaire. Utilisez un nom comme America/New_York."
@@ -470,11 +470,11 @@
   "services": {
     "search_events": {
       "name": "Rechercher des événements",
-      "description": "Recherche dans le calendrier sur le serveur et renvoie les correspondances.",
+      "description": "Renvoie les événements qui contiennent un texte, se trouvent dans une période, ou les deux.",
       "fields": {
         "text": {
           "name": "Texte",
-          "description": "Le texte recherché. Les serveurs recherchent des sous-chaînes. Laisser vide pour tous les événements."
+          "description": "Ne renvoyer que les événements contenant ce texte. Un UID doit correspondre en entier. Laisser vide pour tous."
         },
         "field": {
           "name": "Champ",

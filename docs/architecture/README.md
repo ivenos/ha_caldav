@@ -23,9 +23,11 @@ To reopen a decision, describe a concrete case where it causes a problem. Prefer
 - Action fields are named like those of `todo.add_item` and `todo.update_item`, and the output names `parent_uid`.
 - Reminders aren't acknowledged or snoozed on the server.
 - ha_caldav doesn't show or set flags only one client reads, such as pinned or collapsed in [Nextcloud Tasks](https://apps.nextcloud.com/apps/tasks). It keeps them when it edits a to-do.
-- Diagnostics keep the names and paths of shared and delegated calendars.
+- Diagnostics keep the names of shared and delegated calendars, and of a calendar path only its last part.
 - `search_events` returns every occurrence in the requested span, without a limit on their number.
 - The error for a refused password stays "Invalid authentication", without a hint about app passwords.
 - ha_caldav doesn't sync lists of the [Local To-do](https://www.home-assistant.io/integrations/local_todo/) integration with the server. A list for both sides is created on the server or with `create_calendar` ([#13](https://github.com/ivenos/ha_caldav/issues/13)).
 - When an event or to-do gets a new or changed rule that leaves out its start, such as weekly on Wednesday from a Monday, the start moves to the first date the rule gives instead of staying as an extra date.
+- A repeating to-do whose start and due date are on different days counts from its due date when the rule names the day of the due date, as Tasks.org and Nextcloud Tasks count it. RFC 5545 counts from the start, and so does ha_caldav once another app changed or deleted an occurrence.
+- A calendar that is both shared with the account and delegated to it is listed twice. Recognizing the two as one took more code than the rare setup is worth.
 - "This and all future" takes the occurrences of a series by their original date, so an occurrence another app moved before the picked date still goes with it.

@@ -812,27 +812,6 @@ def test_a_new_to_do_repeating_on_days_its_due_is_not_on_is_due_on_the_first(
     assert stored["DUE"].dt == datetime(2026, 7, 8, 9, 0, tzinfo=UTC)
 
 
-def test_clearing_a_floating_start_beside_a_zoned_due_keeps_the_excluded_date(
-    calendar,
-) -> None:
-    from zoneinfo import ZoneInfo
-
-    calendar.save_todo(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//test//EN\r\n"
-        "BEGIN:VTODO\r\nUID:rt-floating\r\nDTSTAMP:20260101T000000Z\r\n"
-        "DTSTART:20260706T090000\r\nDUE;TZID=America/New_York:20260706T050000\r\n"
-        "RRULE:FREQ=WEEKLY\r\nEXDATE:20260713T090000\r\nSUMMARY:Paper\r\n"
-        "END:VTODO\r\nEND:VCALENDAR\r\n"
-    )
-
-    update_todo(calendar, "rt-floating", {"start": None}, as_shown=False)
-    update_todo(calendar, "rt-floating", {"status": "COMPLETED"}, as_shown=False)
-
-    assert datetime.fromisoformat(stored_todos(calendar)["Paper"]["due"]) == (
-        datetime(2026, 7, 20, 5, 0, tzinfo=ZoneInfo("America/New_York"))
-    )
-
-
 @pytest.mark.parametrize(
     ("line", "key"),
     [
@@ -885,12 +864,13 @@ def test_a_todo_without_a_title_or_a_status_reads_back(calendar) -> None:
 def test_calendar_color_round_trips(calendar) -> None:
     from caldav.elements import ical
 
+    from custom_components.ha_caldav.api import set_calendar_color
     from custom_components.ha_caldav.color import fetch_collections
     from custom_components.ha_caldav.connection import calendar_key
 
     client = calendar.client
     try:
-        calendar.set_properties([ical.CalendarColor("#00679EFF")])
+        set_calendar_color(calendar, "#00679EFF")
         # The server hands back the alpha a client wrote.
         assert calendar.get_property(ical.CalendarColor()) == "#00679EFF"
 
@@ -972,7 +952,7 @@ def test_sort_order_survives_a_round_trip(calendar) -> None:
     by_summary = todos(calendar)
     order = [by_summary[name].uid for name in ("Live c", "Live a", "Live b")]
 
-    reorder_todos(calendar, order)
+    reorder_todos(calendar, order, order[0])
 
     from custom_components.ha_caldav.coordinator import sort_order
 
@@ -1066,23 +1046,6 @@ def test_moving_an_event_between_calendars(calendar) -> None:
     finally:
         enable_sockets()
         target.delete()
-
-
-def test_writing_a_calendar_color_back(calendar) -> None:
-    from custom_components.ha_caldav.api import set_calendar_color
-    from custom_components.ha_caldav.color import fetch_collections
-    from custom_components.ha_caldav.connection import calendar_key
-
-    key = calendar_key(calendar.url)
-    before = fetch_collections(calendar.client).get(key)
-    try:
-        set_calendar_color(calendar, "#00679e")
-
-        assert fetch_collections(calendar.client)[key].color == "#00679e"
-    finally:
-        enable_sockets()
-        if before is not None and before.color is not None:
-            set_calendar_color(calendar, before.color)
 
 
 def test_writing_a_calendar_name_back(calendar) -> None:
@@ -1259,10 +1222,10 @@ def test_moving_one_item_leaves_the_others_untouched(calendar) -> None:
         create_todo(calendar, {"summary": summary})
     by_summary = todos(calendar)
     order = [by_summary[name].uid for name in ("Live one", "Live two", "Live three")]
-    reorder_todos(calendar, order)
+    reorder_todos(calendar, order, order[0])
 
     moved = [order[2], order[0], order[1]]
-    reorder_todos(calendar, moved)
+    reorder_todos(calendar, moved, moved[0])
 
     from custom_components.ha_caldav.coordinator import sort_order
 
@@ -1576,83 +1539,6 @@ def test_an_edit_from_the_first_occurrence_left_keeps_the_series_whole(
     delete_event(calendar, uid, "2026-07-13 10:00:00+00:00", this_and_future=True)
 
     assert calendar.events() == []
-
-
-def test_an_edit_from_a_canceled_date_with_none_shown_before_keeps_the_series(
-    calendar,
-) -> None:
-    uid = series(calendar, "FREQ=WEEKLY;COUNT=5")
-    for day in (6, 13):
-        delete_event(calendar, uid, f"2026-07-{day:02d} 09:00:00+00:00")
-
-    update_event(
-        calendar,
-        uid,
-        {"summary": "Renamed"},
-        recurrence_id="2026-07-13 09:00:00+00:00",
-        this_and_future=True,
-    )
-    update_event(
-        calendar,
-        uid,
-        {
-            "summary": "Renamed",
-            "dtstart": datetime(2026, 7, 13, 10, 0, tzinfo=UTC),
-            "dtend": datetime(2026, 7, 13, 11, 0, tzinfo=UTC),
-        },
-        recurrence_id="2026-07-13 09:00:00+00:00",
-        this_and_future=True,
-        from_editor=True,
-    )
-
-    assert summaries(calendar) == {
-        datetime(2026, month, day, 10, 0, tzinfo=UTC): "Renamed"
-        for month, day in ((7, 20), (7, 27), (8, 3))
-    }
-    assert [str(e.icalendar_component["UID"]) for e in calendar.events()] == [uid]
-
-
-MOVED_BY_ANOTHER_APP = (
-    "BEGIN:VEVENT\nUID:live-dated\nDTSTAMP:20260101T000000Z\n"
-    "RECURRENCE-ID:20260713T090000Z\nDTSTART:20260715T090000Z\n"
-    "DTEND:20260715T100000Z\nSUMMARY:Standup\nEND:VEVENT\nEND:VCALENDAR"
-)
-
-
-def test_a_new_time_from_a_stale_canceled_date_keeps_the_first_date_left_where_it_is(
-    calendar,
-) -> None:
-    from custom_components.ha_caldav.api import import_ics
-
-    import_ics(
-        calendar,
-        DATED.replace(
-            "RRULE:FREQ=WEEKLY;COUNT=4\nRDATE:20260709T090000Z\n",
-            "RRULE:FREQ=WEEKLY;COUNT=5\nEXDATE:20260706T090000Z\n",
-        ).replace("END:VCALENDAR", MOVED_BY_ANOTHER_APP),
-    )
-
-    update_event(
-        calendar,
-        "live-dated",
-        {
-            "summary": "Later",
-            "dtstart": datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
-            "dtend": datetime(2026, 7, 6, 11, 0, tzinfo=UTC),
-            "rrule": "FREQ=WEEKLY;COUNT=5;BYDAY=MO",
-        },
-        recurrence_id="2026-07-06 09:00:00+00:00",
-        this_and_future=True,
-        from_editor=True,
-    )
-
-    assert summaries(calendar) == {
-        datetime(2026, month, day, 10, 0, tzinfo=UTC): "Later"
-        for month, day in ((7, 15), (7, 20), (7, 27), (8, 3))
-    }
-    assert [str(e.icalendar_component["UID"]) for e in calendar.events()] == [
-        "live-dated"
-    ]
 
 
 @pytest.mark.parametrize("edited", [False, True], ids=["create", "first_date"])
@@ -2035,6 +1921,18 @@ def _other_client():
     return build_client(URL, OTHER, PASSWORD, connection_kwargs({}))
 
 
+def _delegate(client, delegate, group: str = "calendar-proxy-write") -> int:
+    """Make delegate the one in a proxy group of the account of client, or nobody."""
+    url = f"{str(client.principal().url).rstrip('/')}/{group}/"
+    href = f"<d:href>{urlparse(str(delegate.url)).path}</d:href>" if delegate else ""
+    body = (
+        '<d:propertyupdate xmlns:d="DAV:"><d:set><d:prop><d:group-member-set>'
+        f"{href}</d:group-member-set></d:prop></d:set></d:propertyupdate>"
+    )
+    headers = {"Content-Type": "application/xml; charset=utf-8"}
+    return client.request(url, "PROPPATCH", body, headers).status
+
+
 def test_a_calendar_is_shared_with_another_account_and_taken_back(calendar) -> None:
     from custom_components.ha_caldav.sharing import (
         read_shares,
@@ -2077,20 +1975,8 @@ def test_a_delegate_sees_the_calendars_of_the_account_it_acts_for(calendar) -> N
     from custom_components.ha_caldav.connection import calendar_key
 
     other = _other_client()
-    owner = calendar.client.principal()
-    group = str(owner.url).rstrip("/") + "/calendar-proxy-write/"
-    member = urlparse(str(other.principal().url)).path
-
-    def members(hrefs: str) -> int:
-        body = (
-            '<d:propertyupdate xmlns:d="DAV:"><d:set><d:prop><d:group-member-set>'
-            f"{hrefs}</d:group-member-set></d:prop></d:set></d:propertyupdate>"
-        )
-        headers = {"Content-Type": "application/xml; charset=utf-8"}
-        return calendar.client.request(group, "PROPPATCH", body, headers).status
-
     try:
-        granted = members(f"<d:href>{member}</d:href>")
+        granted = _delegate(calendar.client, other.principal())
     except Exception:  # noqa: BLE001
         missing("delegation", "server has no delegation")
     calendars, delegations = account_calendars(other)
@@ -2111,7 +1997,7 @@ def test_a_delegate_sees_the_calendars_of_the_account_it_acts_for(calendar) -> N
         )
         assert len(calendar.events()) == 1
     finally:
-        members("")
+        _delegate(calendar.client, None)
     proves("delegation")
 
 
@@ -2130,24 +2016,13 @@ def test_an_own_calendar_shared_with_the_account_one_acts_for_is_listed_once(
 
     other = _other_client()
     theirs = other.principal()
-    group = str(theirs.url).rstrip("/") + "/calendar-proxy-write/"
-    member = urlparse(str(calendar.client.principal().url)).path
-
-    def members(hrefs: str) -> int:
-        body = (
-            '<d:propertyupdate xmlns:d="DAV:"><d:set><d:prop><d:group-member-set>'
-            f"{hrefs}</d:group-member-set></d:prop></d:set></d:propertyupdate>"
-        )
-        headers = {"Content-Type": "application/xml; charset=utf-8"}
-        return other.request(group, "PROPPATCH", body, headers).status
-
     try:
         share_calendar(calendar, OTHER, write=True)
     except Refused:
         missing("sharing", "server shares calendars in no dialect known here")
     try:
         try:
-            granted = members(f"<d:href>{member}</d:href>")
+            granted = _delegate(other, calendar.client.principal())
         except Exception:  # noqa: BLE001
             missing("delegation", "server has no delegation")
         calendars, delegations = account_calendars(calendar.client)
@@ -2161,21 +2036,9 @@ def test_an_own_calendar_shared_with_the_account_one_acts_for_is_listed_once(
             and CALENDAR_NAME in display_name(item)
         ]
     finally:
-        members("")
+        _delegate(other, None)
         unshare_calendar(calendar, OTHER)
     proves("sharing", "delegation")
-
-
-def _delegate(client, delegate, group: str = "calendar-proxy-write") -> int:
-    """Make delegate the one in a proxy group of the account of client, or nobody."""
-    url = f"{str(client.principal().url).rstrip('/')}/{group}/"
-    href = f"<d:href>{urlparse(str(delegate.url)).path}</d:href>" if delegate else ""
-    body = (
-        '<d:propertyupdate xmlns:d="DAV:"><d:set><d:prop><d:group-member-set>'
-        f"{href}</d:group-member-set></d:prop></d:set></d:propertyupdate>"
-    )
-    headers = {"Content-Type": "application/xml; charset=utf-8"}
-    return client.request(url, "PROPPATCH", body, headers).status
 
 
 def _shared_with_other(calendar, write: bool = True):
@@ -2189,26 +2052,15 @@ def _shared_with_other(calendar, write: bool = True):
     return other
 
 
-@pytest.mark.parametrize(
-    ("write", "group", "through_share"),
-    [
-        (True, "calendar-proxy-write", False),
-        (True, "calendar-proxy-read", True),
-        (False, "calendar-proxy-write", False),
-    ],
-    ids=["both_write", "only_the_share_writes", "only_the_delegation_writes"],
-)
-def test_a_calendar_the_account_one_acts_for_shared_with_it_is_listed_once(
-    calendar, write: bool, group: str, through_share: bool
+def test_a_calendar_both_shared_and_delegated_is_listed_for_each_way_and_stored_once(
+    calendar,
 ) -> None:
-    from custom_components.ha_caldav.capability import (
-        account_calendars,
-        fetch_capabilities,
-    )
-    from custom_components.ha_caldav.connection import calendar_key
+    from custom_components.ha_caldav.api import move_event
+    from custom_components.ha_caldav.capability import account_calendars
     from custom_components.ha_caldav.sharing import unshare_calendar
 
-    other = _shared_with_other(calendar, write)
+    other = _shared_with_other(calendar)
+    group = "calendar-proxy-write"
     try:
         try:
             granted = _delegate(calendar.client, other.principal(), group)
@@ -2217,19 +2069,24 @@ def test_a_calendar_the_account_one_acts_for_shared_with_it_is_listed_once(
         calendars, delegations = account_calendars(other)
         if granted != 207 or not delegations:
             missing("delegation", "server has no delegation")
-        [listed] = [item for item in calendars if CALENDAR_NAME in display_name(item)]
-        key = calendar_key(listed.url)
-        assert (key != calendar_key(calendar.url)) is through_share
-        assert fetch_capabilities(other, delegations)[key].writable is True
-        create_event(
-            listed,
-            {
-                "summary": "Live through the listed side",
-                "dtstart": datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
-                "dtend": datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
-            },
+        share, delegated = (
+            item for item in calendars if CALENDAR_NAME in display_name(item)
         )
-        assert len(calendar.events()) == 1
+        for index, way in enumerate((share, delegated)):
+            create_event(
+                way,
+                {
+                    "summary": f"Live {index}",
+                    "dtstart": datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+                    "dtend": datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
+                },
+            )
+        assert len(calendar.events()) == 2
+        uid = str(calendar.events()[0].icalendar_component["UID"])
+        for source, target in ((share, delegated), (delegated, share)):
+            with pytest.raises(Refused):
+                move_event(source, target, uid, False)
+        assert len(calendar.events()) == 2
     finally:
         _delegate(calendar.client, None, group)
         unshare_calendar(calendar, OTHER)
@@ -2287,7 +2144,7 @@ def test_sharing_again_by_email_with_the_same_access_is_no_error(calendar) -> No
         [share] = read_shares(calendar)
         assert share["access"] == "read"
     finally:
-        unshare_calendar(calendar, OTHER)
+        unshare_calendar(calendar, emails[0])
     proves("sharing", "share_email")
 
 
@@ -2309,7 +2166,10 @@ def test_a_share_made_by_name_is_changed_and_taken_back_by_email(calendar) -> No
         if not emails:
             missing("share_email", "second account has no email address")
 
-        share_calendar(calendar, emails[0], write=True)
+        try:
+            share_calendar(calendar, emails[0], write=True)
+        except Refused:
+            missing("share_alias", "the server keeps the names of an account apart")
         [share] = read_shares(calendar)
         assert share["access"] == "read_write"
         unshare_calendar(calendar, emails[0].removeprefix("mailto:"))
@@ -2318,7 +2178,7 @@ def test_a_share_made_by_name_is_changed_and_taken_back_by_email(calendar) -> No
     finally:
         if read_shares(calendar):
             unshare_calendar(calendar, OTHER)
-    proves("sharing", "share_email")
+    proves("sharing", "share_email", "share_alias")
 
 
 def _invitee(calendar) -> tuple[list[str], str, object, list[str], str]:

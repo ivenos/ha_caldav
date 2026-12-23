@@ -372,7 +372,7 @@
       "message": "Dieser Kalender ist nicht für {user} freigegeben."
     },
     "sharee_unclear": {
-      "message": "Der Server kann nicht sicher sagen, welche Freigabe zu {user} gehört. Gib stattdessen ihre `href` aus der Liste der Freigaben an."
+      "message": "Der Server kann nicht sicher sagen, welches Konto mit {user} gemeint ist. Gib den Benutzernamen oder die `href` aus der Liste der Freigaben an."
     },
     "unknown_time_zone": {
       "message": "{time_zone} ist keine Zeitzone. Verwende einen Namen wie America/New_York."
@@ -470,11 +470,11 @@
   "services": {
     "search_events": {
       "name": "Termine suchen",
-      "description": "Durchsucht den Kalender auf dem Server und gibt die Treffer zurück.",
+      "description": "Gibt die Termine zurück, die einen Text enthalten, in einem Zeitraum liegen oder beides.",
       "fields": {
         "text": {
           "name": "Text",
-          "description": "Der gesuchte Text. Server suchen nach Teilzeichenfolgen. Leer lassen für alle Termine."
+          "description": "Nur Termine zurückgeben, die diesen Text enthalten. Eine UID muss vollständig übereinstimmen. Leer lassen für alle."
         },
         "field": {
           "name": "Feld",

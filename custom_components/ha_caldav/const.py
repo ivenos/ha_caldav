@@ -134,6 +134,8 @@ JOURNAL_SEARCH_FIELDS = ("summary", "description", "category", "uid")
 
 # No RFC 5545 equivalent; Nextcloud Tasks and Apple Reminders both order by it.
 SORT_ORDER_PROPERTY = "X-APPLE-SORT-ORDER"
+# They count positions in seconds since 2001-01-01, starting from the creation.
+SORT_ORDER_EPOCH = 978307200
 
 EVENT_REMINDER = "ha_caldav_reminder"
 

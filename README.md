@@ -68,7 +68,8 @@ These options are in the settings of the integration:
 
 | | [Nextcloud](https://nextcloud.com/) | [Baikal](https://sabre.io/baikal/) | [Radicale](https://radicale.org/) | [iCloud](https://www.icloud.com/calendar/) | [Synology Calendar](https://www.synology.com/en-global/dsm/feature/calendar) |
 |---|:-:|:-:|:-:|:-:|:-:|
-| Events, to-dos, calendar names and colors | ✅ | ✅ | ✅ | 🟡 | 🟡 |
+| Events, calendar names and colors | ✅ | ✅ | ✅ | 🟡 | 🟡 |
+| To-dos | ✅ | ✅ | ✅ | ❌ | 🟡 |
 | Journal entries | ✅ | ✅ | ✅ | ❌ | 🟡 |
 | Invitations | ✅ | ✅ | ❌ | 🟡 | 🟡 |
 | Busy times of a calendar | ✅ | ✅ | ✅ | ❌ | 🟡 |
@@ -95,6 +96,8 @@ The goal is to bring these features into the built-in CalDAV integration of Home
 
 Copyright © Iven Schlösser. CalDAV Complete is free software, licensed under the [GNU General Public License v3.0 only](LICENSE). You may use, modify and redistribute it. Anyone distributing a modified version must release it under the same license and make its source code available.
 
-CalDAV Complete builds on [caldav](https://github.com/python-caldav/caldav), licensed under the GNU General Public License v3.0 or later or the Apache License 2.0, [icalendar](https://github.com/PyCalendar/icalendar), licensed under the BSD 2-Clause License, [vobject](https://github.com/py-vobject/vobject), licensed under the Apache License 2.0, [recurring-ical-events](https://github.com/niccokunzmann/python-recurring-ical-events), licensed under the GNU Lesser General Public License v3.0 or later, and [python-dateutil](https://github.com/dateutil/dateutil), licensed under the Apache License 2.0 and the BSD 3-Clause License.
+The CalDAV Complete logo is not covered by this license. All rights reserved.
+
+CalDAV Complete builds on [caldav](https://github.com/python-caldav/caldav), licensed under the GNU General Public License v3.0 or later or the Apache License 2.0, [icalendar](https://github.com/PyCalendar/icalendar), licensed under the BSD 2-Clause License, [vobject](https://github.com/py-vobject/vobject), licensed under the Apache License 2.0, [recurring-ical-events](https://github.com/PyCalendar/recurring-ical-events), licensed under the GNU Lesser General Public License v3.0 or later, and [python-dateutil](https://github.com/dateutil/dateutil), licensed under the Apache License 2.0 and the BSD 3-Clause License.
 
 CalDAV Complete is not affiliated with or endorsed by the Open Home Foundation. "Home Assistant" and the "Home Assistant" logo are trademarks of the Open Home Foundation.

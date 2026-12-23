@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from functools import partial
 import re
 from typing import Any
@@ -17,6 +17,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from .api import create_event
 from .connection import calendar_key
@@ -37,8 +38,8 @@ COLOR_STATE = PRIVATE
 
 PARALLEL_UPDATES = 0
 
-# The frontend writes a timed UNTIL as UTC digits without the Z.
-_BARE_UNTIL = re.compile(r"(UNTIL=\d{8}T\d{6})(?=;|$)")
+# ha-recurrence-rule-editor.ts writes a timed UNTIL as local time without a zone.
+_LOCAL_UNTIL = re.compile(r"(?<=UNTIL=)\d{8}T\d{6}(?=;|$)")
 
 
 async def async_setup_entry(
@@ -324,5 +325,11 @@ def _item_data(fields: dict[str, Any]) -> dict[str, Any]:
         "location": fields.get("location") or None,
     }
     if rrule := fields.get("rrule"):
-        data["rrule"] = _BARE_UNTIL.sub(r"\1Z", rrule)
+        data["rrule"] = _LOCAL_UNTIL.sub(_until_in_utc, rrule)
     return data
+
+
+def _until_in_utc(found: re.Match[str]) -> str:
+    until = datetime.strptime(found[0], "%Y%m%dT%H%M%S")
+    local = until.replace(tzinfo=dt_util.get_default_time_zone())
+    return f"{local.astimezone(UTC):%Y%m%dT%H%M%SZ}"

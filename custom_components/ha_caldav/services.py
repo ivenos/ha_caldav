@@ -37,6 +37,7 @@ from homeassistant.util import dt as dt_util
 import voluptuous as vol
 
 from .api import (
+    FOLD,
     attendee_free_busy,
     busy_periods,
     create_calendar,
@@ -667,13 +668,13 @@ def _collection_entities(hass: HomeAssistant) -> dict[str, Any]:
     return found
 
 
-def _require_writable(entity: HaCaldavEntity) -> None:
+def _require_writable(managed: ManagedCalendar) -> None:
     """Refuse a write the entity's own controls would not offer either."""
-    if not entity.managed.writable:
+    if not managed.writable:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="read_only",
-            translation_placeholders={"name": entity.managed.name},
+            translation_placeholders={"name": managed.name},
         )
 
 
@@ -689,52 +690,72 @@ def _scheduling_addresses(entity: HaCaldavEntity) -> list[str]:
 async def _async_search_events(
     entity: HaCaldavCalendarEntity, call: ServiceCall
 ) -> ServiceResponse:
-    """Search the calendar server-side and return what it matched."""
-    criteria: dict[str, Any] = {}
-    if text := call.data.get(ATTR_TEXT):
-        criteria[call.data[ATTR_FIELD]] = text
-    if start := call.data.get("start"):
-        criteria["start"] = start
-    if end := call.data.get("end"):
-        criteria["end"] = end
-    _check_window(criteria.get("start"), criteria.get("end"))
+    """Return the events that carry a text or lie in a span, or both."""
+    span = {key: call.data[key] for key in ("start", "end") if call.data.get(key)}
+    _check_window(span.get("start"), span.get("end"))
     # Searched and parsed in one executor job: vobject parses on first access.
     events = await _async_account_job(
         entity.hass,
-        partial(_found_events, entity.calendar, criteria),
+        partial(
+            _found_events,
+            entity.calendar,
+            span,
+            call.data[ATTR_FIELD],
+            call.data.get(ATTR_TEXT),
+        ),
         SERVICE_SEARCH_EVENTS,
     )
     return {"events": events}
 
 
-def _found_events(calendar: Any, criteria: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return the matches of a server-side search, mapped. Blocking.
+def _found_events(
+    calendar: Any, span: dict[str, datetime], field: str, text: str | None
+) -> list[dict[str, Any]]:
+    """Return the events of a span that carry a text, mapped. Blocking.
 
     Within a window a series answers with its occurrences there, otherwise
     with its master.
     """
-    window = "start" in criteria and "end" in criteria
-    query = dict(criteria)
+    window = len(span) == 2
+    query = dict(span)
     if window:
-        query["start"] = criteria["start"] - FLOATING_MARGIN
-        query["end"] = criteria["end"] + FLOATING_MARGIN
+        query["start"] = span["start"] - FLOATING_MARGIN
+        query["end"] = span["end"] + FLOATING_MARGIN
     events = []
-    # caldav decides a text match itself where it distrusts the server's.
-    unfiltered = {} if set(query) - {"start", "end"} else UNFILTERED
-    for item in calendar.search(event=True, **query, **unfiltered):
-        vevents = (
-            [
+    # caldav asks servers for text with upper and lower case kept apart.
+    for item in calendar.search(event=True, **query, **UNFILTERED):
+        if not _may_carry(item, text):
+            continue
+        if window:
+            vevents = [
                 vevent
                 for vevent in occurrences(item, query["start"], query["end"])
-                if within(vevent, criteria["start"], criteria["end"])
+                if within(vevent, span["start"], span["end"])
+                and _carries(vevent, field, text)
             ]
-            if window
-            else [master_of(item)]
-        )
+        elif any(_carries(held, field, text) for held in components_of(item, "vevent")):
+            vevents = [master_of(item)]
+        else:
+            continue
         for vevent in vevents:
             if vevent is not None and (event := to_event(vevent)) is not None:
                 events.append(_event_entry(vevent, event))
     return events
+
+
+def _may_carry(item: Any, text: str | None) -> bool:
+    """Return whether the unparsed object holds a text, as far as that shows."""
+    if not text or set(text) & set('\\,;:"\r\n'):
+        return True
+    return text.casefold() in FOLD.sub("", item.data).casefold()
+
+
+def _carries(vevent: Any, field: str, text: str | None) -> bool:
+    if not text:
+        return True
+    return (event := to_event(vevent)) is not None and _matches(
+        _event_entry(vevent, event), field, text
+    )
 
 
 def _event_entry(vevent: Any, event: CalendarEvent) -> dict[str, Any]:
@@ -831,7 +852,7 @@ async def _async_create_event(
     entity: HaCaldavCalendarEntity, call: ServiceCall
 ) -> None:
     """Create an event with the full set of properties."""
-    _require_writable(entity)
+    _require_writable(entity.managed)
     _require_events(entity.managed)
     data = _event_fields(entity.hass, call.data)
     start, end = _span(call.data, await _async_zone(call.data))
@@ -845,7 +866,7 @@ async def _async_update_event(
     entity: HaCaldavCalendarEntity, call: ServiceCall
 ) -> None:
     """Change any subset of an event's properties."""
-    _require_writable(entity)
+    _require_writable(entity.managed)
     data = _event_fields(entity.hass, call.data)
     zone = await _async_zone(call.data)
     start, end = _span(call.data, zone)
@@ -869,7 +890,7 @@ async def _async_delete_event(
     entity: HaCaldavCalendarEntity, call: ServiceCall
 ) -> None:
     """Delete an event, one occurrence of it, or an occurrence onwards."""
-    _require_writable(entity)
+    _require_writable(entity.managed)
     await entity.async_delete_event(
         call.data["uid"],
         call.data.get("recurrence_id"),
@@ -964,7 +985,7 @@ def _event_fields(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, Any
 async def _async_move_event(entity: HaCaldavCalendarEntity, call: ServiceCall) -> None:
     """Move an event to another calendar, on this account or another one."""
     if not call.data[ATTR_KEEP_ORIGINAL]:
-        _require_writable(entity)
+        _require_writable(entity.managed)
     await _async_check_control(entity, call, call.data[ATTR_TARGET_ENTITY_ID])
     target = _managed_target(
         entity, call.data[ATTR_TARGET_ENTITY_ID], calendar_unique_id, "unknown_target"
@@ -1023,31 +1044,15 @@ def _managed_target(
 
     The unique id says which of its two entities the target has to be.
     """
-    registry = er.async_get(entity.hass)
-    record = registry.async_get(entity_id)
-    if record is None or record.platform != DOMAIN:
-        raise ServiceValidationError(
-            translation_domain=DOMAIN,
-            translation_key=unknown,
-            translation_placeholders={"entity_id": entity_id},
-        )
-    entry = entity.hass.config_entries.async_get_entry(record.config_entry_id or "")
-    if entry is None or entry.state is not ConfigEntryState.LOADED:
-        raise ServiceValidationError(
-            translation_domain=DOMAIN,
-            translation_key=unknown,
-            translation_placeholders={"entity_id": entity_id},
-        )
-    for managed in entry.runtime_data.calendars:
-        if unique_id(entry.entry_id, managed.calendar.url) != record.unique_id:
-            continue
-        if not managed.writable:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="read_only",
-                translation_placeholders={"name": managed.name},
-            )
-        return managed
+    record = er.async_get(entity.hass).async_get(entity_id)
+    entry = None
+    if record is not None and record.platform == DOMAIN:
+        entry = entity.hass.config_entries.async_get_entry(record.config_entry_id or "")
+    if entry is not None and entry.state is ConfigEntryState.LOADED:
+        for managed in entry.runtime_data.calendars:
+            if unique_id(entry.entry_id, managed.calendar.url) == record.unique_id:
+                _require_writable(managed)
+                return managed
     raise ServiceValidationError(
         translation_domain=DOMAIN,
         translation_key=unknown,
@@ -1057,7 +1062,7 @@ def _managed_target(
 
 async def _async_create_todo(entity: HaCaldavTodoListEntity, call: ServiceCall) -> None:
     """Create a to-do item with the full set of properties."""
-    _require_writable(entity)
+    _require_writable(entity.managed)
     data = _todo_fields(entity, call.data)
     data["summary"] = call.data[ATTR_ITEM]
     await entity.async_create_full_item(
@@ -1067,7 +1072,7 @@ async def _async_create_todo(entity: HaCaldavTodoListEntity, call: ServiceCall) 
 
 async def _async_update_todo(entity: HaCaldavTodoListEntity, call: ServiceCall) -> None:
     """Change any subset of a to-do item's properties."""
-    _require_writable(entity)
+    _require_writable(entity.managed)
     data = _todo_fields(entity, call.data)
     if ATTR_RENAME in call.data:
         data["summary"] = call.data[ATTR_RENAME]
@@ -1187,7 +1192,7 @@ def _matches(todo: dict[str, Any], field: str, text: str) -> bool:
 async def _async_move_todo(entity: HaCaldavTodoListEntity, call: ServiceCall) -> None:
     """Move a to-do and its subtasks to another list, on this account or another."""
     if not call.data[ATTR_KEEP_ORIGINAL]:
-        _require_writable(entity)
+        _require_writable(entity.managed)
     await _async_check_control(entity, call, call.data[ATTR_TARGET_ENTITY_ID])
     target = _managed_target(
         entity, call.data[ATTR_TARGET_ENTITY_ID], todo_unique_id, "unknown_todo_list"
@@ -1245,7 +1250,7 @@ def _journal_fields(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, A
 
 
 async def _async_create_journal(entity: HaCaldavEntity, call: ServiceCall) -> None:
-    _require_writable(entity)
+    _require_writable(entity.managed)
     _require_journals(entity)
     data = _journal_fields(entity.hass, call.data)
     await entity.async_write(
@@ -1259,7 +1264,7 @@ async def _async_create_journal(entity: HaCaldavEntity, call: ServiceCall) -> No
 
 
 async def _async_update_journal(entity: HaCaldavEntity, call: ServiceCall) -> None:
-    _require_writable(entity)
+    _require_writable(entity.managed)
     _require_journals(entity)
     data = _journal_fields(entity.hass, call.data)
     await entity.async_write(
@@ -1271,7 +1276,7 @@ async def _async_update_journal(entity: HaCaldavEntity, call: ServiceCall) -> No
 
 
 async def _async_delete_journal(entity: HaCaldavEntity, call: ServiceCall) -> None:
-    _require_writable(entity)
+    _require_writable(entity.managed)
     _require_journals(entity)
     await entity.async_write(
         partial(delete_journal, entity.calendar, call.data["uid"]),
@@ -1318,7 +1323,7 @@ def _require_own(entity: HaCaldavEntity) -> None:
 
 async def _async_share_calendar(entity: HaCaldavEntity, call: ServiceCall) -> None:
     await _async_require_admin(entity.hass, call)
-    _require_writable(entity)
+    _require_writable(entity.managed)
     _require_own(entity)
     await _async_account_job(
         entity.hass,
@@ -1334,7 +1339,7 @@ async def _async_share_calendar(entity: HaCaldavEntity, call: ServiceCall) -> No
 
 async def _async_unshare_calendar(entity: HaCaldavEntity, call: ServiceCall) -> None:
     await _async_require_admin(entity.hass, call)
-    _require_writable(entity)
+    _require_writable(entity.managed)
     _require_own(entity)
     await _async_account_job(
         entity.hass,
@@ -1354,7 +1359,7 @@ async def _async_get_shares(
 
 
 async def _async_import_ics(entity: HaCaldavEntity, call: ServiceCall) -> None:
-    _require_writable(entity)
+    _require_writable(entity.managed)
     await entity.async_write(
         partial(
             import_ics,
@@ -1378,18 +1383,19 @@ async def _async_export_ics(
 
 
 async def _async_set_color(entity: HaCaldavEntity, call: ServiceCall) -> None:
-    _require_writable(entity)
+    _require_writable(entity.managed)
     await entity.async_write(
         partial(set_calendar_color, entity.calendar, call.data[ATTR_COLOR]),
         SERVICE_SET_CALENDAR_COLOR,
     )
-    if isinstance(entity, CalendarEntity):
-        entity.async_follow_server_color()
+    for other in _collection_entities(entity.hass).values():
+        if isinstance(other, CalendarEntity) and other.managed is entity.managed:
+            other.async_follow_server_color()
     await entity.runtime_data.colors.async_request_refresh()
 
 
 async def _async_respond(entity: HaCaldavCalendarEntity, call: ServiceCall) -> None:
-    _require_writable(entity)
+    _require_writable(entity.managed)
     addresses = _scheduling_addresses(entity)
     await entity.async_write(
         partial(
@@ -1457,12 +1463,7 @@ async def _async_delete_calendar(hass: HomeAssistant, call: ServiceCall) -> None
             translation_placeholders={"name": name},
         )
     managed = matches[0]
-    if not managed.writable:
-        raise ServiceValidationError(
-            translation_domain=DOMAIN,
-            translation_key="read_only",
-            translation_placeholders={"name": managed.name},
-        )
+    _require_writable(managed)
     if managed.addresses is not None:
         raise ServiceValidationError(
             translation_domain=DOMAIN,

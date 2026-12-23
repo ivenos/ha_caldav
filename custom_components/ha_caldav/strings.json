@@ -372,7 +372,7 @@
       "message": "This calendar is not shared with {user}."
     },
     "sharee_unclear": {
-      "message": "The server cannot tell for sure which share belongs to {user}. Give its `href` from the list of shares instead."
+      "message": "The server cannot tell for sure which account {user} means. Give its user name, or the `href` from the list of shares."
     },
     "unknown_time_zone": {
       "message": "{time_zone} is not a time zone. Use a name such as America/New_York."
@@ -470,11 +470,11 @@
   "services": {
     "search_events": {
       "name": "Search events",
-      "description": "Searches the calendar on the server and returns what it matched.",
+      "description": "Returns the events that contain a text, lie in a time span, or both.",
       "fields": {
         "text": {
           "name": "Text",
-          "description": "The text to look for. Servers match on substrings. Leave empty for every event."
+          "description": "Only return events containing this text. A UID has to match in full. Leave empty for all of them."
         },
         "field": {
           "name": "Field",

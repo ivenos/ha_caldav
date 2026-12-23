@@ -9,6 +9,7 @@ from homeassistant.const import (
     CONF_USERNAME,
     CONF_VERIFY_SSL,
     STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_component import EntityComponent
@@ -84,7 +85,7 @@ def _server(*bodies: str) -> Mock:
 
 
 async def _setup(
-    hass: HomeAssistant, calendar: Mock, options: dict | None = None
+    hass: HomeAssistant, *calendars: Mock, options: dict | None = None
 ) -> list:
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -95,7 +96,8 @@ async def _setup(
     )
     entry.add_to_hass(hass)
     with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
-        client.return_value.principal.return_value.calendars.return_value = [calendar]
+        principal = client.return_value.principal.return_value
+        principal.calendars.return_value = list(calendars)
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     return async_capture_events(hass, EVENT_REMINDER)
@@ -637,6 +639,44 @@ async def test_the_reminder_entity_stays_while_one_of_its_halves_is_still_read(
     assert hass.states.get("event.personal_reminders").state != STATE_UNAVAILABLE
 
 
+async def test_the_reminders_of_a_calendar_never_read_are_unavailable(
+    hass: HomeAssistant,
+) -> None:
+    broken = _calendar()
+    broken.name = "Broken"
+    broken.url = "https://cloud.example.com/remote.php/dav/Broken"
+    broken.search.side_effect = Timeout("gone")
+    await _setup(hass, _calendar(), broken)
+
+    assert hass.states.get("event.personal_reminders").state == STATE_UNKNOWN
+    assert hass.states.get("event.broken_reminders").state == STATE_UNAVAILABLE
+
+
+async def test_a_reminder_reaches_its_entity_while_the_server_is_down(
+    hass: HomeAssistant, freezer
+) -> None:
+    calendar = _calendar(
+        events=[
+            _event(
+                "DTSTART:20260706T100000Z\nDTEND:20260706T110000Z\n"
+                + _alarm("TRIGGER:-PT15M")
+            )
+        ]
+    )
+    await _setup(hass, calendar)
+    calendar.search.side_effect = Timeout("gone")
+    calendar.objects_by_sync_token.side_effect = Timeout("gone")
+    for _ in range(_MAX_KEPT_POLLS + 1):
+        await _poll(hass)
+    assert hass.states.get("calendar.personal").state == STATE_UNAVAILABLE
+
+    await _move_to(hass, freezer, NOW + timedelta(minutes=105))
+
+    state = hass.states.get("event.personal_reminders")
+    assert state.state != STATE_UNAVAILABLE
+    assert state.attributes["uid"] == "uid-1"
+
+
 async def test_a_canceled_event_does_not_remind(hass: HomeAssistant, freezer) -> None:
     calendar = _calendar(
         events=[
@@ -748,7 +788,7 @@ async def test_an_alarm_found_late_fires_within_a_longer_poll_interval(
     hass: HomeAssistant, freezer
 ) -> None:
     calendar = _calendar()
-    fired = await _setup(hass, calendar, {CONF_SCAN_INTERVAL: 60})
+    fired = await _setup(hass, calendar, options={CONF_SCAN_INTERVAL: 60})
     calendar.held["events"] = [
         _event(
             "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\n"

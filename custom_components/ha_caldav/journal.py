@@ -10,7 +10,7 @@ import caldav
 from icalendar import Calendar as ICalCalendar, Journal as ICalJournal
 
 from .api import (
-    delete_components,
+    delete_resource,
     held_etag,
     put_resource,
     save_document,
@@ -71,7 +71,7 @@ def update_journal(
 def delete_journal(calendar: caldav.Calendar, uid: str) -> None:
     """Delete a journal entry."""
     resource = calendar.journal_by_uid(uid)
-    delete_components(resource, "VJOURNAL", held_etag(resource, None))
+    delete_resource(resource, held_etag(resource, None))
 
 
 def _apply(entry: Any, data: dict[str, Any]) -> None:

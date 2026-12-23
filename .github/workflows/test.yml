@@ -99,8 +99,9 @@ jobs:
       - name: Install test dependencies
         run: |
           version=${HOMEASSISTANT:-$(sed -n 's/^pytest-homeassistant==//p' requirements_test.txt)}
-          pip install -r requirements_test.txt \
-            -c "https://raw.githubusercontent.com/home-assistant/core/$version/homeassistant/package_constraints.txt"
+          pip download --no-deps -d "$RUNNER_TEMP" "homeassistant==$version"
+          unzip -p "$RUNNER_TEMP"/homeassistant-*.whl homeassistant/package_constraints.txt > "$RUNNER_TEMP/constraints.txt"
+          pip install -r requirements_test.txt -c "$RUNNER_TEMP/constraints.txt"
 
       - name: Check that this is the oldest Home Assistant hacs.json allows
         if: matrix.homeassistant == 'oldest'

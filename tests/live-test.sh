@@ -75,7 +75,7 @@ nextcloud)
       php occ user:setting "$account" settings email "$account@example.com" >/dev/null
   done
   url="http://localhost:8080/remote.php/dav"
-  expect="scheduling,email,inbox,delivery,replies,busy,others_busy,journal,sharing,share_email,delegation"
+  expect="scheduling,email,inbox,delivery,replies,busy,others_busy,journal,sharing,share_email,share_alias,delegation"
   ;;
 
 radicale)

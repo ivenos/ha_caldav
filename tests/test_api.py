@@ -274,26 +274,6 @@ def test_export_of_the_calendar_carries_each_timezone_once() -> None:
     assert document.count("BEGIN:VTIMEZONE") == 1
 
 
-def test_export_writes_a_resource_both_searches_match_only_once() -> None:
-    both = Mock(
-        url="https://dav.test/cal/mixed.ics",
-        icalendar_instance=ICalCalendar.from_ical(
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n"
-            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
-            "DTSTART:20260706T090000Z\r\nSUMMARY:meeting\r\nEND:VEVENT\r\n"
-            "BEGIN:VTODO\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
-            "SUMMARY:slides\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
-        ),
-    )
-    calendar = Mock()
-    calendar.search.return_value = [both]
-
-    document = export_ics(calendar, None)
-
-    assert document.count("BEGIN:VEVENT") == 1
-    assert document.count("BEGIN:VTODO") == 1
-
-
 def _move_pair() -> tuple[Mock, Mock, Mock]:
     event = written_through(Mock(data=EVENT))
     source, target = Mock(), dav_calendar()
@@ -522,7 +502,7 @@ def test_reorder_compares_positions_numerically() -> None:
     }
     calendar.search.return_value = list(todos.values())
 
-    reorder_todos(calendar, ["a", "b"])
+    reorder_todos(calendar, ["a", "b"], "b")
 
     todos["a"].save.assert_not_called()
     todos["b"].save.assert_not_called()
@@ -536,7 +516,7 @@ def test_reorder_writes_only_the_item_that_moved() -> None:
     }
     calendar.search.return_value = list(todos.values())
 
-    reorder_todos(calendar, ["e", "a", "b", "c", "d"])
+    reorder_todos(calendar, ["e", "a", "b", "c", "d"], "e")
 
     for letter in "abcd":
         todos[letter].save.assert_not_called()
@@ -549,7 +529,7 @@ def test_reorder_numbers_a_list_that_was_never_ordered() -> None:
     todos = {letter: _ordered_todo(letter, f"SUMMARY:{letter}") for letter in "abc"}
     calendar.search.return_value = list(todos.values())
 
-    reorder_todos(calendar, ["c", "a", "b"])
+    reorder_todos(calendar, ["c", "a", "b"], "c")
 
     assert _order(todos) == ["c", "a", "b"]
     positions = [
@@ -567,7 +547,7 @@ def test_reorder_renumbers_when_the_neighbors_leave_no_room() -> None:
     }
     calendar.search.return_value = list(todos.values())
 
-    reorder_todos(calendar, ["a", "c", "b"])
+    reorder_todos(calendar, ["a", "c", "b"], "c")
 
     assert _order(todos) == ["a", "c", "b"]
 
@@ -584,7 +564,7 @@ def test_reorder_ends_up_in_the_requested_order(target: int) -> None:
     wanted = letters[:]
     wanted.insert(target, wanted.pop(0))
 
-    reorder_todos(calendar, wanted)
+    reorder_todos(calendar, wanted, "a")
 
     assert _order(todos) == wanted
 
@@ -604,7 +584,7 @@ def test_reorder_survives_a_sort_order_the_server_wrote_by_hand(written: str) ->
     todo = _ordered_todo("a", f"SUMMARY:a\r\nX-APPLE-SORT-ORDER:{written}")
     calendar.search.return_value = [todo]
 
-    reorder_todos(calendar, ["a"])
+    reorder_todos(calendar, ["a"], "a")
 
     assert str(todo.icalendar_component["X-APPLE-SORT-ORDER"]) == "0"
 
@@ -617,7 +597,7 @@ def test_reorder_reads_the_collection_once_for_the_whole_ordering() -> None:
         for n in range(20)
     ]
 
-    reorder_todos(calendar, [str(n) for n in range(20)])
+    reorder_todos(calendar, [str(n) for n in range(20)], "0")
 
     assert calendar.search.call_count == 1
     assert calendar.todo_by_uid.call_count == 0
@@ -631,7 +611,7 @@ def test_reorder_skips_an_item_that_is_no_longer_there() -> None:
     }
     calendar.search.return_value = list(todos.values())
 
-    reorder_todos(calendar, ["gone", "b", "a"])
+    reorder_todos(calendar, ["gone", "b", "a"], "b")
 
     assert _order(todos) == ["b", "a"]
 
@@ -1120,13 +1100,14 @@ def test_a_todo_reorder_renumbers_when_two_items_share_a_position() -> None:
     items = [
         _ordered_todo("a", f"SUMMARY:A\r\n{SORT_ORDER_PROPERTY}:5"),
         _ordered_todo("b", f"SUMMARY:B\r\n{SORT_ORDER_PROPERTY}:5"),
+        _ordered_todo("c", f"SUMMARY:C\r\n{SORT_ORDER_PROPERTY}:9"),
     ]
     calendar = Mock()
     calendar.search.return_value = items
 
-    reorder_todos(calendar, ["b", "a"])
+    reorder_todos(calendar, ["c", "a", "b"], "c")
 
-    assert [item.save.call_count for item in items] == [1, 1]
+    assert [item.save.call_count for item in items] == [1, 1, 1]
 
 
 def test_a_scan_reads_the_uid_of_an_object_icalendar_refuses() -> None:
@@ -1593,6 +1574,36 @@ def test_a_move_within_one_account_is_a_single_move() -> None:
     assert source.client.puts == source.client.deletes == []
 
 
+def test_a_move_leaves_another_event_under_the_same_name_alone() -> None:
+    source, target = _move_within_one_account()
+    client = source.client
+    other = EVENT.replace("uid-1", "other")
+    client.stored["https://dav.test/work/uid-1.ics"] = (other, '"e2"')
+
+    with pytest.raises(Refused, match="uid_clash"):
+        move_event(source, target, "uid-1", keep_original=False)
+
+    assert client.stored["https://dav.test/work/uid-1.ics"] == (other, '"e2"')
+    assert client.stored[f"{source.url}uid-1.ics"] == (EVENT, '"e1"')
+
+
+@pytest.mark.parametrize("one_account", [True, False])
+def test_an_event_changed_since_it_was_read_stays_where_it_is(
+    one_account: bool,
+) -> None:
+    source, target, stored = _stored_move()
+    if one_account:
+        source, target = _move_within_one_account()
+        stored = source.event_by_uid.return_value
+    stored.props[dav.GetEtag.tag] = '"e0"'
+
+    with pytest.raises(Refused, match="etag_conflict"):
+        move_event(source, target, "uid-1", keep_original=False)
+
+    assert source.client.stored[f"{source.url}uid-1.ics"] == (EVENT, '"e1"')
+    assert list(target.client.stored) in ([], [f"{source.url}uid-1.ics"])
+
+
 def test_a_move_the_server_refuses_is_made_as_a_copy() -> None:
     source, target = _move_within_one_account()
     source.client.move_status = 502
@@ -1735,7 +1746,7 @@ def test_a_drag_over_a_position_no_float_can_hold_still_lands() -> None:
     calendar = Mock()
     calendar.search.return_value = list(todos.values())
 
-    reorder_todos(calendar, ["b", "a", "c"])
+    reorder_todos(calendar, ["b", "a", "c"], "b")
 
     assert all(todo.save.called for todo in todos.values())
 
@@ -1787,66 +1798,6 @@ def test_a_move_carries_the_text_of_the_event_across_unaltered() -> None:
     move_event(source, target, "uid-1", keep_original=True)
 
     assert str(_component(_written(target)[0])["DESCRIPTION"]) == _TRAP
-
-
-MIXED_RESOURCE = (
-    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//other-client//EN\r\n"
-    "BEGIN:VEVENT\r\nUID:mixed-1\r\nDTSTAMP:20260101T000000Z\r\n"
-    "DTSTART:20260706T090000Z\r\nDTEND:20260706T100000Z\r\n"
-    "SUMMARY:Contract review\r\nSEQUENCE:4\r\nEND:VEVENT\r\n"
-    "BEGIN:VTODO\r\nUID:mixed-1\r\nDTSTAMP:20260101T000000Z\r\n"
-    "SUMMARY:File the contract\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
-)
-
-
-def test_ticking_off_a_todo_leaves_the_event_sharing_its_resource() -> None:
-    """RFC 4791 gives a resource one component type, but one holding both under a
-    single uid does occur."""
-    calendar = Mock()
-    resource = _Resource(MIXED_RESOURCE)
-    calendar.search.return_value = [resource]
-
-    delete_todos(calendar, ["mixed-1"], {})
-
-    resource.delete.assert_not_called()
-    document = ICalCalendar.from_ical(resource.data)
-    assert not document.walk("VTODO")
-    assert str(_component(resource.data)["SUMMARY"]) == "Contract review"
-    # caldav moves a SEQUENCE on the way out whatever it is told.
-    assert int(_component(resource.data)["SEQUENCE"]) == 4
-
-
-def test_deleting_the_event_leaves_the_todo_sharing_its_resource() -> None:
-    calendar = Mock()
-    resource = _Resource(MIXED_RESOURCE)
-    calendar.event_by_uid.return_value = resource
-
-    delete_event(calendar, "mixed-1")
-
-    resource.delete.assert_not_called()
-    document = ICalCalendar.from_ical(resource.data)
-    assert not document.walk("VEVENT")
-    assert str(next(iter(document.walk("VTODO")))["SUMMARY"]) == "File the contract"
-
-
-def test_deleting_the_event_takes_the_timezone_only_it_named_along() -> None:
-    from custom_components.ha_caldav.api import zoned_document
-
-    zoned = ICalCalendar.from_ical(
-        MIXED_RESOURCE.replace(
-            "DTSTART:20260706T090000Z", "DTSTART;TZID=Europe/Berlin:20260706T110000"
-        )
-    )
-    resource = _Resource(zoned_document(zoned).to_ical().decode("utf-8"))
-    assert resource.icalendar_instance.walk("VTIMEZONE")
-    calendar = Mock()
-    calendar.event_by_uid.return_value = resource
-
-    delete_event(calendar, "mixed-1")
-
-    document = ICalCalendar.from_ical(resource.data)
-    assert document.walk("VTODO")
-    assert not document.walk("VTIMEZONE")
 
 
 def test_deleting_the_last_component_removes_the_resource_itself() -> None:
@@ -1953,7 +1904,6 @@ def test_a_new_series_starts_on_the_first_date_its_rule_gives(
 
 
 def test_a_new_series_gets_its_end_in_utc() -> None:
-    # The frontend writes UTC digits without the Z.
     calendar = dav_calendar()
     berlin = ZoneInfo("Europe/Berlin")
 
@@ -2081,6 +2031,7 @@ def test_a_move_whose_copy_landed_unanswered_takes_the_copy_back() -> None:
         move_event(source, target, "uid-1", keep_original=False)
 
     assert target.client.stored == {}
+    assert target.client.delete_headers[0]["Schedule-Reply"] == "F"
     assert list(source.client.stored) == [f"{source.url}uid-1.ics"]
 
 
@@ -2166,7 +2117,7 @@ def test_swapping_two_neighbors_writes_the_one_that_moved_up() -> None:
     }
     calendar.search.return_value = list(todos.values())
 
-    reorder_todos(calendar, ["a", "c", "b", "d"])
+    reorder_todos(calendar, ["a", "c", "b", "d"], "c")
 
     assert [letter for letter, todo in todos.items() if todo.save.called] == ["c"]
     assert _order(todos) == ["a", "c", "b", "d"]
@@ -2278,7 +2229,7 @@ def test_a_reorder_reads_the_todos_and_not_the_events() -> None:
         "b": _ordered_todo("b", f"SUMMARY:b\r\n{SORT_ORDER_PROPERTY}:1024"),
     }
 
-    reorder_todos(_todos_only(todos), ["b", "a"])
+    reorder_todos(_todos_only(todos), ["b", "a"], "b")
 
     assert str(todos["b"].icalendar_component[SORT_ORDER_PROPERTY]) == "-1024"
     todos["a"].save.assert_not_called()
@@ -2602,7 +2553,7 @@ def test_a_dragged_todo_is_no_new_version_and_announced_to_no_one() -> None:
     }
     calendar.search.return_value = list(todos.values())
 
-    reorder_todos(calendar, ["c", "a", "b"])
+    reorder_todos(calendar, ["c", "a", "b"], "c")
 
     moved = todos["c"]
     assert int(moved.icalendar_component["SEQUENCE"]) == 2

@@ -7,6 +7,7 @@ The [README](../README.md#configuration) lists all options. This page describes 
 - A server without TLS needs `http://` in front of its address. The password is then sent unencrypted.
 - A CA bundle, a client certificate and its key can be set under **Certificates**.
 - Once the server refuses the password, the account stops asking the server until you enter the new password.
+- A calendar that is both shared with you and delegated to you is listed twice, and its reminders fire for both. Untick one of the two.
 - When you change the connection, calendars the new server doesn't have are removed from the selection and lose their own settings. If no selected calendar is left, all calendars are included again.
 
 ## Options per calendar
@@ -19,5 +20,4 @@ Only busy events applies to the state, the calendar view, automations and remind
 
 - Renaming a calendar or to-do list in Home Assistant renames it on the server, and its other entities follow.
 - If the account isn't loaded, the server gets the new name as soon as it is.
-- If the account then reaches the calendar another way, such as a share instead of a delegation, the name stays in Home Assistant.
 - The name of a read-only calendar stays in Home Assistant.

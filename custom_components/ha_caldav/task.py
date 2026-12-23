@@ -13,7 +13,7 @@ from functools import partial
 from typing import Any
 
 from homeassistant.util import dt as dt_util
-from icalendar import vDDDTypes, vRecur, vText
+from icalendar import vDDDTypes, vText
 
 from .const import (
     ATTR_ALARMS,
@@ -31,6 +31,7 @@ from .const import (
 from .errors import Refused
 from .extras import (
     apply_extras,
+    as_datetime,
     check_rule,
     date_values,
     framed_rule,
@@ -216,7 +217,7 @@ def apply_fields(
     Only keys present in ``data`` are touched; an explicit None clears one.
     Exceptions of a series move with it.
     """
-    span = _span(vtodo)
+    span, old = _span(vtodo), _anchor(vtodo, exceptions)
     for key in ("summary", "description", "location"):
         if key in data:
             replace_text(vtodo, key, data[key] or None)
@@ -231,25 +232,30 @@ def apply_fields(
         _set_moment(vtodo, "DUE", data["due"])
         if "start" not in data:
             _start_like_due(vtodo, span[1])
-    if "RRULE" in vtodo and "rrule" not in data:
-        _keep_zone(vtodo, span)
     if _span(vtodo) != span:
         _check_span(vtodo)
-        old = next((v for v in span if v is not None), None)
+        if None not in span and "DUE" in vtodo and _span(vtodo)[0] == span[0]:
+            counted = _KEYS.index(counts_from(vtodo, exceptions))
+            if old != span[counted]:
+                old = _span(vtodo)[counted]
         if "RRULE" in vtodo and "rrule" not in data:
-            before = vRecur(dict(vtodo["RRULE"]))
-            move = _move_dates(vtodo, old)
-            _keep_due_days(vtodo, span, before)
+            _check_due_days(vtodo, span, old, exceptions)
+            _keep_zone(vtodo, span[0])
+            move = _move_dates(vtodo, old, exceptions)
             if ("DTSTART" in vtodo) == (span[0] is not None):
                 own = move
             else:
                 own = _mover(span[1], _span(vtodo)[1])
             for exception in exceptions:
                 _shift_exception(exception, move, own)
-        if "RRULE" in vtodo and "rrule" not in data and (anchor := _anchor(vtodo)):
+        if (
+            "RRULE" in vtodo
+            and "rrule" not in data
+            and (anchor := _anchor(vtodo, exceptions))
+        ):
             _date_until(vtodo, old, anchor)
             replace(vtodo, "rrule", framed_rule(vtodo["RRULE"], anchor))
-        if (anchor := _anchor(vtodo)) is not None:
+        if (anchor := _anchor(vtodo, exceptions)) is not None:
             _retype_dates(vtodo, old, anchor)
             if "RECURRENCE-ID" not in vtodo:
                 for exception in exceptions:
@@ -284,12 +290,14 @@ def check_movable(vtodo: Any) -> None:
         raise Refused("exclusion_rule_not_kept")
 
 
-def _move_dates(vtodo: Any, old: Any) -> Callable[[Any], Any] | None:
+def _move_dates(
+    vtodo: Any, old: Any, exceptions: Collection[Any] = ()
+) -> Callable[[Any], Any] | None:
     """Move the EXDATE values and UNTIL of a series along with its start.
 
     Returns how a date of the series moves, None if it stays.
     """
-    move = _mover(old, _anchor(vtodo))
+    move = _mover(old, _anchor(vtodo, exceptions))
     if move is None:
         return None
     values = date_values(vtodo, "EXDATE")
@@ -307,40 +315,30 @@ def _move_dates(vtodo: Any, old: Any) -> Callable[[Any], Any] | None:
 def _mover(old: Any, new: Any) -> Callable[[Any], Any] | None:
     """Return how a date of a series follows its start from old to new.
 
-    By the wall clock of each, so the shift holds across DST. A time without
-    a zone is read in the zone of the start beside it, so it takes the zone
-    of a start that changes zone. None if the dates stay.
+    By the wall clock of the old start, so the shift holds across DST. None if
+    the dates stay.
     """
     if old is None or new is None:
         return None
-    if isinstance(old, datetime) != isinstance(new, datetime):
-        zone = (old.tzinfo if isinstance(old, datetime) else None) or getattr(
-            new, "tzinfo", None
-        )
-        days = _day(new, zone) - _day(old, zone)
-        return partial(_moved_by, delta=days, days=days, zone=zone) if days else None
-    if not isinstance(old, datetime):
-        days = new - old
-        return partial(_moved_by, delta=days, days=days, zone=None) if days else None
-    delta = new.replace(tzinfo=None) - old.replace(tzinfo=None)
-    days = new.date() - old.date()
-    if str(old.tzinfo) == str(new.tzinfo):
-        if not delta:
-            return None
-        return partial(_moved_by, delta=delta, days=days, zone=old.tzinfo)
+    zone = getattr(old, "tzinfo", None)
+    if isinstance(old, datetime) and isinstance(new, datetime):
+        new = _framed(new, zone)
+        delta, days = new - old.replace(tzinfo=None), new.date() - old.date()
+    else:
+        zone = zone or getattr(new, "tzinfo", None)
+        delta = days = _day(new, zone) - _day(old, zone)
+    return partial(_moved_by, delta=delta, days=days, zone=zone) if delta else None
 
-    def reframed(value: Any) -> Any:
-        if not isinstance(value, datetime):
-            return value + days
-        frame = old.tzinfo or dt_util.get_default_time_zone()
-        wall = value if value.tzinfo is None else value.astimezone(frame)
-        wall = wall.replace(tzinfo=None) + delta
-        if value.tzinfo is None and new.tzinfo is None:
-            return wall
-        zone = new.tzinfo or dt_util.get_default_time_zone()
-        return wall.replace(tzinfo=zone).astimezone(value.tzinfo or zone)
 
-    return reframed
+def _framed(value: datetime, zone: Any) -> datetime:
+    """Return the wall clock of a time in a zone, None for a floating one."""
+    if value.tzinfo is None:
+        if zone is None:
+            return value
+        value = value.replace(tzinfo=dt_util.get_default_time_zone())
+    return (value.astimezone(zone) if zone else dt_util.as_local(value)).replace(
+        tzinfo=None
+    )
 
 
 def _moved_by(value: Any, delta: timedelta, days: timedelta, zone: Any) -> Any:
@@ -407,25 +405,6 @@ def _date_until(vtodo: Any, old: Any, anchor: Any) -> None:
     vtodo["RRULE"]["UNTIL"] = [_day(until[0], old.tzinfo)]
 
 
-def _keep_zone(vtodo: Any, span: tuple[Any, ...]) -> None:
-    """Keep a series in the zone it repeats in once it counts from its other date.
-
-    RFC 5545 repeats a rule by the wall clock of the date it counts from.
-    """
-    old = span[0] if span[0] is not None else span[1]
-    key = "DTSTART" if "DTSTART" in vtodo else "DUE"
-    if (span[0] is None) == (key == "DUE") or key not in vtodo:
-        return
-    new = vtodo[key].dt
-    if not isinstance(old, datetime) or not isinstance(new, datetime) or not new.tzinfo:
-        return
-    if old.tzinfo is None:
-        if str(new.tzinfo) != str(dt_util.get_default_time_zone()):
-            replace(vtodo, key, dt_util.as_local(new).replace(tzinfo=None))
-    elif str(old.tzinfo) != str(new.tzinfo):
-        replace(vtodo, key, new.astimezone(old.tzinfo))
-
-
 def _start_like_due(vtodo: Any, old_due: Any) -> None:
     """Give the start the value type the due took, as RFC 5545 3.8.2.3 asks.
 
@@ -445,136 +424,53 @@ def _start_like_due(vtodo: Any, old_due: Any) -> None:
         replace(vtodo, "dtstart", start.date())
 
 
-def _keep_due_days(vtodo: Any, span: tuple[Any, ...], before: Any) -> None:
-    """Keep the days a series is due on when its start is added or cleared.
+_KEYS = ("DTSTART", "DUE")
+_DAY_PARTS = (
+    "BYDAY",
+    "BYMONTH",
+    "BYMONTHDAY",
+    "BYSETPOS",
+    "BYWEEKNO",
+    "BYYEARDAY",
+)
+_SHORTEST_MONTH = 28
 
-    A rule counts from DTSTART, else from DUE (RFC 5545 3.8.5.3), so its day
-    parts move by the days between the two. Refuses what they can't keep.
-    Before is the rule as it was.
-    """
-    old_start, (start, due) = span[0], _span(vtodo)
-    if (old_start is None) == (start is None) or due is None:
+
+def _check_due_days(
+    vtodo: Any, span: tuple[Any, ...], old: Any, exceptions: Collection[Any]
+) -> None:
+    """Refuse to add or clear a start that changes the days a series is due on."""
+    start, due = _span(vtodo)
+    if (span[0] is None) == (start is None) or due is None:
         return
-    counted, counting = (due, start) if start is not None else (old_start, due)
+    if old == span[1] if start is None else counts_from(vtodo, exceptions) == "DUE":
+        return
+    counted, last = _day(span[0] if start is None else start, None), _day(due, None)
     recur = vtodo["RRULE"]
-    moved = _days_moved(recur, counted, counting)
-    if not any(recur.get(part) for part in _DAY_PARTS):
+    if counted != last and (
+        any(recur.get(part) for part in _DAY_PARTS)
+        or (
+            str(recur["FREQ"][0]).upper() in ("MONTHLY", "YEARLY")
+            and (
+                (counted.year, counted.month) != (last.year, last.month)
+                or last.day > _SHORTEST_MONTH
+            )
+        )
+    ):
+        raise Refused("due_days_not_kept")
+
+
+def _keep_zone(vtodo: Any, start: Any) -> None:
+    """Keep a series whose start was cleared in the zone it repeats in.
+
+    Nextcloud Tasks writes a due date in UTC beside the start of another app.
+    """
+    zone = getattr(start, "tzinfo", None)
+    if zone is None or "DTSTART" in vtodo or "DUE" not in vtodo:
         return
-    if start is not None:
-        kept = _dues(before, due, None, due) == _dues(moved, start, start, due)
-    else:
-        kept = _dues(before, old_start, old_start, due) == _dues(moved, due, None, due)
-    if not kept:
-        raise Refused("due_days_not_kept")
-    for part in ("BYDAY", "BYMONTHDAY", "WKST"):
-        if part in moved:
-            recur[part] = moved[part]
-
-
-def _days_moved(recur: Any, counted: Any, counting: Any) -> Any:
-    """Return the rule counted from counting instead, its day parts moved along.
-
-    Refuses a rule whose parts can't move by whole days and keep its dues.
-    """
-    if isinstance(counting, datetime) and any(
-        recur.get(part) and getattr(counted, unit) != getattr(counting, unit)
-        for part, unit in _TIME_PARTS
-    ):
-        raise Refused("due_days_not_kept")
-    moved = vRecur(dict(recur))
-    first = _day(counted, getattr(counted, "tzinfo", None))
-    then = _day(counting, getattr(counting, "tzinfo", None))
-    shift = (then - first).days
-    if not shift:
-        return moved
-    freq = str((recur.get("FREQ") or [""])[0]).upper()
-    interval = int((recur.get("INTERVAL") or [1])[0])
-    monthly = freq in ("MONTHLY", "YEARLY")
-    weekdays = [str(day) for day in recur.get("BYDAY") or ()]
-    monthdays = [int(day) for day in recur.get("BYMONTHDAY") or ()]
-    if (
-        any(recur.get(part) for part in ("BYYEARDAY", "BYWEEKNO"))
-        or any(day[:-2] for day in weekdays)
-        or (recur.get("BYMONTH") and not monthly)
-        or (
-            monthly
-            and weekdays
-            and (interval > 1 or any(recur.get(p) for p in ("BYMONTH", "BYSETPOS")))
-        )
-        or not all(_whole_month(day, day + shift) for day in monthdays)
-        or (
-            monthly
-            and not weekdays
-            and not monthdays
-            and not _own_day_kept(recur, freq, first, then)
-        )
-    ):
-        raise Refused("due_days_not_kept")
-    if weekdays:
-        moved["BYDAY"] = [_WEEKDAYS[(_WEEKDAYS.index(d) + shift) % 7] for d in weekdays]
-    if monthdays:
-        moved["BYMONTHDAY"] = [day + shift for day in monthdays]
-    if weekdays and (
-        "WKST" in recur
-        or (freq == "WEEKLY" and (interval > 1 or recur.get("BYSETPOS")))
-    ):
-        week_start = _WEEKDAYS.index(str((recur.get("WKST") or ["MO"])[0]))
-        moved["WKST"] = [_WEEKDAYS[(week_start + shift) % 7]]
-    return moved
-
-
-def _whole_month(day: int, moved: int) -> bool:
-    """Return whether a day of the month and the one it moves to are in every month."""
-    return (1 <= day <= _SHORTEST and 1 <= moved <= _SHORTEST) or (
-        -_SHORTEST <= day <= -1 and -_SHORTEST <= moved <= -1
-    )
-
-
-def _own_day_kept(recur: Any, freq: str, first: date, then: date) -> bool:
-    """Return whether the day a monthly or yearly rule takes from its start moves whole.
-
-    It does within one month, when every month the rule falls in has both days.
-    """
-    interval = int((recur.get("INTERVAL") or [1])[0])
-    months = {int(month) for month in recur.get("BYMONTH") or ()} or (
-        {(first.month - 1 + step * interval) % 12 + 1 for step in range(12)}
-        if freq == "MONTHLY"
-        else {first.month}
-    )
-    return (
-        (first.year, first.month) == (then.year, then.month)
-        and months <= set(range(1, 13))
-        and max(first.day, then.day) <= min(_LEAST_DAYS[month - 1] for month in months)
-    )
-
-
-_WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
-_LEAST_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
-_DAY_PARTS = ("BYDAY", "BYMONTHDAY", "BYYEARDAY", "BYWEEKNO", "BYSETPOS")
-_TIME_PARTS = (("BYHOUR", "hour"), ("BYMINUTE", "minute"), ("BYSECOND", "second"))
-_SHORTEST = 28
-_COMPARED_DAYS = 400
-_MOST_COMPARED = 2000
-
-
-def _dues(recur: Any, anchor: Any, start: Any, due: Any) -> list[date]:
-    """Return the days a rule counted from an anchor is due on, through a start."""
-    last = to_utc(due) + timedelta(days=_COMPARED_DAYS)
-    frame = getattr(due, "tzinfo", None)
-    found: list[date] = []
-    for slot in rule_from(recur, anchor):
-        if start is None:
-            value = slot if isinstance(due, datetime) else slot.date()
-        elif not isinstance(start, datetime):
-            value = due + (slot.date() - start)
-        else:
-            zone = start.tzinfo
-            wall = slot.astimezone(zone).replace(tzinfo=None) if zone else slot
-            value = shifted(due, wall - start.replace(tzinfo=None), zone)
-        if to_utc(value) > last or len(found) == _MOST_COMPARED:
-            break
-        found.append(_day(value, frame))
-    return found
+    due = vtodo["DUE"].dt
+    if getattr(due, "tzinfo", None) is not None:
+        replace(vtodo, "due", due.astimezone(zone))
 
 
 def _day(value: Any, zone: Any) -> date:
@@ -588,14 +484,16 @@ def _day(value: Any, zone: Any) -> date:
 def _set_moment(vtodo: Any, name: str, value: Any) -> None:
     """Write a time in the zone, or the floating form, already stored.
 
-    Core hands every time back in its own zone.
+    That of the other date where this one is new. Core hands every time back
+    in its own zone.
     """
     if value is None:
         vtodo.pop(name, None)
         return
-    old = vtodo[name].dt if name in vtodo else None
+    other = "DUE" if name == "DTSTART" else "DTSTART"
+    old = next((vtodo[key].dt for key in (name, other) if key in vtodo), None)
     if isinstance(old, datetime) and isinstance(value, datetime):
-        if to_utc(old) == to_utc(value):
+        if name in vtodo and to_utc(old) == to_utc(value):
             return
         if old.tzinfo is None:
             value = dt_util.as_local(value).replace(tzinfo=None)
@@ -605,7 +503,7 @@ def _set_moment(vtodo: Any, name: str, value: Any) -> None:
 
 
 def _span(vtodo: Any) -> tuple[Any, ...]:
-    return tuple(vtodo[key].dt if key in vtodo else None for key in ("DTSTART", "DUE"))
+    return tuple(vtodo[key].dt if key in vtodo else None for key in _KEYS)
 
 
 def _check_span(vtodo: Any) -> None:
@@ -659,8 +557,42 @@ def _retyped(value: Any, old: Any, anchor: date) -> Any:
     return value
 
 
-def _anchor(vtodo: Any) -> date | None:
-    return next((vtodo[key].dt for key in ("DTSTART", "DUE") if key in vtodo), None)
+def counts_from(vtodo: Any, exceptions: Collection[Any] = ()) -> str:
+    """Return the date the rule of a to-do counts from.
+
+    RFC 5545 3.8.5.3 has it count from DTSTART, Tasks.org and Nextcloud Tasks
+    count from DUE. So does a rule naming the day of either, unless an EXDATE or
+    RECURRENCE-ID names an occurrence by its start.
+    """
+    if "DTSTART" not in vtodo:
+        return "DUE"
+    if "RRULE" not in vtodo or "DUE" not in vtodo:
+        return "DTSTART"
+    if not _on_rule(vtodo, "DTSTART"):
+        return "DUE"
+    if (
+        exceptions
+        or "EXDATE" in vtodo
+        or not any(vtodo["RRULE"].get(part) for part in _DAY_PARTS)
+        or _day(vtodo["DTSTART"].dt, None) == _day(vtodo["DUE"].dt, None)
+    ):
+        return "DTSTART"
+    return "DUE" if _on_rule(vtodo, "DUE") else "DTSTART"
+
+
+def _on_rule(vtodo: Any, key: str) -> bool:
+    moment = vtodo[key].dt
+    slot = as_datetime(moment)
+    try:
+        rule = rule_from(vtodo["RRULE"], moment).replace(count=None, until=slot)
+        return slot in rule
+    except Refused, TypeError, ValueError:
+        return key == "DTSTART"
+
+
+def _anchor(vtodo: Any, exceptions: Collection[Any] = ()) -> date | None:
+    key = counts_from(vtodo, exceptions)
+    return vtodo[key].dt if key in vtodo else None
 
 
 def _set_rule(vtodo: Any, rrule: str | None) -> None:
@@ -680,7 +612,9 @@ def _set_rule(vtodo: Any, rrule: str | None) -> None:
     old = vtodo.get("RRULE")
     replace(vtodo, "rrule", recur)
     if old is None or rule_parts(old) != rule_parts(recur):
-        move_onto_rule(vtodo, recur, ("DTSTART", "DUE"))
+        move_onto_rule(
+            vtodo, recur, _KEYS if counts_from(vtodo) == "DTSTART" else _KEYS[::-1]
+        )
 
 
 def _anchored(vtodo: Any, alarms: list[Any]) -> list[Any]:

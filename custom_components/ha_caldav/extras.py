@@ -191,8 +191,7 @@ def _aligned(recur: Any, dtstart: datetime | date) -> str:
 def framed_rule(recur: Any, dtstart: datetime | date) -> Any:
     """Return the rule with its UNTIL in the form RFC 5545 3.3.10 ties to DTSTART.
 
-    The Home Assistant editor writes the UNTIL of a zoned series as UTC digits
-    without the Z. A DATE beside a timed start ends with the last second of it.
+    A DATE beside a timed start ends with the last second of it.
     """
     values = recur.get("UNTIL")
     if not values:

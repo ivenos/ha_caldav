@@ -196,6 +196,10 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
                 addresses=self.addresses,
                 spared=spared,
                 moved_on=moved,
+                listed={
+                    each: (self.coordinator.todo_etags.get(each), due)
+                    for each, (due, _) in seen.items()
+                },
             )
         finally:
             for each in moved:
@@ -239,7 +243,7 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
                 return
             place = 0 if previous_uid is None else wanted.index(previous_uid) + 1
             wanted.insert(place, uid)
-            reorder_todos(self.calendar, wanted)
+            reorder_todos(self.calendar, wanted, uid)
 
         # A renumbering rewrites every item.
         await self.async_write(reorder, "reorder", forget=("todo_etags", tuple(order)))

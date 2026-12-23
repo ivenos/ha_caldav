@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 import logging
-from math import isfinite
+from math import inf, isfinite
 import re
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -45,6 +46,7 @@ from .const import (
     ATTR_PARENT_UID,
     ATTR_PERCENT_COMPLETE,
     EVENT_ATTRIBUTES,
+    SORT_ORDER_EPOCH,
     SORT_ORDER_PROPERTY,
 )
 from .errors import NETWORK_ERRORS, WRITE_ERRORS, Refused, rejected
@@ -63,12 +65,15 @@ from .extras import (
     replace,
     rule_from,
     shifted,
+    to_utc,
 )
 from .task import (
+    SETTLED,
     Tree,
     apply_fields,
     check_movable,
     closed,
+    counts_from,
     names_slot,
     parent_uid,
     set_parent,
@@ -202,7 +207,7 @@ def _scan(calendar: caldav.Calendar, todo: bool | None) -> Iterator[tuple[Any, s
 
 
 _UID_LINE = re.compile(r"^UID:(.*)$", re.MULTILINE)
-_FOLD = re.compile(r"\r?\n[ \t]")
+FOLD = re.compile(r"\r?\n[ \t]")
 
 
 def _raw_uid(item: Any) -> str:
@@ -212,7 +217,7 @@ def _raw_uid(item: Any) -> str:
     Outlook writes is 112 characters.
     """
     try:
-        text = _FOLD.sub("", str(item.data))
+        text = FOLD.sub("", str(item.data))
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Could not read an object at all: %s", err)
         return ""
@@ -306,6 +311,7 @@ def update_todo(
     addresses: list[str] | None = None,
     spared: Collection[str] = (),
     moved_on: set[str] | None = None,
+    listed: Mapping[str, tuple[str | None, Any]] | None = None,
 ) -> None:
     """Apply changed fields to an existing to-do item.
 
@@ -316,19 +322,23 @@ def update_todo(
 
     Spared are the items whose occurrence, as the caller saw it, an earlier
     write already completed: a tick leaves them and what is below them as
-    they are. Moved on collects the uids this write moves on to their next
-    occurrence, each once it is written.
+    they are. So it does where another app moved a recurring item on since it
+    was listed with that etag and due date. Moved on collects the uids this
+    write moves on to their next occurrence, each once it is written.
     """
-    if uid in spared and status_asked(data) == "COMPLETED":
-        data = {key: value for key, value in data.items() if key not in _TICK}
-        if not data:
-            return
+    listed = listed or {}
     if as_shown:
         data = {"summary": "", "due": None, "description": None, **data}
     quiet = only_personal(data)
     todo = object_by_uid(calendar, uid, todo=True)
     tag = held_etag(todo, expected_etag)
     vtodo, shown = _shown_of(todo)
+    if status_asked(data) == "COMPLETED" and (
+        uid in spared or _moved_elsewhere(todo, vtodo, shown, listed.get(uid))
+    ):
+        data = {key: value for key, value in data.items() if key not in _TICK}
+        if not data:
+            return
     was_closed = closed(shown)
     # Only on the move to done: core sends the status along with every edit.
     closing = status_asked(data) == "COMPLETED" and not was_closed
@@ -376,6 +386,7 @@ def update_todo(
                 addresses,
                 spared,
                 moved_on,
+                listed,
             )
         elif reopening and parent in tree.parents:
             above = [parent, *tree.ancestors(parent)]
@@ -391,31 +402,44 @@ def _shown_of(resource: Any) -> tuple[Any, Any]:
 
     That is the override of the master's current occurrence where there is
     one, as coordinator.shown_occurrence finds it. A series that excludes its
-    own start first moves on to the occurrence the list shows, unless it
-    can't move; a write that moves it is refused then.
+    own start, or had it completed elsewhere, first moves on to the occurrence
+    the list shows, unless it can't move; a write that moves it is refused then.
     """
-    master = collapse_repeated(vtodo_of(resource))
+    document = resource.icalendar_instance
+    master = vtodo_of(resource)
+    done = done_dates(document)
     slot = None
-    if _start_excluded(master):
+    if _start_excluded(master, done):
         try:
-            _roll_todo(master)
+            _roll_todo(master, document)
         except Refused:
-            slot = first_slot(master)
+            slot = first_slot(master, done)
     anchor = slot or next(
         (master[key].dt for key in ("DTSTART", "DUE") if key in master), None
     )
-    for component in resource.icalendar_instance.walk("VTODO"):
+    for component in document.walk("VTODO"):
         held = component.get("RECURRENCE-ID")
-        if (
-            component is not master
-            and names_slot(getattr(_first(held), "dt", None), anchor)
-            and not (closed(component) and not closed(master))
+        if component is not master and names_slot(
+            getattr(_first(held), "dt", None), anchor
         ):
-            return master, collapse_repeated(component)
+            return master, component
     return master, master
 
 
-def _start_excluded(vtodo: Any) -> bool:
+def done_dates(document: Any) -> list[Any]:
+    """Return the occurrences of a to-do another client completed on their own.
+
+    Thunderbird leaves the series where it is and stores each one under its
+    RECURRENCE-ID.
+    """
+    return [
+        _first(component["RECURRENCE-ID"]).dt
+        for component in document.walk("VTODO")
+        if "RECURRENCE-ID" in component and closed(component)
+    ]
+
+
+def _start_excluded(vtodo: Any, done: Collection[Any] = ()) -> bool:
     """Return whether an open recurring to-do's series excludes its own start."""
     anchor_key = "DTSTART" if "DTSTART" in vtodo else "DUE"
     if closed(vtodo) or "RRULE" not in vtodo or anchor_key not in vtodo:
@@ -425,27 +449,42 @@ def _start_excluded(vtodo: Any) -> bool:
     try:
         check_expandable(vtodo["RRULE"], anchor)
         rule = rule_from(vtodo["RRULE"], anchor)
-        occurrences = _occurrences(vtodo, rule.replace(count=None, until=start), start)
+        occurrences = _occurrences(
+            vtodo, rule.replace(count=None, until=start), start, done
+        )
         occurrences.rdate(start)
         return start not in occurrences
     except Refused, TypeError, ValueError:
         return False
 
 
-def first_slot(vtodo: Any) -> datetime | None:
+def first_slot(vtodo: Any, done: Collection[Any] = ()) -> datetime | None:
     """Return the occurrence an open series is on when that is not its start.
 
-    That is the first occurrence after a start the series excludes.
+    That is the first occurrence left after a start the series excludes or
+    that is done.
     """
-    if not _start_excluded(vtodo):
+    if not _start_excluded(vtodo, done):
         return None
     anchor = vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt
     start = as_datetime(anchor)
     try:
         rule = rule_from(vtodo["RRULE"], anchor)
-        return _occurrences(vtodo, rule, start).after(start)
+        return _occurrences(vtodo, rule, start, done).after(start)
     except Refused, TypeError, ValueError:
         return None
+
+
+def _moved_elsewhere(
+    resource: Any, vtodo: Any, shown: Any, listed: tuple[str | None, Any] | None
+) -> bool:
+    etag, due = listed or (None, None)
+    held = resource.props.get(dav.GetEtag.tag)
+    if None in (etag, due, held) or "RRULE" not in vtodo or "DUE" not in shown:
+        return False
+    return _comparable_etag(held) != _comparable_etag(etag) and (
+        to_utc(shown["DUE"].dt) > to_utc(due)
+    )
 
 
 def _rolled(resource: Any, vtodo: Any, shown: Any) -> bool:
@@ -460,7 +499,7 @@ def _rolled(resource: Any, vtodo: Any, shown: Any) -> bool:
         if "RDATE" in vtodo:
             raise Refused("added_dates_not_kept")
         return False
-    if not _roll_todo(vtodo):
+    if not _roll_todo(vtodo, resource.icalendar_instance):
         return False
     if shown is not vtodo:
         instance = resource.icalendar_instance
@@ -520,6 +559,7 @@ def _close_below(
     addresses: list[str] | None = None,
     spared: Collection[str] = (),
     moved_on: set[str] | None = None,
+    listed: Mapping[str, tuple[str | None, Any]] | None = None,
 ) -> None:
     """Close the open subtasks of an item, and theirs, the deepest first.
 
@@ -531,7 +571,12 @@ def _close_below(
     for each in tree.descendants(uid):
         resource = by_uid[each]
         vtodo, shown = _shown_of(resource)
-        if tree.parents[each] in kept or each in spared or closed(shown):
+        if (
+            tree.parents[each] in kept
+            or each in spared
+            or closed(shown)
+            or _moved_elsewhere(resource, vtodo, shown, (listed or {}).get(each))
+        ):
             kept.add(each)
         else:
             open_ones.append((each, resource, vtodo, shown))
@@ -587,32 +632,6 @@ def series_vtodo(document: Any) -> Any:
     return next((item for item in found if "RECURRENCE-ID" not in item), found[0])
 
 
-# RFC 5545 3.6.1 and 3.6.2 allow each of these once; RFC 2445-era clients
-# wrote some twice, and icalendar then hands back a list.
-_SINGLE = (
-    "COMPLETED",
-    "DTEND",
-    "DTSTART",
-    "DUE",
-    "DURATION",
-    "PERCENT-COMPLETE",
-    "RECURRENCE-ID",
-    "RRULE",
-    "SEQUENCE",
-    "STATUS",
-    "UID",
-)
-
-
-def collapse_repeated(component: Any) -> Any:
-    """Reduce every repeated single-value property of a component to its first."""
-    for key in _SINGLE:
-        if isinstance(value := component.get(key), list) and value:
-            _LOGGER.debug("Keeping the first of %s repeated %s", len(value), key)
-            component[key] = value[0]
-    return component
-
-
 def _save_todo(todo: Any, tag: str | None, quiet: bool = False) -> None:
     """Write a to-do back to the resource it was read from."""
     # A due date may reference a zone the stored item never defined.
@@ -620,23 +639,22 @@ def _save_todo(todo: Any, tag: str | None, quiet: bool = False) -> None:
     put_resource(todo, tag, quiet=quiet)
 
 
-def reorder_todos(calendar: caldav.Calendar, uids: list[str]) -> None:
-    """Write the given order onto the items.
+def reorder_todos(calendar: caldav.Calendar, uids: list[str], moved: str) -> None:
+    """Write the given order onto the items, moved being the one dragged.
 
-    Core sends the whole ordering for a single drag, so the moved item is
-    picked out and given a number between its new neighbors; renumbering
-    everything would be a PUT per item.
+    It gets a number between its new neighbors; renumbering everything would
+    be a PUT per item.
     """
     by_uid = {uid: item for item, uid in _scan(calendar, todo=True)}
     # An item deleted between the drag and this write is nothing to order.
     known = [uid for uid in uids if uid in by_uid]
+    if moved not in known:
+        return
     positions = {uid: _sort_position(vtodo_of(by_uid[uid])) for uid in known}
-    stored = _stored_order(known, positions)
-    if stored == known:
+    if _ascending([positions[uid] for uid in known]):
         return
     if (
-        stored is not None
-        and (moved := _single_move(stored, known)) is not None
+        _ascending([positions[uid] for uid in known if uid != moved])
         and (place := _between(known, positions, moved)) is not None
     ):
         _write_position(by_uid[moved], place)
@@ -648,36 +666,14 @@ def reorder_todos(calendar: caldav.Calendar, uids: list[str]) -> None:
             _write_position(by_uid[uid], index * _SORT_GAP)
 
 
-def _stored_order(
-    known: list[str], positions: dict[str, float | None]
-) -> list[str] | None:
-    """Return the order the stored positions give, or None if it is ambiguous.
+def _ascending(positions: list[float | None]) -> bool:
+    """Return whether every item has a number above the one before it.
 
-    Two items on one number are separated by whatever the server listed
-    first, which no tie-break here reproduces.
+    Two items on one number are separated by whatever the server listed first.
     """
-    if any(position is None for position in positions.values()):
-        return None
-    stored = list(positions.values())
-    if len(set(stored)) != len(stored):
-        return None
-    return sorted(known, key=lambda uid: (positions[uid], uid))
-
-
-def _single_move(now: list[str], wanted: list[str]) -> str | None:
-    """Return the one uid whose move turns the stored order into this one."""
-    candidates = dict.fromkeys(
-        side[index]
-        for index in range(len(now))
-        for side in (wanted, now)
-        if now[index] != wanted[index]
-    )
-    for candidate in candidates:
-        if [uid for uid in now if uid != candidate] == [
-            uid for uid in wanted if uid != candidate
-        ]:
-            return candidate
-    return None
+    if any(position is None for position in positions):
+        return False
+    return all(low < high for low, high in pairwise(positions))
 
 
 def _between(
@@ -697,58 +693,55 @@ def _between(
 
 def _write_position(todo: Any, position: int) -> None:
     tag = held_etag(todo, None)
-    vtodo = collapse_repeated(vtodo_of(todo))
+    vtodo = vtodo_of(todo)
     vtodo[SORT_ORDER_PROPERTY] = str(position)
     stamp(vtodo, personal=True)
     _save_todo(todo, tag, quiet=True)
 
 
 def _sort_position(vtodo: Any) -> float | None:
-    """Return the stored sort position, or None where there is no usable one.
+    """Return the position the list shows a to-do at, None where that is no number.
 
-    int(inf) raises OverflowError, which is not a ValueError.
+    One without its own takes the one of its creation, but as a subtask follows
+    its parent.
     """
     try:
         position = float(str(vtodo[SORT_ORDER_PROPERTY]))
     except KeyError, TypeError, ValueError:
+        position = inf
+    if isfinite(position):
+        return position
+    created = getattr(vtodo.get("CREATED"), "dt", None)
+    if created is None or parent_uid(vtodo) is not None:
         return None
-    return position if isfinite(position) else None
-
-
-def delete_components(
-    resource: Any, kind: str, tag: str | None = None, quiet: bool = False
-) -> None:
-    """Remove the components of one kind, and the resource once none is left.
-
-    A resource may hold a VEVENT beside a VTODO under one uid, and both
-    halves of the collection then list their own.
-    """
-    instance = resource.icalendar_instance
-    kept = [item for item in instance.subcomponents if item.name != kind]
-    if not any(item.name != "VTIMEZONE" for item in kept):
-        delete_resource(resource, tag, quiet)
-        return
-    _LOGGER.debug("Removing the %s of a resource that holds more than one kind", kind)
-    instance.subcomponents = kept
-    # A zone only the removed component referenced must not stay behind.
-    resource.icalendar_instance = zoned_document(instance)
-    put_resource(resource, tag, quiet=quiet)
+    return to_utc(created).timestamp() - SORT_ORDER_EPOCH
 
 
 def delete_todos(
     calendar: caldav.Calendar, uids: list[str], etags: dict[str, str]
 ) -> None:
-    """Delete to-do items and their subtasks, every etag checked first."""
+    """Delete to-do items and their subtasks, every etag checked first.
+
+    One that is done leaves its open subtasks: core clears the completed items
+    of a list by naming each.
+    """
     by_uid, tree = _todo_tree(calendar)
     doomed: dict[str, None] = {}
     for uid in uids:
         if uid not in by_uid:
             raise NotFoundError(f"{uid} not found on server")
+        below = tree.descendants(uid)
+        if below and _status(by_uid[uid]) in SETTLED:
+            kept: set[str | None] = set()
+            for each in below:
+                if tree.parents[each] in kept or _status(by_uid[each]) not in SETTLED:
+                    kept.add(each)
+            below = [each for each in below if each not in kept]
         # The deepest first, so what a failure leaves behind still has its parent.
-        doomed.update(dict.fromkeys([*reversed(tree.descendants(uid)), uid]))
+        doomed.update(dict.fromkeys([*reversed(below), uid]))
     tags = {uid: held_etag(by_uid[uid], etags.get(uid)) for uid in doomed}
     for uid in doomed:
-        delete_components(by_uid[uid], "VTODO", tags[uid])
+        delete_resource(by_uid[uid], tags[uid])
 
 
 def move_todo(
@@ -797,9 +790,7 @@ def move_todo(
     pending = list(moved)
     try:
         while pending:
-            delete_components(
-                by_uid[pending[-1]], "VTODO", tags[pending[-1]], quiet=True
-            )
+            delete_resource(by_uid[pending[-1]], tags[pending[-1]], quiet=True)
             pending.pop()
     except WRITE_ERRORS:
         # The server may have deleted it before the timeout.
@@ -1302,24 +1293,18 @@ def export_ics(calendar: caldav.Calendar, uid: str | None) -> str:
         return body.replace("\r\n", "\n").replace("\n", "\r\n")
     components: list[Any] = []
     zones: dict[str, Any] = {}
-    seen: set[str] = set()
     for item in (
         *calendar.search(event=True),
         *calendar.search(todo=True, include_completed=True),
         *calendar.search(journal=True),
     ):
-        # A resource holding both kinds answers both filters.
-        url = str(getattr(item, "url", "") or "")
-        if url and url in seen:
-            continue
-        seen.add(url)
         try:
             instance = item.icalendar_instance
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Leaving an object out of the export: %s", err)
             continue
         if unreadable := _unreadable(instance):
-            _LOGGER.warning("Exporting %s without its %s lines", url, unreadable)
+            _LOGGER.warning("Exporting %s without its %s lines", item.url, unreadable)
         subcomponents = instance.subcomponents
         for component in subcomponents:
             if component.name == "VTIMEZONE":
@@ -1468,13 +1453,20 @@ def delete_calendar(calendar: caldav.Calendar) -> None:
     calendar.delete()
 
 
-def _roll_todo(vtodo: Any) -> bool:
+# What Apple Reminders writes as the time of a reminder tied to a place.
+_NO_TIME = datetime(1976, 4, 1, 0, 55, 45, tzinfo=UTC)
+
+
+def _roll_todo(vtodo: Any, document: Any) -> bool:
     """Advance a recurring to-do to its next occurrence; False if none remains.
 
-    The series keeps the occurrences it had, less the one completed.
+    The series keeps the occurrences it had, less the one completed and those
+    done already.
     """
     check_movable(vtodo)
-    anchor_key = "DTSTART" if "DTSTART" in vtodo else "DUE"
+    done = done_dates(document)
+    exceptions = [each for each in document.walk("VTODO") if "RECURRENCE-ID" in each]
+    anchor_key = counts_from(vtodo, exceptions)
     if anchor_key not in vtodo:
         return False
     anchor = vtodo[anchor_key].dt
@@ -1483,7 +1475,7 @@ def _roll_todo(vtodo: Any) -> bool:
     rrule = vtodo["RRULE"]
     try:
         rule = rule_from(rrule, anchor)
-        following = _occurrences(vtodo, rule, start).after(start)
+        following = _occurrences(vtodo, rule, start, done).after(start)
         if following is None:
             return False
         recur = _counted_down(rrule, rule, start, following)
@@ -1497,10 +1489,15 @@ def _roll_todo(vtodo: Any) -> bool:
     span = {key: vtodo[key].dt for key in ("DTSTART", "DUE") if key in vtodo}
     for key, value in span.items():
         replace(vtodo, key.lower(), shifted(value, delta, zone))
-    if "DTSTART" in span and (
+    if anchor_key == "DTSTART" and (
         due := exact_due(span["DTSTART"], span.get("DUE"), vtodo["DTSTART"].dt)
     ):
         replace(vtodo, "due", due)
+    for alarm in vtodo.walk("VALARM"):
+        trigger = alarm.get("TRIGGER")
+        at = getattr(trigger, "dt", None)
+        if isinstance(at, datetime) and at != _NO_TIME:
+            trigger.dt = shifted(at, delta, zone)
     if recur is not rrule:
         replace(vtodo, "rrule", recur)
     _reset_status(vtodo)
@@ -1537,23 +1534,25 @@ def _wall_delta(start: datetime, following: datetime) -> timedelta:
     )
 
 
-def _occurrences(vtodo: Any, rule: Any, start: datetime) -> rruleset:
-    """Return the rule with the item's own EXDATE values applied."""
+def _occurrences(
+    vtodo: Any, rule: Any, start: datetime, done: Collection[Any] = ()
+) -> rruleset:
+    """Return the rule without the item's own EXDATE values and those done."""
     occurrences = rruleset()
     occurrences.rrule(rule)
-    _exclude_dates(occurrences, vtodo, start, rule)
+    _exclude_dates(occurrences, [*date_values(vtodo, "EXDATE"), *done], start, rule)
     return occurrences
 
 
 def _exclude_dates(
-    occurrences: rruleset, vtodo: Any, start: datetime, rule: Any
+    occurrences: rruleset, excluded: list[Any], start: datetime, rule: Any
 ) -> None:
-    """Apply the EXDATE values of an item to the occurrences of a rule.
+    """Take excluded dates out of the occurrences of a rule.
 
     An EXDATE that is a date beside a timed start excludes that whole day.
     """
     days = []
-    for value in date_values(vtodo, "EXDATE"):
+    for value in excluded:
         if isinstance(value, datetime):
             occurrences.exdate(_like(value, start))
         else:

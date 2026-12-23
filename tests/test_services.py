@@ -18,7 +18,6 @@ import icalendar
 from icalendar import Calendar as ICalCalendar
 import pytest
 from pytest_homeassistant.common import MockConfigEntry, MockUser
-import vobject
 import voluptuous as vol
 
 from custom_components.ha_caldav.connection import calendar_key
@@ -28,7 +27,7 @@ from custom_components.ha_caldav.const import (
     CONF_READ_ONLY,
     DOMAIN,
 )
-from custom_components.ha_caldav.coordinator import UNFILTERED
+from custom_components.ha_caldav.coordinator import UNFILTERED, components_of
 from custom_components.ha_caldav.services import (
     CREATE_JOURNAL_SCHEMA,
     DELETE_CALENDAR_SCHEMA,
@@ -65,8 +64,7 @@ def _record_writes(calendar: Mock) -> None:
 
 
 def _search_item(summary: str) -> Mock:
-    item = Mock()
-    item.vobject_instance = vobject.readOne(ICS.replace("Standup", summary))
+    item = stored(ICS.replace("Standup", summary))
     return item
 
 
@@ -96,7 +94,9 @@ def _managed(entry, name: str):
     return next(item for item in entry.runtime_data.calendars if item.name == name)
 
 
-async def test_search_returns_what_the_server_matched(hass: HomeAssistant) -> None:
+async def test_search_returns_the_events_that_carry_the_text(
+    hass: HomeAssistant,
+) -> None:
     calendar = _calendar("Personal")
     await _setup(hass, [calendar])
     calendar.search.return_value = [_search_item("Dentist")]
@@ -111,16 +111,18 @@ async def test_search_returns_what_the_server_matched(hass: HomeAssistant) -> No
 
     events = result["calendar.personal"]["events"]
     assert [event["summary"] for event in events] == ["Dentist"]
-    assert calendar.search.call_args.kwargs["summary"] == "dent"
-    assert calendar.search.call_args.kwargs["event"] is True
-    assert "post_filter" not in calendar.search.call_args.kwargs
+    assert calendar.search.call_args.kwargs == {"event": True, **UNFILTERED}
 
 
 async def test_search_can_target_another_field(hass: HomeAssistant) -> None:
     calendar = _calendar("Personal")
     await _setup(hass, [calendar])
+    calendar.search.return_value = [
+        stored(ICS),
+        stored(ICS.replace("SUMMARY:Standup", "SUMMARY:Trip\r\nLOCATION:Berlin")),
+    ]
 
-    await hass.services.async_call(
+    result = await hass.services.async_call(
         DOMAIN,
         "search_events",
         {
@@ -132,7 +134,8 @@ async def test_search_can_target_another_field(hass: HomeAssistant) -> None:
         return_response=True,
     )
 
-    assert calendar.search.call_args.kwargs["location"] == "Berlin"
+    events = result["calendar.personal"]["events"]
+    assert [event["summary"] for event in events] == ["Trip"]
 
 
 async def test_free_busy_flattens_the_periods(hass: HomeAssistant) -> None:
@@ -1020,6 +1023,8 @@ async def test_a_read_only_calendar_refuses_every_write_service(
         ("delete_event", {"uid": "uid-1"}),
         ("import_ics", {"ics": ICS}),
         ("set_calendar_color", {"color": "#00679e"}),
+        ("share_calendar", {"user": "ann"}),
+        ("unshare_calendar", {"user": "ann"}),
         ("move_event", {"uid": "uid-1", "target_entity_id": "calendar.personal"}),
         ("respond_to_invitation", {"uid": "uid-1", "response": "accept"}),
         ("create_journal", {"summary": "x"}),
@@ -1101,6 +1106,25 @@ async def test_pushing_a_color_makes_the_entity_follow_the_server_again(
 
     assert entity._picked is False
     assert calendar.set_properties.call_count == 1
+
+
+async def test_a_color_set_on_the_to_do_list_makes_the_calendar_follow_the_server(
+    hass: HomeAssistant,
+) -> None:
+    """Core hands an action its entities in no fixed order, so a call on both may
+    run for the list alone."""
+    await _setup(hass, [_calendar("Personal")])
+    entity = hass.data["entity_components"]["calendar"].get_entity("calendar.personal")
+    entity._picked = True
+
+    await hass.services.async_call(
+        DOMAIN,
+        "set_calendar_color",
+        {"entity_id": "todo.personal", "color": "#123456"},
+        blocking=True,
+    )
+
+    assert entity._picked is False
 
 
 async def test_an_event_that_ends_before_it_starts_is_refused(
@@ -1489,9 +1513,9 @@ async def test_a_search_is_read_off_the_event_loop(hass: HomeAssistant) -> None:
     seen: list[str] = []
     original = services._found_events
 
-    def record(cal, criteria):
+    def record(*args):
         seen.append(threading.current_thread().name)
-        return original(cal, criteria)
+        return original(*args)
 
     with patch.object(services, "_found_events", record):
         await hass.services.async_call(
@@ -1715,11 +1739,10 @@ async def test_a_search_hit_the_read_path_cannot_place_is_left_out(
     """A server matches a text search on the resource, not on the component."""
     calendar = _calendar("Personal")
     await _setup(hass, [calendar])
-    todo_only = Mock()
-    todo_only.vobject_instance = vobject.readOne(
+    todo_only = stored(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
         "BEGIN:VTODO\r\nUID:uid-2\r\nDTSTAMP:20260101T000000Z\r\n"
-        "SUMMARY:Slides\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        "SUMMARY:Dentist\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
     )
     calendar.search.return_value = [todo_only, _search_item("Dentist")]
 
@@ -1937,8 +1960,7 @@ async def test_moving_onto_a_calendar_the_account_no_longer_holds_is_refused(
 async def test_search_returns_the_extra_properties(hass: HomeAssistant) -> None:
     calendar = _calendar("Personal")
     await _setup(hass, [calendar])
-    item = Mock()
-    item.vobject_instance = vobject.readOne(
+    item = stored(
         ICS.replace(
             "SUMMARY:Standup", "SUMMARY:Standup\r\nURL:https://meet.example.com/x"
         )
@@ -2014,14 +2036,133 @@ async def test_one_series_that_cannot_be_expanded_leaves_the_other_matches(
     ]
 
 
+@pytest.mark.parametrize(
+    "window",
+    [{}, {"start": "2026-07-01T00:00:00+00:00", "end": "2026-07-31T00:00:00+00:00"}],
+)
+async def test_a_search_does_not_tell_upper_and_lower_case_apart(
+    hass: HomeAssistant, window: dict[str, str]
+) -> None:
+    calendar = _calendar("Personal")
+    await _setup(hass, [calendar])
+
+    def search(**query: str) -> list[Mock]:
+        # caldav filters by text with upper and lower case kept apart.
+        return [stored(ICS)] if query.get("summary", "Standup") in "Standup" else []
+
+    calendar.search.side_effect = search
+
+    async def found(text: str) -> list[str]:
+        response = await hass.services.async_call(
+            DOMAIN,
+            "search_events",
+            {"entity_id": "calendar.personal", "text": text, **window},
+            blocking=True,
+            return_response=True,
+        )
+        return [event["summary"] for event in response["calendar.personal"]["events"]]
+
+    assert await found("standUP") == ["Standup"]
+    assert await found("lunch") == []
+
+
+@pytest.mark.parametrize(
+    ("line", "text"),
+    [
+        ("SUMMARY:Annual board mee\r\n ting", "Board Meeting"),
+        ("SUMMARY:Lunch\\, late", "lunch, LATE"),
+        ("SUMMARY:Lunch\\: late", "lunch: LATE"),
+        ('SUMMARY:The \\"late\\" lunch', '"LATE" lunch'),
+        ("SUMMARY:x\r\nDESCRIPTION:one\\ntwo", "one\ntwo"),
+    ],
+)
+async def test_a_search_finds_a_text_however_the_server_folds_or_escapes_it(
+    hass: HomeAssistant, line: str, text: str
+) -> None:
+    calendar = _calendar("Personal")
+    await _setup(hass, [calendar])
+    calendar.search.return_value = [stored(ICS.replace("SUMMARY:Standup", line))]
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        "search_events",
+        {
+            "entity_id": "calendar.personal",
+            "text": text,
+            "field": "description" if "\n" in text else "summary",
+        },
+        blocking=True,
+        return_response=True,
+    )
+
+    assert len(response["calendar.personal"]["events"]) == 1
+
+
+async def test_a_search_parses_only_objects_that_hold_the_text(
+    hass: HomeAssistant,
+) -> None:
+    calendar = _calendar("Personal")
+    await _setup(hass, [calendar])
+    other = stored("this is no calendar")
+    calendar.search.return_value = [other, stored(ICS)]
+
+    with patch(
+        "custom_components.ha_caldav.services.components_of", wraps=components_of
+    ) as parsed:
+        response = await hass.services.async_call(
+            DOMAIN,
+            "search_events",
+            {"entity_id": "calendar.personal", "text": "standup"},
+            blocking=True,
+            return_response=True,
+        )
+
+    assert parsed.call_count == 1
+    assert len(response["calendar.personal"]["events"]) == 1
+
+
+async def test_a_text_found_in_one_exception_leaves_the_other_occurrences_out(
+    hass: HomeAssistant,
+) -> None:
+    calendar = _calendar("Personal")
+    await _setup(hass, [calendar])
+    calendar.search.return_value = [
+        stored(
+            ICS.replace(
+                "BEGIN:VEVENT",
+                "BEGIN:VEVENT\r\nUID:uid-1\r\nDTSTAMP:20260101T000000Z\r\n"
+                "RECURRENCE-ID:20260713T090000Z\r\nDTSTART:20260713T110000Z\r\n"
+                "DTEND:20260713T120000Z\r\nSUMMARY:Dentist\r\nEND:VEVENT\r\n"
+                "BEGIN:VEVENT",
+                1,
+            ).replace("SUMMARY:Standup", "RRULE:FREQ=WEEKLY\r\nSUMMARY:Standup")
+        )
+    ]
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        "search_events",
+        {
+            "entity_id": "calendar.personal",
+            "text": "Dentist",
+            "start": "2026-07-01T00:00:00+00:00",
+            "end": "2026-07-31T00:00:00+00:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+
+    events = response["calendar.personal"]["events"]
+    assert [event["summary"] for event in events] == ["Dentist"]
+
+
 async def test_a_search_without_a_window_answers_with_the_series_itself(
     hass: HomeAssistant,
 ) -> None:
     # RFC 5545 leaves the order open, so an exception may come first.
     calendar = _calendar("Personal")
     await _setup(hass, [calendar])
-    item = Mock()
-    item.vobject_instance = vobject.readOne(
+    item = stored(
         ICS.replace(
             "BEGIN:VEVENT",
             "BEGIN:VEVENT\r\nUID:uid-1\r\nDTSTAMP:20260101T000000Z\r\n"
@@ -2613,8 +2754,7 @@ INVITATION = ICS.replace(
 
 
 def _invitation(ics: str) -> Mock:
-    item = Mock()
-    item.vobject_instance = vobject.readOne(ics)
+    item = stored(ics)
     return item
 
 

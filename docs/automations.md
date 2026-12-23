@@ -6,7 +6,7 @@ A reminder fires for an alarm of an event or an open to-do. Events are covered f
 
 There are two ways to use it as a trigger:
 
-- The reminder entity of the calendar, which the automation editor offers. Its event type is `event` or `todo`.
+- The reminder entity of the calendar, with the trigger **Event received** in newer versions of Home Assistant. Its event type is `event` or `todo`. A state trigger works too, but also runs when the account is reloaded.
 - The event `ha_caldav_reminder`, which covers all calendars and also carries the `entity_id`.
 
 | Field | Events | To-dos |

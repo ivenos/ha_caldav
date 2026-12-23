@@ -24,7 +24,6 @@ _LOGGER = logging.getLogger(__name__)
 
 _OC = "http://owncloud.org/ns"
 _DAV = "DAV:"
-_SABRE = "http://sabredav.org/ns"
 
 
 class _OwncloudInvite(BaseElement):
@@ -100,35 +99,35 @@ def share_calendar(calendar: caldav.Calendar, user: str, write: bool) -> None:
     """
     dialect, _, props = _invite(calendar)
     _require_owned(calendar, props)
-    href = _href(dialect, user)
+    href = _address(calendar.client, dialect, user)
     if dialect == _DAV and {"?", "#"} & set(href):
         # sabre/dav reads the address of a share as a URI.
         raise Refused("sharee_not_found", user=user)
     access = "read-write" if write else "read"
     found = _principals(calendar.client, user)
-    if dialect == _OC and len(found) == 1:
-        # Nextcloud 35.0.4 no longer takes an email address as a principal.
-        href = _below_root(found[0])
-    sharees = [href, *found]
+    if len(found) > 1 and not any(_same(key, href) for key in found):
+        # Nextcloud lets accounts have one email address and takes any of them.
+        raise Refused("sharee_unclear", user=user)
     shares = read_shares(calendar)
     before = {(share["href"], share["access"]) for share in shares}
-    response = _request(calendar, dialect, href, access)
-    if response.status not in (200, 204):
-        # sabre/dav keeps one share per account and answers 500 to another address.
-        if dialect == _OC or not _duplicate(response):
-            raise PutError(errmsg(response))
-        known = _listed_as(calendar.client, user, href, shares)
-        retry = _href(dialect, _short(known[0]["href"])) if known else href
-        if retry == href:
-            raise PutError(errmsg(response))
-        href = retry
-        sharees.append(href)
-        _post(calendar, dialect, href, access)
+    if dialect == _DAV:
+        # sabre/dav tells one spelling of an email address from another.
+        known = [share for share in shares if _same(share["href"], href)]
+        href = _sabre_address(known[0]["href"]) if known else href
+    _post(calendar, dialect, href, access, user)
     after = read_shares(calendar)
+    if (
+        dialect == _OC
+        and len(found) == 1
+        and not any(_same(share["href"], href) for share in after)
+    ):
+        # Nextcloud 35.0.4 no longer takes an email address as a principal.
+        _post(calendar, dialect, _below_root(found[0]), access)
+        after = read_shares(calendar)
     listed = [
         share
         for share in after
-        if any(_same(share["href"], sharee) for sharee in sharees)
+        if any(_same(share["href"], sharee) for sharee in (href, *found))
     ] or [
         # Nextcloud takes an email address and lists the account it belongs to.
         share
@@ -145,7 +144,7 @@ def unshare_calendar(calendar: caldav.Calendar, user: str) -> None:
     """Stop sharing a calendar with an account."""
     dialect, _, props = _invite(calendar)
     _require_owned(calendar, props)
-    href = _href(dialect, user)
+    href = _address(calendar.client, dialect, user)
     before = read_shares(calendar)
     listed = [share for share in before if _same(share["href"], href)]
     if dialect == _OC and ":" not in user and "/" not in user:
@@ -171,17 +170,30 @@ def unshare_calendar(calendar: caldav.Calendar, user: str) -> None:
             if len(read_shares(calendar)) < len(before):
                 return
     if not listed and dialect == _DAV:
-        listed = _listed_as(calendar.client, user, href, before, posted=False)
+        listed = [share for share in before if share["user"] == user.strip()]
     if not listed:
+        # sabre/dav lists a principal without its email address.
+        if dialect == _DAV and any(
+            _email(share["href"]) != _email(href) for share in before
+        ):
+            raise Refused("sharee_unclear", user=user)
         raise Refused("not_shared_with", user=user)
-    # sabre/dav lists a principal by its path and drops it by the address it
-    # was shared under.
-    known = (
-        listed[0]["href"]
-        if dialect == _OC
-        else _href(dialect, _short(listed[0]["href"]))
-    )
-    _post(calendar, dialect, known, None)
+    known = listed[0]["href"]
+    _post(calendar, dialect, known if dialect == _OC else _sabre_address(known), None)
+
+
+def _address(client: caldav.DAVClient, dialect: str, user: str) -> str:
+    """Return the address to share with, resolving mailto: on Nextcloud.
+
+    A user name there may be the email address of another account.
+    """
+    if (
+        dialect == _OC
+        and _email(user.strip())
+        and len(found := _principals(client, user)) == 1
+    ):
+        return _below_root(found[0])
+    return _href(dialect, user)
 
 
 def _href(dialect: str, user: str) -> str:
@@ -213,90 +225,15 @@ def _principals(client: caldav.DAVClient, user: str) -> list[str]:
         address = address[len("mailto:") :]
     if "@" not in address or ":" in address or "/" in address:
         return []
-    # Nextcloud finds no address searched for with its mailto: scheme.
-    found = _search(client, cdav.CalendarUserAddressSet.tag, address)
-    wanted = f"mailto:{address}".lower()
-    return [
-        key
-        for key, props in found.items()
-        if (held := props.get(cdav.CalendarUserAddressSet.tag)) is not None
-        and any(
-            (item.text or "").strip().lower() == wanted
-            for item in held.iter(dav.Href.tag)
-        )
-    ]
-
-
-def _listed_as(
-    client: caldav.DAVClient,
-    user: str,
-    href: str,
-    shares: list[dict[str, Any]],
-    *,
-    posted: bool = True,
-) -> list[dict[str, Any]]:
-    """Return the share of the account an address names, however sabre/dav lists it.
-
-    sabre/dav lists a share under the principal or the email address it was
-    made with, and hides the email address of a principal from other accounts.
-    """
-    found: dict[str, list[str]] = {}
-    unclear = False
-    for share in shares:
-        if _same(share["href"], href):
-            return [share]
-        if share.get("invalid") or _email(share["href"]) == _email(href):
-            continue
-        address, path = (href, share["href"]) if _email(href) else (share["href"], href)
-        if address not in found:
-            found[address] = _holders(client, address.split(":", 1)[1])
-        if any(_same(key, path) for key in found[address]):
-            # sabre/dav's LIKE takes _ and % as wildcards; only a 500 proves a match.
-            if len(found[address]) == 1 and (posted or not {"_", "%"} & set(address)):
-                return [share]
-            unclear = True
-    if unclear:
-        raise Refused("sharee_unclear", user=user)
-    return []
-
-
-def _duplicate(response: Any) -> bool:
-    """Return whether sabre/dav refused a share for one the account has already."""
-    # PDO's code for the UNIQUE (calendarid, principaluri) such a share breaks.
-    return response.status == 500 and "SQLSTATE[23000]" in response.raw
-
-
-def _holders(client: caldav.DAVClient, address: str) -> list[str]:
-    """Return the principals whose sabre/dav email address may be the address.
-
-    sabre/dav searches the address with SQL LIKE, where _ stands for any one
-    character and % for any number, so the address is searched with _ in
-    place of each %, and a principal it also finds with one more character
-    holds a longer address. It finds none searched for with the mailto: scheme.
-    """
-    if "\\" in address:
-        # MySQL and PostgreSQL take a backslash in LIKE as an escape character.
-        return []
-    tag = f"{{{_SABRE}}}email-address"
-    pattern = address.replace("%", "_")
-    longer = {
-        *_search(client, tag, f"_{pattern}"),
-        *_search(client, tag, f"{pattern}_"),
-    }
-    return [key for key in _search(client, tag, pattern) if key not in longer]
-
-
-def _search(
-    client: caldav.DAVClient, tag: str, match: str
-) -> dict[str, dict[str, Any]]:
-    """Return principal key -> properties for the principals a property matches."""
+    tag = cdav.CalendarUserAddressSet.tag
     root = etree.Element(
         f"{{{_DAV}}}principal-property-search",
-        nsmap={"d": _DAV, "c": "urn:ietf:params:xml:ns:caldav", "s": _SABRE},
+        nsmap={"d": _DAV, "c": "urn:ietf:params:xml:ns:caldav"},
     )
     search = etree.SubElement(root, f"{{{_DAV}}}property-search")
     etree.SubElement(etree.SubElement(search, dav.Prop.tag), tag)
-    etree.SubElement(search, f"{{{_DAV}}}match").text = match
+    # Nextcloud finds no address searched for with its mailto: scheme.
+    etree.SubElement(search, f"{{{_DAV}}}match").text = address
     etree.SubElement(etree.SubElement(root, dav.Prop.tag), tag)
     etree.SubElement(root, f"{{{_DAV}}}apply-to-principal-collection-set")
     try:
@@ -305,10 +242,20 @@ def _search(
             etree.tostring(root, xml_declaration=True, encoding="utf-8"),
             0,
         )
-        return objects_and_props(response, client.url)
+        found = objects_and_props(response, client.url)
     except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("Could not look up the principal of %s: %s", match, err)
-        return {}
+        _LOGGER.debug("Could not look up the principal of %s: %s", address, err)
+        return []
+    wanted = f"mailto:{address}".lower()
+    return [
+        key
+        for key, props in found.items()
+        if (held := props.get(tag)) is not None
+        and any(
+            unquote(item.text or "").strip().lower() == wanted
+            for item in held.iter(dav.Href.tag)
+        )
+    ]
 
 
 def _email(href: str) -> bool:
@@ -326,6 +273,14 @@ def _short(href: str) -> str:
     return bare.rstrip("/").rsplit("/", 1)[-1]
 
 
+def _sabre_address(listed: str) -> str:
+    """Return the address sabre/dav takes for a sharee it lists.
+
+    It lists a principal by its full path and finds one only as principals/name.
+    """
+    return listed if _email(listed) else f"principals/{_short(listed)}"
+
+
 def _same(listed: str, sent: str) -> bool:
     """Return whether a listed sharee is the one asked for.
 
@@ -339,17 +294,13 @@ def _same(listed: str, sent: str) -> bool:
 
 
 def _post(
-    calendar: caldav.Calendar, dialect: str, href: str, access: str | None
+    calendar: caldav.Calendar,
+    dialect: str,
+    href: str,
+    access: str | None,
+    user: str = "",
 ) -> None:
     """Send one sharee with its access, None taking the share away."""
-    response = _request(calendar, dialect, href, access)
-    if response.status not in (200, 204):
-        raise PutError(errmsg(response))
-
-
-def _request(
-    calendar: caldav.Calendar, dialect: str, href: str, access: str | None
-) -> Any:
     if dialect == _OC:
         root = etree.Element(f"{{{_OC}}}share", nsmap={"d": _DAV, "o": _OC})
         change = etree.SubElement(root, f"{{{_OC}}}{'set' if access else 'remove'}")
@@ -365,6 +316,12 @@ def _request(
         etree.SubElement(granted, f"{{{_DAV}}}{access or 'no-access'}")
         content_type = "application/davsharing+xml; charset=utf-8"
     body = etree.tostring(root, xml_declaration=True, encoding="utf-8")
-    return calendar.client.request(
+    response = calendar.client.request(
         str(calendar.url), "POST", body, {"Content-Type": content_type}
     )
+    if response.status == 500 and "SQLSTATE[23000]" in response.raw:
+        # sabre/dav keeps one share per account and answers another address of it
+        # with PDO's code for the UNIQUE (calendarid, principaluri) it breaks.
+        raise Refused("sharee_unclear", user=user)
+    if response.status not in (200, 204):
+        raise PutError(errmsg(response))

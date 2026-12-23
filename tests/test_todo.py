@@ -238,6 +238,60 @@ def test_unordered_items_keep_the_order_they_were_created_in() -> None:
     assert [str(item.uid.value) for item in ordered] == ["z", "a", "b", "c"]
 
 
+_CREATED_IN_TURN = {
+    uid: f"CREATED:20260101T0{hour}0000Z" for hour, uid in enumerate("abcd")
+}
+
+
+async def test_an_item_dragged_in_nextcloud_tasks_is_listed_where_it_was_dropped(
+    hass: HomeAssistant,
+) -> None:
+    between_a_and_b = 788918400 + 1800
+    todos = TodoList(
+        *(
+            _task(uid, created)
+            for uid, created in _CREATED_IN_TURN.items()
+            if uid != "d"
+        ),
+        _task("d", _CREATED_IN_TURN["d"], f"X-APPLE-SORT-ORDER:{between_a_and_b}"),
+    )
+
+    await _setup_list(hass, todos)
+
+    assert [item.uid for item in _entity(hass).todo_items] == ["a", "d", "b", "c"]
+
+
+async def test_a_parent_dragged_below_its_subtask_leaves_it_where_it_was(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(
+        _task("a", _CREATED_IN_TURN["a"]),
+        _task("b", _CREATED_IN_TURN["b"], "RELATED-TO:a"),
+        _task("c", _CREATED_IN_TURN["c"]),
+    )
+    await _setup_list(hass, todos)
+    entity = _entity(hass)
+
+    await entity.async_move_todo_item("a", previous_uid="c")
+    await entity.coordinator.async_refresh()
+
+    assert [item.uid for item in entity.todo_items] == ["b", "c", "a"]
+
+
+async def test_the_first_drag_in_a_list_writes_only_the_item_dragged(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(*(_task(uid, line) for uid, line in _CREATED_IN_TURN.items()))
+    await _setup_list(hass, todos)
+    entity = _entity(hass)
+
+    await entity.async_move_todo_item("d", previous_uid="a")
+    await entity.coordinator.async_refresh()
+
+    assert todos.written() == ["d"]
+    assert [item.uid for item in entity.todo_items] == ["a", "d", "b", "c"]
+
+
 def test_reorder_writes_nothing_when_the_order_already_holds() -> None:
     from custom_components.ha_caldav.api import reorder_todos
 
@@ -250,7 +304,7 @@ def test_reorder_writes_nothing_when_the_order_already_holds() -> None:
     calendar = Mock()
     calendar.search.return_value = list(todos.values())
 
-    reorder_todos(calendar, ["a", "b"])
+    reorder_todos(calendar, ["a", "b"], "b")
 
     todos["a"].save.assert_not_called()
     todos["b"].save.assert_not_called()
@@ -264,7 +318,7 @@ def test_an_item_written_with_two_sequences_can_still_be_dragged() -> None:
         _task("b", "X-APPLE-SORT-ORDER:1024", "SEQUENCE:1", "SEQUENCE:2"),
     )
 
-    reorder_todos(todos, ["b", "a"])
+    reorder_todos(todos, ["b", "a"], "b")
 
     held = todos.held()
     assert float(str(held["b"]["X-APPLE-SORT-ORDER"])) < float(
@@ -1016,6 +1070,29 @@ async def test_two_tick_offs_at_once_complete_one_occurrence_and_a_later_the_nex
         date(2026, 11, 17),
         date(2026, 11, 24),
     )
+
+
+@pytest.mark.parametrize("service", ["todo.update_item", "ha_caldav.update_todo"])
+async def test_an_occurrence_ticked_off_on_the_phone_since_the_poll_is_ticked_once(
+    hass: HomeAssistant, service: str
+) -> None:
+    from custom_components.ha_caldav.api import update_todo
+
+    todos = TodoList(_task("shop"), _under("milk", "shop", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    update_todo(todos, "milk", {"status": "COMPLETED"}, as_shown=False)
+
+    await hass.services.async_call(
+        *service.split("."),
+        {
+            "entity_id": "todo.personal",
+            "item": "shop" if service == "todo.update_item" else "milk",
+            "status": "completed",
+        },
+        blocking=True,
+    )
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
 
 
 async def test_a_series_without_due_ticked_once_then_again_moves_on_twice(

@@ -40,8 +40,7 @@ from homeassistant.helpers.selector import (
 )
 import voluptuous as vol
 
-from . import async_noted_copies
-from .capability import Delegation, account_calendars
+from .capability import account_calendars
 from .connection import (
     UNREACHABLE,
     account_key,
@@ -190,9 +189,7 @@ class HaCaldavConfigFlow(ConfigFlow, domain=DOMAIN):
                     unique_id=unique_id,
                     title=title,
                     data={**cleaned, CONF_URL: url, CONF_PRINCIPAL: principal},
-                    options=_options_on(
-                        entry.options, listing, async_noted_copies(self.hass, entry)
-                    ),
+                    options=_options_on(entry.options, listing),
                 )
             errors["base"] = error
             suggested = cleaned
@@ -544,11 +541,8 @@ def _calendar_choices(client: caldav.DAVClient) -> dict[str, str]:
 
 def _listing(
     user_input: Mapping[str, Any], timeout: float
-) -> tuple[list[caldav.Calendar], list[Delegation]] | None:
-    """Return the calendars and delegations of an account, None if it cannot tell.
-
-    Blocking.
-    """
+) -> list[caldav.Calendar] | None:
+    """Return every calendar an account reaches, None if it cannot tell. Blocking."""
     client = build_client(
         user_input[CONF_URL],
         user_input[CONF_USERNAME],
@@ -562,46 +556,32 @@ def _listing(
         return None
     finally:
         client.close()
-    return None if delegations is None else (calendars, delegations)
+    if delegations is None or not all(item.listed for item in delegations):
+        return None
+    return calendars
 
 
 def _options_on(
-    options: Mapping[str, Any],
-    listing: tuple[list[caldav.Calendar], list[Delegation]] | None,
-    noted: Mapping[str, list[str]],
+    options: Mapping[str, Any], calendars: list[caldav.Calendar] | None
 ) -> dict[str, Any]:
     """Return the options without the calendars the account does not hold.
 
-    A selection with nothing left falls back to every calendar. A delegated
-    home that did not answer may still hold what it is not listed with, and
-    setup moves what a calendar left out for its copy holds, and what a
-    calendar no longer listed holds onto a copy its entities note.
+    A selection with nothing left falls back to every calendar.
     """
     kept = dict(options)
-    if listing is None:
+    if calendars is None:
         return kept
-    calendars, delegations = listing
-    unlisted = tuple(
-        f"{calendar_key(item.home.url)}/" for item in delegations if not item.listed
-    )
     held = {calendar_key(calendar.url) for calendar in calendars}
-    held.update(key for item in delegations for key in item.copies)
     names = {display_name(calendar) for calendar in calendars}
 
-    def there(key: str) -> bool:
-        return key in held or key.startswith(unlisted)
-
-    def kept_or_noted(key: str) -> bool:
-        return there(key) or any(there(copy) for copy in noted.get(key, ()))
-
     if selected := options.get(CONF_CALENDARS):
-        if rest := [item for item in selected if kept_or_noted(item) or item in names]:
+        if rest := [item for item in selected if item in held or item in names]:
             kept[CONF_CALENDARS] = rest
         else:
             del kept[CONF_CALENDARS]
     if isinstance(per_calendar := options.get(CONF_CALENDAR_OPTIONS), dict):
         kept[CONF_CALENDAR_OPTIONS] = {
-            key: value for key, value in per_calendar.items() if kept_or_noted(key)
+            key: value for key, value in per_calendar.items() if key in held
         }
     return kept
 

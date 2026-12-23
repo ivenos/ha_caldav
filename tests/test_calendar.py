@@ -1085,21 +1085,6 @@ async def test_the_only_half_of_a_calendar_rides_out_a_failure_then_gives_up(
     assert entity.available is False
 
 
-async def test_a_poll_drops_the_etag_of_an_event_it_no_longer_finds(
-    hass: HomeAssistant,
-) -> None:
-    calendar = _calendar("Personal")
-    await _setup(hass, [calendar])
-    entity = _entity(hass, "calendar.personal")
-    entity.coordinator._etag_window = {"deleted-1"}
-    entity.coordinator.etags = {"deleted-1": "old-etag"}
-    entity.coordinator.halves["events"].cached = None
-
-    await entity.coordinator.async_refresh()
-
-    assert "deleted-1" not in entity.coordinator.etags
-
-
 async def test_a_poll_keeps_the_etags_of_a_window_it_did_not_read(
     hass: HomeAssistant,
 ) -> None:
@@ -1298,21 +1283,6 @@ async def test_an_edit_leaves_the_etag_the_refresh_read_back(
     assert seen["etags"] == {}
 
 
-async def test_a_poll_that_could_not_read_the_etags_keeps_its_token(
-    hass: HomeAssistant,
-) -> None:
-    calendar = _calendar("Personal")
-    calendar.search.side_effect = lambda **kw: (
-        [] if kw.get("todo") else [_etag_item("uid-1", None)]
-    )
-    calendar.objects_by_sync_token.return_value = Mock(sync_token="t2")
-    await _setup(hass, [calendar])
-    coordinator = _entity(hass, "calendar.personal").coordinator
-
-    assert coordinator.last_update_success
-    assert coordinator._sync_token is None
-
-
 async def test_a_half_that_keeps_failing_stops_looking_healthy(
     hass: HomeAssistant,
 ) -> None:
@@ -1407,24 +1377,6 @@ async def test_the_panel_etags_and_the_polled_ones_live_side_by_side(
     await coordinator.async_get_events(window, window + timedelta(days=20))
 
     assert coordinator.etags == {"near-1": '"near"', "far-1": '"far"'}
-
-
-async def test_a_server_that_puts_no_etag_on_a_window_still_reports_a_read(
-    hass: HomeAssistant,
-) -> None:
-    calendar = _calendar("Personal")
-    bare = _etag_item("uid-1", None)
-    calendar.search.side_effect = lambda **kw: [] if kw.get("todo") else [bare]
-    calendar.objects_by_sync_token.side_effect = lambda token=None: Mock(
-        sync_token=object()
-    )
-    await _setup(hass, [calendar])
-    coordinator = _entity(hass, "calendar.personal").coordinator
-
-    await coordinator.async_refresh()
-
-    assert coordinator.last_update_success is True
-    assert coordinator.poll_health["last_full_read"] is not None
 
 
 async def test_a_transient_403_during_a_poll_does_not_force_a_reauth(
@@ -1537,6 +1489,32 @@ def _todo_etag_item(uid: str, etag: str) -> Mock:
     return item
 
 
+async def test_etags_a_write_beat_are_read_again_at_the_next_poll(
+    hass: HomeAssistant,
+) -> None:
+    calendar = _calendar("Personal")
+    calendar.objects_by_sync_token.return_value = Mock(sync_token="t1")
+    await _setup(hass, [calendar])
+    coordinator = _entity(hass, "calendar.personal").coordinator
+    calendar.objects_by_sync_token.return_value = Mock(sync_token="t2")
+    writes = [("todo_etags", ("todo-1",))]
+
+    def search(**kwargs):
+        if not kwargs.get("todo"):
+            return []
+        if writes:
+            coordinator.forget_etags(*writes.pop())
+        return [_todo_etag_item("todo-1", '"v2"')]
+
+    calendar.search.side_effect = search
+    await coordinator.async_refresh()
+    assert coordinator.todo_etags == {}
+
+    await coordinator.async_refresh()
+
+    assert coordinator.todo_etags == {"todo-1": '"v2"'}
+
+
 async def test_a_half_that_recovers_starts_counting_again(
     hass: HomeAssistant,
 ) -> None:
@@ -1590,56 +1568,6 @@ async def test_one_unplaceable_event_does_not_cost_the_collection_its_entities(
         assert entity.event.summary == "Upcoming"
     finally:
         dt_util.set_default_time_zone(previous)
-
-
-async def test_a_polled_window_survives_an_etag_cache_at_its_limit(
-    hass: HomeAssistant,
-) -> None:
-    from custom_components.ha_caldav.coordinator import _CACHE_LIMIT
-
-    calendar = _calendar("Personal")
-    await _setup(hass, [calendar])
-    coordinator = _entity(hass, "calendar.personal").coordinator
-    coordinator.etags = {f"old-{n}": f'"o{n}"' for n in range(_CACHE_LIMIT)}
-    coordinator._etag_window = set()
-
-    coordinator._merge_etags(
-        {"fresh-1": '"f1"', "fresh-2": '"f2"'}, coordinator._etag_epoch
-    )
-
-    assert coordinator.etags["fresh-1"] == '"f1"'
-    assert coordinator.etags["fresh-2"] == '"f2"'
-
-
-async def test_a_todo_report_without_etags_does_not_empty_the_cache(
-    hass: HomeAssistant,
-) -> None:
-    calendar = _calendar("Personal")
-    await _setup(hass, [calendar])
-    coordinator = _entity(hass, "calendar.personal").coordinator
-
-    tokens = iter(f"t{n}" for n in range(99))
-    calendar.objects_by_sync_token.side_effect = lambda _token: Mock(
-        sync_token=next(tokens)
-    )
-    with_etag = [True]
-
-    def search(**kwargs):
-        if kwargs.get("todo") is None:
-            return []
-        item = _todo_etag_item("todo-1", '"v1"')
-        if not with_etag[0]:
-            item.props = {}
-        return [item]
-
-    calendar.search.side_effect = search
-    await coordinator.async_refresh()
-    assert coordinator.todo_etags == {"todo-1": '"v1"'}
-
-    with_etag[0] = False
-    await coordinator.async_refresh()
-
-    assert coordinator.todo_etags == {"todo-1": '"v1"'}
 
 
 async def test_a_poll_already_reading_cannot_restore_an_etag_a_write_dropped(
@@ -2044,7 +1972,7 @@ async def test_a_panel_read_already_on_the_wire_cannot_restore_a_dropped_etag(
 
     def read_while_a_write_lands(start, end):
         read = _WindowRead(
-            vevents=[], etags={"uid-1": '"v1"'}, rules={}, epoch=coordinator._etag_epoch
+            events=[], etags={"uid-1": '"v1"'}, rules={}, epoch=coordinator._etag_epoch
         )
         coordinator.forget_etags("etags", ("uid-1",))
         return read
@@ -2081,14 +2009,15 @@ async def test_a_403_that_persists_fails_the_poll_without_a_reauth(
 @pytest.mark.parametrize(
     ("rule", "stored"),
     [
-        ("FREQ=WEEKLY;UNTIL=20260831T203000", "FREQ=WEEKLY;UNTIL=20260831T203000Z"),
+        ("FREQ=WEEKLY;UNTIL=20260831T203000", "FREQ=WEEKLY;UNTIL=20260901T003000Z"),
         ("FREQ=WEEKLY;UNTIL=20260831", "FREQ=WEEKLY;UNTIL=20260831"),
         ("FREQ=WEEKLY;UNTIL=20260831T203000Z", "FREQ=WEEKLY;UNTIL=20260831T203000Z"),
     ],
 )
-async def test_an_end_the_frontend_wrote_is_read_as_utc(
+async def test_an_end_the_frontend_wrote_is_read_as_local_time(
     hass: HomeAssistant, rule: str, stored: str
 ) -> None:
+    await hass.config.async_set_time_zone("America/New_York")
     await _setup(hass, [_calendar("Personal")])
     entity = _entity(hass, "calendar.personal")
 

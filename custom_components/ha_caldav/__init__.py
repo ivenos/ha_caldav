@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
 import logging
-from typing import Any
 from urllib.parse import urlparse
 
 import caldav
@@ -30,7 +28,6 @@ from .capability import (
     Delegation,
     account_calendars,
     capability_for,
-    delegated_name,
     fetch_address_set,
     fetch_capabilities,
     fetch_sync_collection,
@@ -67,7 +64,6 @@ from .coordinator import (
     reminder_unique_id,
     todo_unique_id,
 )
-from .entity import async_move_entity, async_note_copies, noted_copies
 from .errors import rejected
 from .options import calendar_settings, poll_interval, request_timeout
 from .patches import apply as apply_patches
@@ -154,7 +150,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
     client, calendars, told = await _async_connect(hass, entry)
     delegations = told or []
     _async_key_by_url(hass, entry, calendars)
-    left = _async_follow_copies(hass, entry, calendars, told)
     await _async_remember_principal(hass, entry, client)
 
     async def close_client() -> None:
@@ -181,13 +176,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Could not read the supported reports: %s", err)
         reports = {}
-    answered = [
-        reports[key]
-        for calendar in calendars
-        if (key := calendar_key(calendar.url)) in reports
-    ]
-    # Nextcloud's app calendars, such as Deck boards, lack the report the server offers.
-    sync_collection = not answered or any(answered)
 
     scan_interval = poll_interval(entry)
     selected = entry.options.get(CONF_CALENDARS)
@@ -195,7 +183,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
     colors = HaCaldavColorCoordinator(hass, entry, client, scan_interval, delegations)
     await colors.async_refresh()
 
-    standins = _standin_names(hass, entry, calendars, delegations)
     managed: list[ManagedCalendar] = []
     for calendar in calendars:
         if selected and not _is_selected(calendar, selected):
@@ -215,13 +202,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
                     settings[CONF_DAYS],
                     settings[CONF_INCLUDE_ALL_DAY],
                     scan_interval,
-                    reports.get(calendar_key(calendar.url), sync_collection),
+                    reports.get(calendar_key(calendar.url), True),
                     settings[CONF_BUSY_ONLY],
                     address_set if owner is None else owner,
                 ),
                 read_only=settings[CONF_READ_ONLY],
                 addresses=owner,
-                standin_name=standins.get(calendar_key(calendar.url)),
             )
         )
 
@@ -248,8 +234,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
     _async_drop_account_device(hass, entry)
     _async_prune_entities(hass, entry, managed, calendars)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    if told is not None:
-        _async_note_listed_copies(hass, entry, calendars, told, colors.data or {})
     entry.async_on_unload(
         _async_follow_the_server(
             hass,
@@ -261,7 +245,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
             None
             if told is None
             else {calendar_key(delegation.home.url) for delegation in told},
-            left,
         )
     )
     _async_check_builtin_conflict(hass, entry)
@@ -275,32 +258,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
         async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, builtin_changed)
     )
     return True
-
-
-@callback
-def _standin_names(
-    hass: HomeAssistant,
-    entry: HaCaldavConfigEntry,
-    calendars: list[caldav.Calendar],
-    delegations: list[Delegation],
-) -> dict[str, str]:
-    """Return calendar key -> name, for a copy standing in for a delegated calendar.
-
-    That is a calendar of the account's own home whose entities note a copy
-    in a delegated home that is not listed, as a share's do while that home
-    does not answer.
-    """
-    owners = {calendar_key(item.home.url): item.owner for item in delegations}
-    listed = {calendar_key(calendar.url): calendar for calendar in calendars}
-    names: dict[str, str] = {}
-    for key, copies in async_noted_copies(hass, entry).items():
-        if key not in listed or key.rpartition("/")[0] in owners:
-            continue
-        for copy in copies:
-            if copy not in listed and (owner := owners.get(copy.rpartition("/")[0])):
-                names[key] = delegated_name(listed[key], owner)
-                break
-    return names
 
 
 def _owner_addresses(
@@ -406,146 +363,6 @@ def _async_key_by_url(
         hass.config_entries.async_update_entry(entry, options=options)
 
 
-@callback
-def _async_follow_copies(
-    hass: HomeAssistant,
-    entry: HaCaldavConfigEntry,
-    calendars: list[caldav.Calendar],
-    delegations: list[Delegation] | None,
-) -> set[str]:
-    """Move the entities and options of a calendar left out onto the one listed.
-
-    Earlier versions listed both, and which one is listed follows write access.
-    A calendar no longer listed moves onto a copy it was listed in place of,
-    once that copy is listed, and its entities note it as a copy to come back
-    to. Not while the delegations are unknown: the listing then lacks what the
-    account reaches through them. Returns the calendars moved for being no
-    longer listed.
-    """
-    moved = {
-        copy: theirs
-        for delegation in delegations or []
-        for copy, theirs in delegation.copies.items()
-    }
-    left: dict[str, str] = {}
-    if delegations is not None:
-        left = _copies_left(hass, entry, calendars, moved)
-        moved.update(left)
-    if not moved:
-        return set()
-    registry = er.async_get(hass)
-    for record in er.async_entries_for_config_entry(registry, entry.entry_id):
-        key = _registered_key(entry.entry_id, record.unique_id, record.domain)
-        if key not in moved:
-            continue
-        wanted = f"{entry.entry_id}-{moved[key]}{_SUFFIXES.get(record.domain, '')}"
-        kept = record.entity_id
-        # Earlier versions registered the copy first, under the plain ids.
-        if held := registry.async_get_entity_id(record.domain, DOMAIN, wanted):
-            if registry.entities[held].created_at < record.created_at:
-                registry.async_remove(record.entity_id)
-                kept = held
-            else:
-                registry.async_remove(held)
-        if kept == record.entity_id:
-            async_move_entity(registry, kept, wanted)
-        if key in left and (moved_record := registry.async_get(kept)) is not None:
-            noted = noted_copies(moved_record)
-            async_note_copies(registry, kept, list(dict.fromkeys([*noted, key])))
-    options = dict(entry.options)
-    if selected := options.get(CONF_CALENDARS):
-        options[CONF_CALENDARS] = list(
-            dict.fromkeys(moved.get(key, key) for key in selected)
-        )
-    if isinstance(per_calendar := options.get(CONF_CALENDAR_OPTIONS), dict):
-        options[CONF_CALENDAR_OPTIONS] = {
-            **{
-                moved[key]: value for key, value in per_calendar.items() if key in moved
-            },
-            **{key: value for key, value in per_calendar.items() if key not in moved},
-        }
-    if options != entry.options:
-        _LOGGER.debug("Moving the options of the copies in %s", entry.title)
-        hass.config_entries.async_update_entry(entry, options=options)
-    return set(left)
-
-
-@callback
-def async_noted_copies(
-    hass: HomeAssistant, entry: HaCaldavConfigEntry
-) -> dict[str, list[str]]:
-    """Return calendar key -> the copies the entities of that calendar note."""
-    noted: dict[str, list[str]] = {}
-    registry = er.async_get(hass)
-    for record in er.async_entries_for_config_entry(registry, entry.entry_id):
-        key = _registered_key(entry.entry_id, record.unique_id, record.domain)
-        if key is not None and (copies := noted_copies(record)):
-            noted.setdefault(key, []).extend(copies)
-    return noted
-
-
-@callback
-def _copies_left(
-    hass: HomeAssistant,
-    entry: HaCaldavConfigEntry,
-    calendars: list[caldav.Calendar],
-    moved: dict[str, str],
-) -> dict[str, str]:
-    """Return calendar key -> key listed, for a calendar no longer listed.
-
-    The one listed is the first copy its entities note that is still listed,
-    or the calendar listed in that copy's place.
-    """
-    listed = {calendar_key(calendar.url) for calendar in calendars}
-    found = {}
-    for key, copies in async_noted_copies(hass, entry).items():
-        if key in listed or key in moved:
-            continue
-        for copy in copies:
-            if (kept := moved.get(copy, copy)) in listed:
-                found[key] = kept
-                break
-    return found
-
-
-@callback
-def _async_note_listed_copies(
-    hass: HomeAssistant,
-    entry: HaCaldavConfigEntry,
-    calendars: list[caldav.Calendar],
-    delegations: list[Delegation],
-    found: Mapping[str, Any],
-) -> None:
-    """Note on the entities of each calendar listed the copies left out for it.
-
-    A copy is what its entities move onto once the calendar is no longer listed.
-    One noted in a delegated home that did not answer stays noted.
-    """
-    copies: dict[str, list[str]] = {}
-    for delegation in delegations:
-        for copy, kept in delegation.copies.items():
-            copies.setdefault(kept, []).append(copy)
-    listed = {calendar_key(calendar.url) for calendar in calendars}
-    homes = {calendar_key(delegation.home.url) for delegation in delegations}
-    unread_homes = (homes - {key.rpartition("/")[0] for key in found}) | {
-        calendar_key(delegation.home.url)
-        for delegation in delegations
-        if not delegation.listed
-    }
-    registry = er.async_get(hass)
-    for record in er.async_entries_for_config_entry(registry, entry.entry_id):
-        key = _registered_key(entry.entry_id, record.unique_id, record.domain)
-        if key in listed:
-            unread = {
-                copy
-                for copy in noted_copies(record)
-                if copy not in listed and copy.rpartition("/")[0] in unread_homes
-            }
-            async_note_copies(
-                registry, record.entity_id, sorted({*copies.get(key, ()), *unread})
-            )
-
-
 def _is_selected(calendar: caldav.Calendar, selected: list[str]) -> bool:
     """Return whether this calendar is one the entry was told to load.
 
@@ -592,24 +409,18 @@ def _async_follow_the_server(
     listed: set[str],
     loaded: set[str],
     delegated: set[str] | None,
-    left: set[str],
 ) -> CALLBACK_TYPE:
     """Keep the entry in step with the calendars the color poll finds.
 
     It reloads once a loaded calendar is renamed or gone, and once the poll
-    finds a calendar the entry should load that the listing left out. One
-    whose entities setup moved onto a copy counts, selected or not, and so
-    does a copy noted for any calendar of the entry. The entities of a
-    calendar missing from _GONE_POLLS polls in a row go, not while a copy
-    noted for it is found or its home did not answer. The
+    finds a calendar the entry should load that the listing left out. The
+    entities of a calendar missing from _GONE_POLLS polls in a row go. The
     delegated homes are None when the server could not tell them; until it
     does, the listing is asked again for a calendar of a home the poll skips.
     """
     selected = entry.options.get(CONF_CALENDARS)
     previous = colors.data
     missing = dict.fromkeys(_unlisted_keys(hass, entry, listed), 0)
-    noted = async_noted_copies(hass, entry)
-    standins = {copy for copies in noted.values() for copy in copies}
 
     @callback
     def check() -> None:
@@ -633,9 +444,7 @@ def _async_follow_the_server(
         wanted = {
             key
             for key, item in found.items()
-            if item.calendar
-            and key not in listed
-            and (not selected or key in selected or key in left or key in standins)
+            if item.calendar and key not in listed and (not selected or key in selected)
         }
         if delegated is None:
             wanted |= unread
@@ -643,17 +452,9 @@ def _async_follow_the_server(
             entry.async_create_task(
                 hass, _async_reload_once_listed(hass, entry, client, colors, wanted)
             )
-        answered = {key.rpartition("/")[0] for key in found}
         for key in missing:
-            copies = noted.get(key, ())
-            if key in calendars or wanted.intersection(copies):
+            if key in calendars:
                 missing[key] = 0
-            elif any(
-                copy.rpartition("/")[0] not in answered
-                and (delegated is None or copy.rpartition("/")[0] in delegated)
-                for copy in copies
-            ):
-                continue
             # A delegated home that did not answer this poll may still hold it.
             elif key not in unread or (
                 delegated is not None and key.rpartition("/")[0] not in delegated
@@ -678,7 +479,7 @@ async def _async_reload_once_listed(
 
     Asked again rather than trusted: two answers that keep disagreeing would
     otherwise reload the entry on every poll. Without a reload the color poll
-    takes the delegations of this listing, except for a home it could not read.
+    takes the delegations of this listing.
     """
     try:
         calendars, delegations = await hass.async_add_executor_job(
@@ -691,11 +492,7 @@ async def _async_reload_once_listed(
         _LOGGER.debug("Reloading %s for a calendar it did not list", entry.title)
         hass.config_entries.async_schedule_reload(entry.entry_id)
     elif delegations is not None:
-        held = {calendar_key(item.home.url): item for item in colors.delegations}
-        colors.delegations = [
-            item if item.listed else held.get(calendar_key(item.home.url), item)
-            for item in delegations
-        ]
+        colors.delegations = delegations
 
 
 @callback

@@ -50,9 +50,13 @@ class RecordingClient:
                 return _answer(404, "Not Found")
             return _answer(200, raw=held[0], headers={"Etag": held[1]})
         if method == "MOVE":
-            self.moves.append((url, headers["Destination"]))
+            target = headers["Destination"]
+            self.moves.append((url, target))
+            taken = target in self.stored and headers["Overwrite"] == "F"
+            if taken or (held and headers.get("If-Match", held[1]) != held[1]):
+                return _answer(412, "Precondition Failed")
             if self.move_status < 300 and held is not None:
-                self.stored[headers["Destination"]] = self.stored.pop(url)
+                self.stored[target] = self.stored.pop(url)
             return _answer(self.move_status)
         self.deletes.append(url)
         self.delete_headers.append(headers)

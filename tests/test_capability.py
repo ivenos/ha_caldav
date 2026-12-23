@@ -1,6 +1,5 @@
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock, PropertyMock, patch
-from urllib.parse import unquote, urlparse
 
 import caldav
 from caldav.davclient import DAVResponse
@@ -652,28 +651,32 @@ def test_a_delegated_calendar_is_listed_with_the_name_of_its_owner() -> None:
     assert client.principal.call_count == 1
 
 
-def _holders(home: str, held: dict[str, tuple]) -> Mock:
-    """A depth-1 answer naming owner, share resource, access and writing by calendar."""
-    import xml.etree.ElementTree as ET
+def test_a_delegated_calendar_already_named_after_its_owner_keeps_its_name() -> None:
+    client = _delegating_client(_proxy_response(write_for=BOSS), [])
+    theirs = _setup_calendar(
+        "Boss travel", f"https://cloud.example.com{BOSS_HOME}/travel/"
+    )
 
-    def privileges(writes: tuple) -> str:
-        if not writes:
-            return ""
-        granted = ["read", "write"] if writes[0] else ["read"]
-        return (
-            "<d:current-user-privilege-set>"
-            + "".join(f"<d:privilege><d:{item}/></d:privilege>" for item in granted)
-            + "</d:current-user-privilege-set>"
-        )
+    with patch(
+        "custom_components.ha_caldav.capability.caldav.Principal",
+        return_value=_delegator([theirs]),
+    ):
+        calendars, _ = account_calendars(client)
+
+    assert [display_name(item) for item in calendars] == ["Boss travel"]
+
+
+def _holders(home: str, held: dict[str, tuple]) -> Mock:
+    """A depth-1 answer naming the owner, share resource and access by calendar."""
+    import xml.etree.ElementTree as ET
 
     responses = "".join(
         f"<d:response><d:href>{home}/{name}/</d:href><d:propstat><d:prop>"
         f"<d:owner><d:href>/remote.php/dav/principals/users/{owner}/</d:href>"
         f"</d:owner><d:share-resource-uri><d:href>{resource}</d:href>"
         f"</d:share-resource-uri><d:share-access><d:{access}/></d:share-access>"
-        f"{privileges(writes)}"
         "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-        for name, (owner, resource, access, *writes) in held.items()
+        for name, (owner, resource, access) in held.items()
     )
     return Mock(
         tree=ET.fromstring(f'<d:multistatus xmlns:d="DAV:">{responses}</d:multistatus>')
@@ -684,10 +687,10 @@ def _holders(home: str, held: dict[str, tuple]) -> Mock:
     ("own", "theirs", "listed"),
     [
         (
-            {"work": ("iven", "/ns/share/1", "shared-owner")},
+            {"work": ("iven", "", "none")},
             {
-                "personal": ("boss", "/ns/share/2", "not-shared"),
-                "work_shared_by_iven": ("iven", "/ns/share/1", "read-write"),
+                "personal": ("boss", "", "none"),
+                "work_shared_by_iven": ("iven", "", "none"),
             },
             ["work", "personal"],
         ),
@@ -712,238 +715,34 @@ def test_an_own_calendar_shared_with_the_delegator_is_not_listed_again(
 
 
 @pytest.mark.parametrize(
-    ("own", "theirs", "listed"),
+    ("own", "theirs"),
     [
         (
-            {
-                "work": ("iven", "", "none"),
-                "team_shared_by_boss": ("boss", "", "none"),
-            },
+            {"team_shared_by_boss": ("boss", "", "none")},
             {"team": ("boss", "", "none")},
-            ["work", "team"],
         ),
         (
-            {
-                "work": ("iven", "/ns/share/1", "not-shared"),
-                "4ab2": ("iven", "/ns/share/2", "read"),
-            },
+            {"4ab2": ("iven", "/ns/share/2", "read-write")},
             {"team": ("boss", "/ns/share/2", "not-shared")},
-            ["work", "team"],
-        ),
-        (
-            {
-                "work": ("iven", "", "none"),
-                "team_shared_by_boss": ("iven", "", "none"),
-            },
-            {"team": ("boss", "", "none")},
-            ["work", "team_shared_by_boss", "team"],
         ),
     ],
-    ids=["named_after_the_delegator", "same_share_resource", "own_calendar_named_so"],
+    ids=["nextcloud", "baikal"],
 )
-def test_a_calendar_the_delegator_shared_with_the_account_is_listed_once(
-    own: dict, theirs: dict, listed: list[str]
+def test_a_calendar_both_shared_and_delegated_is_listed_for_each_way(
+    own: dict, theirs: dict
 ) -> None:
-    calendars, [delegation] = _listed_with_shares(own, theirs)
+    calendars, _ = _listed_with_shares(own, theirs)
 
-    assert [calendar_key(item.url).rsplit("/", 1)[-1] for item in calendars] == listed
-    assert delegation.copies == {
-        f"{HOME}/{name}": f"{BOSS_HOME}/team" for name in own if name not in listed
-    }
-
-
-@pytest.mark.parametrize(
-    ("own", "theirs", "copy", "original"),
-    [
-        (
-            {"work": ("iven", "", "none"), "x_shared_by_tom": ("tom", "", "none")},
-            {"x_shared_by_tom": ("tom", "", "none")},
-            "x_shared_by_tom",
-            "x_shared_by_tom",
-        ),
-        (
-            {
-                "work": ("iven", "/ns/share/1", "not-shared"),
-                "4ab2": ("iven", "/ns/share/3", "read-write"),
-            },
-            {"77c0": ("boss", "/ns/share/3", "read-write")},
-            "4ab2",
-            "77c0",
-        ),
-    ],
-    ids=["named_after_the_sharer", "same_share_resource"],
-)
-def test_a_calendar_a_third_account_shared_with_both_is_listed_once(
-    own: dict, theirs: dict, copy: str, original: str
-) -> None:
-    calendars, [delegation] = _listed_with_shares(own, theirs)
-
-    assert [calendar_key(item.url) for item in calendars] == [
-        f"{HOME}/work",
-        f"{BOSS_HOME}/{original}",
-    ]
-    assert delegation.copies == {f"{HOME}/{copy}": f"{BOSS_HOME}/{original}"}
-
-
-@pytest.mark.parametrize(
-    ("own", "theirs", "copy"),
-    [
-        (
-            {
-                "work": ("iven", "", "none", True),
-                "team_shared_by_boss": ("boss", "", "none", True),
-            },
-            {"team": ("boss", "", "none", False)},
-            "team_shared_by_boss",
-        ),
-        (
-            {
-                "work": ("iven", "/ns/share/1", "not-shared", True),
-                "4ab2": ("iven", "/ns/share/2", "read-write", True),
-            },
-            {"team": ("boss", "/ns/share/2", "shared-owner", False)},
-            "4ab2",
-        ),
-        (
-            {
-                "work": ("iven", "", "none", True),
-                "x_shared_by_tom": ("tom", "", "none", True),
-            },
-            {"x_shared_by_tom": ("tom", "", "none", False)},
-            "x_shared_by_tom",
-        ),
-    ],
-    ids=["shared_by_the_delegator", "same_share_resource", "shared_by_a_third"],
-)
-def test_a_share_the_account_writes_to_stays_over_a_read_only_delegation(
-    own: dict, theirs: dict, copy: str
-) -> None:
-    calendars, [delegation] = _listed_with_shares(own, theirs)
-
-    assert [calendar_key(item.url) for item in calendars] == [
-        f"{HOME}/work",
-        f"{HOME}/{copy}",
-    ]
-    assert delegation.copies == {f"{BOSS_HOME}/{next(iter(theirs))}": f"{HOME}/{copy}"}
-
-
-def test_the_delegated_calendar_stays_when_its_access_cannot_be_read() -> None:
-    calendars, [delegation] = _listed_across(
-        {"team_shared_by_boss": ("boss", "", "none", True)},
-        {"boss": {"team": ("boss", "", "none", False)}},
-        unread=("boss",),
-    )
-
-    assert [calendar_key(item.url) for item in calendars] == [f"{BOSS_HOME}/team"]
-    assert delegation.copies == {f"{HOME}/team_shared_by_boss": f"{BOSS_HOME}/team"}
-
-
-@pytest.mark.parametrize("writes", [True, False], ids=["both_write", "neither_writes"])
-def test_the_delegated_calendar_stays_when_both_sides_write_alike(
-    writes: bool,
-) -> None:
-    calendars, [delegation] = _listed_with_shares(
-        {
-            "work": ("iven", "", "none", True),
-            "team_shared_by_boss": ("boss", "", "none", writes),
-        },
-        {"team": ("boss", "", "none", writes)},
-    )
-
-    assert [calendar_key(item.url) for item in calendars] == [
-        f"{HOME}/work",
-        f"{BOSS_HOME}/team",
-    ]
-    assert delegation.copies == {f"{HOME}/team_shared_by_boss": f"{BOSS_HOME}/team"}
-
-
-@pytest.mark.parametrize(
-    ("homes", "listed"),
-    [
-        (
-            {
-                "boss": {"x_shared_by_tom": ("tom", "", "none")},
-                "ann": {"x_shared_by_tom": ("tom", "", "none")},
-            },
-            "ann/x_shared_by_tom",
-        ),
-        (
-            {
-                "boss": {"team": ("boss", "", "none")},
-                "ann": {"team_shared_by_boss": ("boss", "", "none")},
-            },
-            "boss/team",
-        ),
-        (
-            {
-                "boss": {"a1": ("boss", "/ns/share/5", "read-write")},
-                "ann": {"b2": ("ann", "/ns/share/5", "read-write")},
-            },
-            "ann/b2",
-        ),
-        (
-            {
-                "boss": {"team": ("boss", "/ns/share/5", "shared-owner", True)},
-                "ann": {"c3": ("ann", "/ns/share/5", "read", False)},
-            },
-            "boss/team",
-        ),
-        (
-            {
-                "boss": {"team": ("boss", "/ns/share/5", "shared-owner")},
-                "ann": {"b2": ("ann", "/ns/share/5", "read-write")},
-            },
-            "boss/team",
-        ),
-    ],
-    ids=[
-        "nextcloud_shared_by_a_third",
-        "nextcloud_shared_by_one_delegator",
-        "sabre_shared_by_a_third",
-        "sabre_writable_side",
-        "sabre_shared_by_one_delegator",
-    ],
-)
-def test_a_calendar_reached_through_two_delegators_is_listed_once(
-    homes: dict, listed: str
-) -> None:
-    calendars, delegations = _listed_across({"work": ("iven", "", "none")}, homes)
-
-    kept = f"/remote.php/dav/calendars/{listed}"
-    assert [calendar_key(item.url) for item in calendars] == [f"{HOME}/work", kept]
-    [left_out] = [
-        f"/remote.php/dav/calendars/{login}/{name}"
-        for login, held in homes.items()
-        for name in held
-        if f"/remote.php/dav/calendars/{login}/{name}" != kept
-    ]
-    assert {
-        key: value for item in delegations for key, value in item.copies.items()
-    } == {left_out: kept}
-
-
-@pytest.mark.parametrize(
-    "order", [("boss", "ann"), ("ann", "boss")], ids=["boss_first", "ann_first"]
-)
-def test_the_calendar_kept_among_delegators_does_not_follow_their_order(
-    order: tuple[str, str],
-) -> None:
-    calendars, _ = _listed_across(
-        {"work": ("iven", "", "none")},
-        {login: {"x_shared_by_tom": ("tom", "", "none")} for login in order},
-    )
-
-    assert [calendar_key(item.url) for item in calendars] == [
-        f"{HOME}/work",
-        "/remote.php/dav/calendars/ann/x_shared_by_tom",
-    ]
+    listed = [f"{HOME}/{next(iter(own))}", f"{BOSS_HOME}/team"]
+    assert [calendar_key(item.url) for item in calendars] == listed
+    assert list(_listed_across.colors) == listed
 
 
 def _listed_with_shares(own: dict, theirs: dict):
     return _listed_across(own, {"boss": theirs})
 
 
-def _listed_across(own: dict, homes: dict[str, dict], unread: tuple[str, ...] = ()):
+def _listed_across(own: dict, homes: dict[str, dict]):
     from caldav.lib.url import URL
 
     client = _delegating_client(
@@ -973,8 +772,6 @@ def _listed_across(own: dict, homes: dict[str, dict], unread: tuple[str, ...] = 
         )
         delegator.calendar_home_set.url = f"https://cloud.example.com{home}/"
         delegator.calendar_home_set.get_properties.return_value = _holders(home, theirs)
-        if login in unread:
-            delegator.calendar_home_set.get_properties.side_effect = RuntimeError("no")
         delegators[
             f"https://cloud.example.com/remote.php/dav/principals/users/{login}/"
         ] = delegator
@@ -1279,141 +1076,6 @@ def test_a_delegation_that_fails_leaves_the_own_calendars_their_capabilities() -
     assert capabilities[f"{HOME}/tasks"] == Capability(
         frozenset({"VTODO"}), writable=False
     )
-
-
-def _shares_in_own_home(own: dict[str, str] | None = None, owners: bool = True):
-    """Answer like a server that keeps a share in the delegate's own home.
-
-    Own is the delegate's own calendars by name and owner; the delegator
-    "admin" holds "personal". Without owners the question for them gets an
-    empty answer. Returns the patch and the requests it was asked.
-    """
-    held = (
-        {"personal": "other", "personal_shared_by_admin": "admin"}
-        if own is None
-        else own
-    )
-    asked: list[tuple[str, str, str]] = []
-
-    def props(href: str, found: str) -> str:
-        return (
-            f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>{found}</d:prop>"
-            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-        )
-
-    def calendar(home: str, name: str, owner: str) -> str:
-        return props(
-            f"{home}{name}/",
-            "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"
-            f"<d:displayname>{name}</d:displayname>"
-            f"<d:owner><d:href>/dav/{owner}/</d:href></d:owner>",
-        )
-
-    def principal(account: str, extra: str = "") -> str:
-        return props(
-            f"/dav/{account}/",
-            "<d:current-user-principal><d:href>/dav/other/</d:href>"
-            "</d:current-user-principal><c:calendar-home-set>"
-            f"<d:href>/dav/{account}/Calendar/</d:href></c:calendar-home-set>"
-            "<c:calendar-user-address-set>"
-            f"<d:href>mailto:{account}@example.com</d:href>"
-            f"</c:calendar-user-address-set>{extra}",
-        )
-
-    def answer(request: requests.PreparedRequest) -> str:
-        path = unquote(urlparse(request.url).path)
-        body = request.body.decode() if isinstance(request.body, bytes) else ""
-        asked.append((request.method, path, body))
-        home = "<d:resourcetype><d:collection/></d:resourcetype>"
-        if path == "/dav/other/":
-            delegator = "<d:href>/dav/admin/</d:href>"
-            return principal(
-                "other",
-                f"<cs:calendar-proxy-write-for>{delegator}</cs:calendar-proxy-write-for>",
-            )
-        if path == "/dav/admin/":
-            return principal("admin")
-        if path == "/dav/other/Calendar/":
-            return props(path, home) + "".join(
-                calendar(path, name, owner) for name, owner in held.items()
-            )
-        if path == "/dav/admin/Calendar/":
-            return props(path, home) + calendar(path, "personal", "admin")
-        return principal("other")
-
-    def send(self, request: requests.PreparedRequest, **kwargs) -> requests.Response:
-        reply = requests.Response()
-        reply.status_code = 207
-        reply.reason = "Multi-Status"
-        reply.headers["Content-Type"] = "text/xml; charset=UTF-8"
-        reply._content = (
-            '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" '
-            'xmlns:c="urn:ietf:params:xml:ns:caldav" '
-            f'xmlns:cs="http://calendarserver.org/ns/">{answer(request)}</d:multistatus>'
-        ).encode()
-        if not owners and b"owner" in (request.body or b""):
-            reply._content = b""
-        reply.url = request.url
-        reply.request = request
-        return reply
-
-    return patch.object(requests.adapters.HTTPAdapter, "send", send), asked
-
-
-def _listing(own: dict[str, str] | None = None, owners: bool = True):
-    transport, asked = _shares_in_own_home(own, owners)
-    with transport:
-        client = build_client("https://cloud.example.com/dav/", "other", "x", {})
-        calendars, delegations = account_calendars(client)
-        collections = fetch_collections(client, delegations)
-    return (
-        [calendar_key(item.url) for item in calendars],
-        delegations,
-        collections,
-        asked,
-    )
-
-
-def test_a_share_from_the_delegator_is_listed_once_as_theirs() -> None:
-    listed, [delegation], _, _ = _listing()
-
-    assert listed == ["/dav/other/Calendar/personal", "/dav/admin/Calendar/personal"]
-    assert delegation.copies == {
-        "/dav/other/Calendar/personal_shared_by_admin": "/dav/admin/Calendar/personal"
-    }
-
-
-def test_the_color_poll_leaves_out_what_the_listing_left_out() -> None:
-    _, _, collections, _ = _listing()
-
-    assert "/dav/other/Calendar/personal_shared_by_admin" not in collections
-    assert collections["/dav/admin/Calendar/personal"].calendar is True
-
-
-def test_an_own_calendar_named_like_a_copy_stays_listed() -> None:
-    listed, _, collections, _ = _listing(
-        own={"personal": "other", "personal_shared_by_admin": "other"}
-    )
-
-    assert "/dav/other/Calendar/personal_shared_by_admin" in listed
-    assert "/dav/other/Calendar/personal_shared_by_admin" in collections
-
-
-def test_a_listing_with_nothing_named_like_a_copy_asks_for_no_owner() -> None:
-    listed, _, _, asked = _listing(
-        own={"personal": "other", "work_shared_by_admin": "admin"}
-    )
-
-    assert "/dav/other/Calendar/work_shared_by_admin" in listed
-    assert not any(
-        "owner" in body for _, path, body in asked if path == "/dav/other/Calendar/"
-    )
-
-
-def test_owners_the_server_will_not_name_leave_the_listing_as_it_was() -> None:
-    listed, _, _, _ = _listing(owners=False)
-
-    assert "/dav/other/Calendar/personal_shared_by_admin" in listed
 
 
 def test_a_delegated_home_that_cannot_be_listed_is_marked() -> None:

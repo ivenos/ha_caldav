@@ -372,7 +372,7 @@
       "message": "Este calendario no está compartido con {user}."
     },
     "sharee_unclear": {
-      "message": "El servidor no puede saber con certeza a qué cuenta con acceso corresponde {user}. Indica en su lugar su `href` de la lista de cuentas con acceso."
+      "message": "El servidor no puede saber con certeza a qué cuenta se refiere {user}. Indica su nombre de usuario o el `href` de la lista de cuentas con acceso."
     },
     "unknown_time_zone": {
       "message": "{time_zone} no es una zona horaria. Usa un nombre como America/New_York."
@@ -470,11 +470,11 @@
   "services": {
     "search_events": {
       "name": "Buscar eventos",
-      "description": "Busca en el calendario del servidor y devuelve las coincidencias.",
+      "description": "Devuelve los eventos que contienen un texto, están en un intervalo de tiempo, o ambas cosas.",
       "fields": {
         "text": {
           "name": "Texto",
-          "description": "El texto a buscar. Los servidores buscan coincidencias parciales. Déjalo vacío para todos los eventos."
+          "description": "Devolver solo los eventos que contienen este texto. Un UID tiene que coincidir por completo. Déjalo vacío para todos."
         },
         "field": {
           "name": "Campo",

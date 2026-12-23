@@ -56,10 +56,8 @@ class HaCaldavReminderEntity(RemindingEntity, EventEntity):
 
     @property
     def available(self) -> bool:
-        """Whether any half it tells of is still being read."""
-        return super().available and not all(
-            self.coordinator.halves[half].dead for half in self._halves
-        )
+        """Whether it was ever read: the alarms read before an outage still fire."""
+        return self.coordinator.data is not None
 
     @callback
     def _async_fire(self, half: str, data: dict[str, Any]) -> None:

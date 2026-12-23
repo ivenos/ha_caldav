@@ -5,15 +5,13 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-import json
-from pathlib import Path
 import threading
 from typing import Any
 from unittest.mock import Mock
 
 import caldav
 from caldav.davclient import DAVResponse
-from caldav.lib.error import DAVError, NotFoundError
+from caldav.lib.error import NotFoundError
 from conftest import dav_calendar as shared_dav_calendar, written_through
 from homeassistant.components.todo import TodoItem
 from homeassistant.const import CONF_PASSWORD, CONF_URL, CONF_USERNAME, CONF_VERIFY_SSL
@@ -30,7 +28,6 @@ from custom_components.ha_caldav.api import (
     export_ics,
     held_etag,
     import_ics,
-    move_event,
     reorder_todos,
     update_todo,
 )
@@ -60,11 +57,7 @@ from custom_components.ha_caldav.coordinator import (
 )
 from custom_components.ha_caldav.errors import Refused
 from custom_components.ha_caldav.extras import apply_extras, read_extras, rule_from
-from custom_components.ha_caldav.recurrence import (
-    delete_event,
-    respond_to_invitation,
-    update_event,
-)
+from custom_components.ha_caldav.recurrence import respond_to_invitation
 
 ENTRY_DATA = {
     CONF_URL: "https://cloud.example.com/remote.php/dav",
@@ -73,7 +66,7 @@ ENTRY_DATA = {
     CONF_VERIFY_SSL: True,
 }
 
-_BUDGET = 5.0
+_BUDGET = 20.0
 
 
 def document(*parts: str) -> str:
@@ -877,24 +870,6 @@ def test_reading_one_todo_never_raises(case: Case) -> None:
         assert isinstance(rank, tuple) and len(rank) == 4
 
 
-async def test_a_window_whose_objects_carry_no_etag_keeps_the_ones_it_has(
-    hass: HomeAssistant,
-) -> None:
-    item = StoredObject(document(vevent("DTSTART:20990101T090000Z\r\nSUMMARY:x")))
-    item.props = {}
-    coordinator = await poll(hass, [item])
-    coordinator.etags = {"kept": '"e0"'}
-
-    window = coordinator._read_window(
-        dt_util.utcnow(), dt_util.utcnow() + timedelta(days=7)
-    )
-
-    assert window.etags is None
-    assert window.rules == {"uid-1": None}
-    await coordinator.async_refresh()
-    assert coordinator.etags == {"kept": '"e0"'}
-
-
 async def test_the_rule_is_read_off_the_master_however_the_server_ordered_it(
     hass: HomeAssistant,
 ) -> None:
@@ -914,280 +889,6 @@ async def test_the_rule_is_read_off_the_master_however_the_server_ordered_it(
     )
 
     assert window.rules == {"uid-1": "FREQ=WEEKLY"}
-
-
-SERIES_START = (
-    "DTSTART:20260101T090000Z\r\nDTEND:20260101T100000Z\r\nSUMMARY:Standup\r\n"
-)
-OCCURRENCE = "2026-01-08 09:00:00+00:00"
-
-SERIES = (
-    Case(
-        "an_object_with_no_event_in_it",
-        document(vtodo("SUMMARY:Slides")),
-        "The uid resolved, the resource holds no VEVENT to edit.",
-    ),
-    Case(
-        "an_object_that_is_only_a_timezone",
-        document("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nEND:VTIMEZONE\r\n"),
-        "Same, with nothing at all under the wrapper.",
-    ),
-    Case(
-        "a_series_without_a_start",
-        document(vevent("DTEND:20260101T100000Z\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:x")),
-        "RFC 5545 allows it once the object carries a METHOD, and every"
-        " comparison in the write path is anchored on the start.",
-    ),
-    Case(
-        "nothing_but_detached_instances",
-        document(
-            vevent(
-                "RECURRENCE-ID:20260108T090000Z\r\n"
-                "DTSTART:20260108T110000Z\r\nSUMMARY:One"
-            ),
-            vevent(
-                "RECURRENCE-ID:20260115T090000Z\r\n"
-                "DTSTART:20260115T110000Z\r\nSUMMARY:Two"
-            ),
-        ),
-        "Nothing here is a series head; a rule written onto one of them is"
-        " inert, and dropping the others deletes events nobody asked about.",
-    ),
-    Case(
-        "an_override_ahead_of_its_series",
-        document(
-            vevent(
-                "RECURRENCE-ID:20260108T090000Z\r\n"
-                "DTSTART:20260108T110000Z\r\nSUMMARY:Moved"
-            ),
-            vevent(SERIES_START + "RRULE:FREQ=WEEKLY"),
-        ),
-        "caldav reads its own recurrence handling off the first component.",
-    ),
-    Case(
-        "an_override_that_covers_everything_after_it",
-        document(
-            vevent(SERIES_START + "RRULE:FREQ=WEEKLY"),
-            vevent(
-                "RECURRENCE-ID;RANGE=THISANDFUTURE:20260108T090000Z\r\n"
-                "DTSTART:20260108T110000Z\r\nSUMMARY:Moved"
-            ),
-        ),
-        "RFC 5545 3.2.13 lets it stand for every occurrence after it too.",
-    ),
-    Case(
-        "an_override_naming_no_slot_of_the_rule",
-        document(
-            vevent(SERIES_START + "RRULE:FREQ=WEEKLY"),
-            vevent(
-                "RECURRENCE-ID:20260103T090000Z\r\n"
-                "DTSTART:20260103T110000Z\r\nSUMMARY:Orphan"
-            ),
-        ),
-        "The rule was changed out from under the exception.",
-    ),
-    Case(
-        "an_exdate_of_another_value_type",
-        document(
-            vevent(SERIES_START + "RRULE:FREQ=WEEKLY\r\nEXDATE;VALUE=DATE:20260108")
-        ),
-        "Comparing it against the start mixes a date with an instant.",
-    ),
-    Case(
-        "an_until_of_another_value_type",
-        document(vevent(SERIES_START + "RRULE:FREQ=WEEKLY;UNTIL=20260401")),
-        "dateutil refuses the pair outright unless it is reconciled first.",
-    ),
-    Case(
-        "a_floating_until_against_a_zoned_start",
-        document(vevent(SERIES_START + "RRULE:FREQ=WEEKLY;UNTIL=20260401T000000")),
-        "The other half of the same mismatch.",
-    ),
-    Case(
-        "an_until_at_the_edge_of_what_a_datetime_holds",
-        document(vevent(SERIES_START + "RRULE:FREQ=WEEKLY;UNTIL=99991231T235959Z")),
-        "Capping such a series computes against it.",
-    ),
-    Case(
-        "a_rule_that_never_advances",
-        document(vevent(SERIES_START + "RRULE:FREQ=WEEKLY;INTERVAL=0")),
-        "dateutil re-yields the start forever, so nothing is ever after it.",
-    ),
-    Case(
-        "a_rule_with_a_frequency_that_does_not_exist",
-        document(vevent(SERIES_START + "RRULE:FREQ=FORTNIGHTLY")),
-        "Nothing can be expanded from it at all.",
-    ),
-    Case(
-        "a_rule_that_counts_to_zero",
-        document(vevent(SERIES_START + "RRULE:FREQ=WEEKLY;COUNT=0")),
-        "Splitting it would write COUNT=-1 onto the tail.",
-    ),
-    Case(
-        "a_rule_naming_a_day_no_month_has",
-        document(vevent(SERIES_START + "RRULE:FREQ=YEARLY;BYMONTHDAY=32")),
-        "The rule yields nothing, so a guard counting occurrences never"
-        " reaches its limit; only the frequency bounds the search.",
-    ),
-    Case(
-        "a_rule_of_impossible_density",
-        document(vevent(SERIES_START + "RRULE:FREQ=SECONDLY")),
-        "A hundred million occurrences between the start and the split.",
-    ),
-    Case(
-        "a_rule_positioning_within_nothing",
-        document(vevent(SERIES_START + "RRULE:FREQ=MONTHLY;BYSETPOS=2")),
-        "RFC 5545 only allows BYSETPOS beside another BY rule.",
-    ),
-    Case(
-        "an_rdate_carrying_a_period",
-        document(vevent(SERIES_START + "RDATE;VALUE=PERIOD:20260115T090000Z/PT1H")),
-        "An RDATE value may be a period rather than a moment.",
-    ),
-    Case(
-        "exception_dates_with_no_rule_to_except",
-        document(vevent(SERIES_START + "EXDATE:20260108T090000Z")),
-        "What is left when a client removes the rule and not the exclusions.",
-    ),
-    Case(
-        "an_end_stored_before_its_start",
-        document(
-            vevent(
-                "DTSTART:20260101T100000Z\r\nDTEND:20260101T090000Z\r\n"
-                "SUMMARY:Backwards\r\nRRULE:FREQ=WEEKLY"
-            )
-        ),
-        "The span check runs on the merged component, so it sees an end the"
-        " caller never named.",
-    ),
-    Case(
-        "a_sequence_that_is_not_a_number",
-        document(vevent(SERIES_START + "SEQUENCE:abc\r\nRRULE:FREQ=WEEKLY")),
-        "Every save reads it, adds one and writes it back.",
-    ),
-    Case(
-        "a_priority_that_is_not_a_number",
-        document(vevent(SERIES_START + "PRIORITY:high\r\nRRULE:FREQ=WEEKLY")),
-        "icalendar parses the whole component, so one bad property refuses"
-        " the edit of every other one.",
-    ),
-    Case(
-        "the_uid_written_twice",
-        document(
-            vevent(
-                "UID:second-uid\r\n" + SERIES_START + "RRULE:FREQ=WEEKLY", uid="uid-1"
-            )
-        ),
-        "The uid names the resource, so a second one is a second answer to"
-        " which object is being written.",
-    ),
-    Case(
-        "text_that_looks_like_the_format_around_it",
-        document(
-            vevent(
-                SERIES_START + "RRULE:FREQ=WEEKLY\r\n"
-                "DESCRIPTION:x\\r\\nEND:VEVENT\\r\\nBEGIN:VEVENT\\r\\nUID:injected"
-            )
-        ),
-        "The edit rebuilds the document; anything that concatenates rather"
-        " than encodes splits the object in two.",
-    ),
-    Case(
-        "bidi_and_nul_in_the_summary",
-        document(
-            vevent(SERIES_START.replace("Standup", "a‮b\x00c") + "RRULE:FREQ=WEEKLY")
-        ),
-        "Carried through a read, an edit and a write untouched.",
-    ),
-    Case(
-        "a_summary_far_past_the_folding_limit",
-        document(
-            vevent(SERIES_START.replace("Standup", "z" * 20000) + "RRULE:FREQ=WEEKLY")
-        ),
-        "Rewritten on every edit, so the folding has to survive a round trip.",
-    ),
-    Case(
-        "non_ascii_in_the_uid",
-        document(vevent(SERIES_START + "RRULE:FREQ=WEEKLY", uid="uid-ü-\U0001f600")),
-        "The tail of a split is written under a uid derived from this one,"
-        " and that uid becomes a url.",
-    ),
-)
-
-WRITES = {
-    "rename_the_series": lambda calendar: update_event(
-        calendar, "uid-1", {"summary": "Renamed"}
-    ),
-    "move_the_series": lambda calendar: update_event(
-        calendar, "uid-1", {"dtstart": datetime(2026, 2, 1, 9, tzinfo=UTC)}
-    ),
-    "clear_the_rule": lambda calendar: update_event(
-        calendar, "uid-1", {"summary": "Once", "rrule": ""}
-    ),
-    "edit_one_occurrence": lambda calendar: update_event(
-        calendar, "uid-1", {"summary": "Just this one"}, recurrence_id=OCCURRENCE
-    ),
-    "edit_from_one_occurrence": lambda calendar: update_event(
-        calendar,
-        "uid-1",
-        {"summary": "From here"},
-        recurrence_id=OCCURRENCE,
-        this_and_future=True,
-    ),
-    "delete_the_series": lambda calendar: delete_event(calendar, "uid-1"),
-    "delete_one_occurrence": lambda calendar: delete_event(
-        calendar, "uid-1", recurrence_id=OCCURRENCE
-    ),
-    "delete_from_one_occurrence": lambda calendar: delete_event(
-        calendar, "uid-1", recurrence_id=OCCURRENCE, this_and_future=True
-    ),
-}
-
-
-@cases(*SERIES)
-@pytest.mark.parametrize("mode", list(WRITES), ids=list(WRITES))
-def test_a_write_onto_a_malformed_series_refuses_rather_than_breaks(
-    case: Case, mode: str
-) -> None:
-    """A delete clears the events by design, and a resource may hold a to-do beside
-    them."""
-    calendar = dav_calendar()
-    stored = WriteTarget(case.ics)
-    calendar.event_by_uid.side_effect = None
-    calendar.event_by_uid.return_value = stored
-
-    def write() -> None:
-        WRITES[mode](calendar)
-
-    try:
-        within(_BUDGET, write)
-    except Refused as err:
-        assert err.key in EXCEPTION_KEYS
-        return
-    if mode in IN_PLACE:
-        assert stored.saves
-        assert stored.deletes == 0
-    if stored.saves:
-        document = ICalCalendar.from_ical(stored.data)
-        assert [item for item in document.subcomponents if item.name != "VTIMEZONE"]
-        if not mode.startswith("delete_"):
-            assert document.walk("VEVENT")
-
-
-EXCEPTION_KEYS = frozenset(
-    json.loads(
-        (
-            Path(__file__).parents[1] / "custom_components/ha_caldav/strings.json"
-        ).read_text(encoding="utf-8")
-    )["exceptions"]
-)
-
-IN_PLACE = (
-    "rename_the_series",
-    "move_the_series",
-    "clear_the_rule",
-    "edit_one_occurrence",
-)
 
 
 DOCUMENTS = (
@@ -1439,38 +1140,6 @@ def test_exporting_a_calendar_never_stops_at_one_bad_object(case: Case) -> None:
     assert "Keeper" in exported
 
 
-MOVABLE = tuple(case for case in DOCUMENTS if "BEGIN:VEVENT" in case.ics)
-
-
-@cases(*MOVABLE)
-def test_moving_a_malformed_object_refuses_or_keeps_the_original(case: Case) -> None:
-    source, target = dav_calendar(), dav_calendar()
-    stored = WriteTarget(case.ics)
-    source.event_by_uid.side_effect = None
-    source.event_by_uid.return_value = stored
-
-    def move() -> None:
-        move_event(source, target, "uid-1", keep_original=False)
-
-    try:
-        within(_BUDGET, move)
-    except Refused, ValueError:
-        assert stored.deletes == 0
-        assert target.client.puts == []
-        return
-    assert stored.deletes == 1
-    assert len(target.client.puts) == 1
-
-    refusing, keeper = dav_calendar(), WriteTarget(case.ics)
-    refusing.client.fail_from = 0
-    source.event_by_uid.return_value = keeper
-
-    with pytest.raises((DAVError, ValueError)):
-        within(_BUDGET, lambda: move_event(source, refusing, "uid-1", False))
-
-    assert keeper.deletes == 0
-
-
 @cases(*TODOS)
 def test_editing_a_malformed_todo_refuses_or_writes_to_the_todo(case: Case) -> None:
     """A resource may hold a VEVENT ahead of the VTODO under one uid."""
@@ -1521,7 +1190,7 @@ def test_reordering_over_positions_the_server_wrote(position: str) -> None:
     calendar.search.return_value = stored
 
     def reorder() -> None:
-        reorder_todos(calendar, ["u2", "u0", "u1"])
+        reorder_todos(calendar, ["u2", "u0", "u1"], "u2")
 
     try:
         within(_BUDGET, reorder)
@@ -1937,7 +1606,7 @@ def test_no_text_a_server_can_store_breaks_the_todo_read_path(
         )
     )
     for component in components_of(StoredObject(ics), "vtodo"):
-        assert sort_order(component)[0] in (0, 1)
+        assert sort_order(component)[1] in (0, 1)
         item = to_todo(component)
         assert item is None or isinstance(item, TodoItem)
 

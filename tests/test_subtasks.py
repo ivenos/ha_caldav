@@ -1,6 +1,7 @@
 """Closing, reopening, deleting and moving a to-do reaches the to-dos around it,
 the way Nextcloud Tasks has it."""
 
+from datetime import date
 from typing import Any
 
 import caldav
@@ -187,6 +188,38 @@ def test_a_parent_tick_leaves_a_subtask_whose_occurrence_was_done_already() -> N
         "oat": "NEEDS-ACTION",
     }
     assert todos.held()["milk"]["DUE"].dt.isoformat() == "2026-07-17"
+
+
+def test_canceling_an_item_whose_occurrence_was_done_already_cancels_it() -> None:
+    todos = TodoList(_task("milk", "DUE;VALUE=DATE:20260717", "RRULE:FREQ=WEEKLY"))
+
+    update_todo(todos, "milk", {"status": "CANCELLED"}, as_shown=False, spared={"milk"})
+
+    assert todos.statuses() == {"milk": "CANCELLED"}
+
+
+@pytest.mark.parametrize("uid", ["shop", "milk"])
+def test_an_occurrence_ticked_off_on_the_phone_since_the_poll_is_not_done_twice(
+    uid: str,
+) -> None:
+    todos = TodoList(
+        _task("shop"),
+        _under("milk", "shop", "DUE;VALUE=DATE:20260717", "RRULE:FREQ=WEEKLY"),
+    )
+    listed = {"shop": ('"shop-1"', None), "milk": ('"milk-0"', date(2026, 7, 10))}
+
+    update_todo(todos, uid, {"status": "COMPLETED"}, as_shown=False, listed=listed)
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 7, 17)
+
+
+def test_a_repeating_to_do_only_renamed_on_the_phone_is_still_ticked_off() -> None:
+    todos = TodoList(_task("milk", "DUE;VALUE=DATE:20260717", "RRULE:FREQ=WEEKLY"))
+    listed = {"milk": ('"milk-0"', date(2026, 7, 17))}
+
+    update_todo(todos, "milk", {"status": "COMPLETED"}, as_shown=False, listed=listed)
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 7, 24)
 
 
 def test_a_tick_of_an_occurrence_done_already_writes_only_the_rest() -> None:
@@ -396,6 +429,32 @@ def test_deleting_a_parent_deletes_its_subtasks_ahead_of_it() -> None:
     assert set(todos.held()) == {"other"}
 
 
+def test_a_repeating_to_do_put_earlier_on_the_phone_is_still_ticked_off() -> None:
+    todos = TodoList(_task("milk", "DUE;VALUE=DATE:20260716", "RRULE:FREQ=WEEKLY"))
+    listed = {"milk": ('"milk-0"', date(2026, 7, 17))}
+
+    update_todo(todos, "milk", {"status": "COMPLETED"}, as_shown=False, listed=listed)
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 7, 23)
+
+
+def test_clearing_a_completed_parent_keeps_the_repeating_subtask_that_moved_on() -> (
+    None
+):
+    todos = TodoList(
+        _task("shop"),
+        _under("milk", "shop", "DUE;VALUE=DATE:20260710", "RRULE:FREQ=WEEKLY"),
+        _under("oat", "milk", "STATUS:COMPLETED"),
+        _under("eggs", "shop"),
+    )
+    _complete(todos, "shop")
+
+    delete_todos(todos, ["shop"], {})
+
+    assert set(todos.held()) == {"milk", "oat"}
+    assert todos.statuses()["milk"] == "NEEDS-ACTION"
+
+
 def test_a_subtask_named_beside_its_parent_is_deleted_once() -> None:
     todos = TodoList(_task("shop"), _under("milk", "shop"))
 
@@ -514,6 +573,25 @@ def test_a_copy_that_cannot_write_every_item_takes_them_back_quietly() -> None:
     assert {item.get("Schedule-Reply") for item in source.client.delete_headers} == {
         "F"
     }
+
+
+def test_a_subtask_edited_elsewhere_during_a_move_stays_with_its_edit() -> None:
+    source, target = _two_lists(_task("shop"), _under("milk", "shop"))
+    put = source.client.put
+    edited = _under("milk", "shop", "DESCRIPTION:2 l")
+
+    def edited_meanwhile(*args, **kwargs):
+        source.client.stored[f"{source.url}milk.ics"] = (edited, '"milk-2"')
+        return put(*args, **kwargs)
+
+    source.client.put = edited_meanwhile
+
+    with pytest.raises(Refused, match="etag_conflict"):
+        move_todo(source, target, "shop", keep_original=False)
+
+    assert set(source.held()) == {"shop", "milk"}
+    assert "DESCRIPTION" in source.held()["milk"]
+    assert target.held() == {}
 
 
 def test_moving_an_item_that_is_gone_is_reported() -> None:

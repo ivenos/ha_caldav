@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
 from hashlib import sha256
-import inspect
 import logging
 from math import inf, isfinite
 import threading
@@ -16,9 +15,11 @@ from typing import Any
 
 import caldav
 from caldav.elements import dav
+from caldav.lib.error import ReportError
 from homeassistant.components.calendar import CalendarEvent
 from homeassistant.components.todo import TodoItem, TodoItemStatus
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -29,7 +30,7 @@ import recurring_ical_events
 from .api import done_dates, first_slot, series_vtodo
 from .capability import Capability
 from .color import Collection, fetch_collections
-from .connection import calendar_key, display_name
+from .connection import UNFILTERED, calendar_key, display_name
 from .const import DOMAIN, SORT_ORDER_EPOCH
 from .errors import rejected
 from .extras import (
@@ -42,7 +43,7 @@ from .extras import (
     shifted,
     to_utc,
 )
-from .task import SETTLED, names_slot, parent_of
+from .task import SETTLED, counted_in, names_slot, parent_of
 
 try:
     from homeassistant.components.calendar import CalendarEventStatus
@@ -62,13 +63,9 @@ _MAX_AGE = timedelta(hours=1)
 _VIEWS = 8
 
 _REMINDER_HORIZON = timedelta(days=35)
-
-# caldav 3 expands every series of a time-range search to recheck it.
-UNFILTERED = (
-    {"post_filter": False}
-    if "post_filter" in inspect.signature(caldav.Calendar.search).parameters
-    else {}
-)
+# How long after its event a reminder is still looked for.
+_REMINDER_LAG = timedelta(days=7)
+_MOVED_ON = timedelta(days=35)
 
 # Without a zone in the query (RFC 4791 9.9) a server places dates and floating
 # times in one of its own, and UTC offsets reach 14 hours either way.
@@ -97,6 +94,7 @@ class CalendarSnapshot:
     todos: list[TodoItem] = field(default_factory=list)
     todos_epoch: int = 0
     todo_slots: dict[str, Any] = field(default_factory=dict)
+    todo_etags: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -198,7 +196,23 @@ class _Half:
     cached: Any = None
     misses: int = 0
     dead: bool = False
+    reported: bool = False
     error: Exception | None = None
+
+
+SUFFIXES = {Platform.TODO: "-todo", Platform.EVENT: "-reminder"}
+
+
+def registered_key(entry_id: str, unique_id: str, domain: str) -> str | None:
+    """Return the calendar part of an entity's unique id, or None if it is not ours.
+
+    The suffix comes from the registry domain: a collection url may itself end
+    in "-todo".
+    """
+    prefix = f"{entry_id}-"
+    if not unique_id.startswith(prefix):
+        return None
+    return unique_id.removeprefix(prefix).removesuffix(SUFFIXES.get(domain, ""))
 
 
 def calendar_unique_id(entry_id: str, url: object) -> str:
@@ -262,7 +276,9 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         # before the write can be told from one that started after it.
         self._etag_epoch = 0
         self._todos_epoch = 0
+        self._epoch_read = 0
         self._todo_slots: dict[str, Any] = {}
+        self._listed_etags: dict[str, str] = {}
         self.rrules: dict[str, str] = {}
         self._views: dict[tuple[Any, ...], dict[bytes, _Parsed]] = {}
         self._view_lock = threading.Lock()
@@ -342,8 +358,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
     ) -> list[CalendarEvent]:
         found = self.calendar.search(
             journal=True,
-            start=start_date - FLOATING_MARGIN,
-            end=end_date + FLOATING_MARGIN,
+            **widened(start_date, end_date),
             **UNFILTERED,
         )
         entries = (master_of(item, "vjournal") for item in found)
@@ -415,19 +430,30 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         """
         start = dt_util.start_of_local_day()
         end = start + timedelta(days=self.days)
-        changed, token = await self.hass.async_add_executor_job(self._sync_changed)
-        stale = changed or any(
-            half.cached is None or half.error is not None
-            for half in self.halves.values()
-        )
-        moved = self._window != (start, end)
-        # A server may hand back the same token forever.
+        epoch = self._etag_epoch
+        # A server may hand back the same token forever. Baikal does so with one
+        # it has not reached yet, after its database came back from a backup.
         aged = (
             self._fetched_at is None or dt_util.utcnow() - self._fetched_at >= _MAX_AGE
         )
+        if aged:
+            self._sync_token = None
+        changed, token = await self.hass.async_add_executor_job(self._sync_changed)
+        # SOGo's token counts seconds, so a write in the second of the last read
+        # leaves it as it was.
+        stale = (
+            changed
+            or epoch != self._epoch_read
+            or any(
+                half.cached is None or half.error is not None
+                for half in self.halves.values()
+            )
+        )
+        moved = self._window != (start, end)
         self._etags_missed = False
         if (stale or moved or aged) and await self._async_fetch(start, end):
             self._fetched_at = dt_util.utcnow()
+            self._epoch_read = epoch
             if not self._etags_missed:
                 self._window = (start, end)
                 self._sync_token = token
@@ -438,6 +464,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
             todos=list(self.halves["todos"].cached or []),
             todos_epoch=self._todos_epoch,
             todo_slots=self._todo_slots,
+            todo_etags=self._listed_etags,
         )
 
     async def _async_fetch(self, start: datetime, end: datetime) -> bool:
@@ -469,6 +496,15 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
                 raise refused[0]
             if all(half.dead for half in failed):
                 raise failed[0].error
+        for kind, half in self.halves.items():
+            if half.dead and not half.reported:
+                _LOGGER.warning(
+                    "Could not read the %s of %s: %s",
+                    kind,
+                    self.name,
+                    type(half.error).__name__,
+                )
+            half.reported = half.dead
         return not failed
 
     @property
@@ -511,6 +547,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         self.halves["todos"].cached = read.items
         self._todos_epoch = read.epoch
         self._todo_slots = read.slots
+        self._listed_etags = dict(read.etags)
         self.reminders["todos"] = read.reminders
         with self.etag_lock:
             if read.epoch != self._etag_epoch:
@@ -521,7 +558,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
     def _read_window(
         self, start: datetime, end: datetime, reminding: datetime | None = None
     ) -> _WindowRead:
-        """Read one window in a single REPORT, without keeping any of it. Blocking.
+        """Read one window without keeping any of it. Blocking.
 
         The rules map every uid the server returned, to None where it has none,
         so a series that stopped recurring can be told apart from one this
@@ -529,19 +566,15 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         They are read first, as the expansion strips RRULE from every
         occurrence. Up to reminding, the alarms are read as well, and only an
         object carrying one is expanded past the end, to the last occurrence
-        whose alarms come due within a day of it. A view alone is mapped.
+        whose alarms come due within a day of it, and before the start by as
+        long as its alarms follow it. A view alone is mapped.
         Either takes over what its last read of the same window made of every
         object that comes back unchanged.
         """
         epoch = self._etag_epoch
         reach = max(end, reminding or end)
-        items = self.calendar.search(
-            start=start - FLOATING_MARGIN,
-            end=reach + FLOATING_MARGIN,
-            event=True,
-            props=[dav.GetEtag()],
-            **UNFILTERED,
-        )
+        since = start - _REMINDER_LAG if reminding else start
+        items = search_events(self.calendar, since, reach, props=[dav.GetEtag()])
         etags: dict[str, str] = {}
         rules: dict[str, str | None] = {}
         events: list[Any] = []
@@ -558,12 +591,13 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
             if (read := known.get(digest)) is None:
                 series = _series(item)
                 ahead = _alarm_reach(item, end, reach) if reminding else None
+                back = max(since, start - _alarm_lag(item)) if ahead else start
                 # RFC 5545 makes DTSTART optional once the object carries a METHOD.
                 found = [
                     vevent
                     for vevent in occurrences(
                         item,
-                        start - FLOATING_MARGIN,
+                        back - FLOATING_MARGIN,
                         (ahead or end) + FLOATING_MARGIN,
                     )
                     if _shown(vevent) and self._counted(vevent)
@@ -574,7 +608,7 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
                     mapped = (to_event(vevent, rule) for vevent in shown)
                     shown = [event for event in mapped if event is not None]
                 alarmed = [
-                    each for each in found if ahead and within(each, start, ahead)
+                    each for each in found if ahead and within(each, back, ahead)
                 ]
                 read = _Parsed(series, shown, event_reminders(alarmed))
             seen[digest] = read
@@ -697,6 +731,26 @@ class HaCaldavCoordinator(DataUpdateCoordinator[CalendarSnapshot]):
         return collection.sync_token != self._sync_token, collection.sync_token
 
 
+def search_events(
+    calendar: caldav.Calendar,
+    start: datetime | None,
+    end: datetime | None,
+    **query: Any,
+) -> list[Any]:
+    """Return the event objects a server finds in a window, some around it too."""
+    if start is not None:
+        # Nextcloud ends a series at its rule, also with its last date moved past it.
+        start -= _MOVED_ON
+    find = partial(calendar.search, event=True, **query, **UNFILTERED)
+    try:
+        return find(**widened(start, end))
+    except ReportError as err:
+        # sabre refuses the whole search over one series past 3500 occurrences.
+        if "MaxInstancesExceeded" not in str(err):
+            raise
+        return find()
+
+
 def _parsed_todo(resource: Any) -> _ParsedTodo | None:
     """Return what the list shows of an object, None where it shows nothing."""
     if (master := master_of(resource, "vtodo")) is None:
@@ -726,7 +780,7 @@ def _sync_report(calendar: caldav.Calendar, token: str | None) -> Any:
 
 
 class HaCaldavColorCoordinator(DataUpdateCoordinator[dict[str, Collection]]):
-    """Track the color and name each calendar carries on the server."""
+    """Track the color, name and rights each calendar carries on the server."""
 
     def __init__(
         self,
@@ -735,6 +789,7 @@ class HaCaldavColorCoordinator(DataUpdateCoordinator[dict[str, Collection]]):
         client: caldav.DAVClient,
         scan_interval: timedelta,
         delegations: list[Any] | None = None,
+        rights: bool = False,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -746,16 +801,17 @@ class HaCaldavColorCoordinator(DataUpdateCoordinator[dict[str, Collection]]):
         )
         self.client = client
         self.delegations = delegations or []
+        self.rights = rights
 
     async def _async_update_data(self) -> dict[str, Collection]:
-        """Return the color and name of every calendar on the account.
+        """Return the color, name and rights of every calendar on the account.
 
         A failure keeps the previous result; an empty one means the server
         reports no colors and clears them.
         """
         try:
             return await self.hass.async_add_executor_job(
-                fetch_collections, self.client, self.delegations
+                fetch_collections, self.client, self.delegations, self.rights
             )
         except Exception as err:
             if rejected(err):
@@ -794,15 +850,15 @@ def list_order[T](entries: list[tuple[Any, str | None, str | None, T]]) -> list[
     """Return the values of (sort_order key, uid, parent uid, value) in list order.
 
     A subtask without a position of its own follows its parent, after the
-    subtasks listed before it and theirs. One whose parent is not on the list,
-    or that is its own ancestor, stays where its sort key puts it.
+    subtasks listed there and theirs, but goes ahead of its own subtasks that have
+    one. One whose parent is not on the list, or that is its own ancestor, stays
+    where its sort key puts it.
     """
     ordered = sorted(entries, key=lambda entry: entry[0])
     listed = {uid for _, uid, _, _ in ordered}
+    above = {uid: parent for _, uid, parent, _ in ordered if parent in listed}
     parents = {
-        uid: parent
-        for key, uid, parent, _ in ordered
-        if key[1] == 1 and parent in listed
+        uid: above[uid] for key, uid, _, _ in ordered if key[1] == 1 and uid in above
     }
     tops = []
     below: dict[str | None, list[Any]] = {}
@@ -813,24 +869,50 @@ def list_order[T](entries: list[tuple[Any, str | None, str | None, T]]) -> list[
         else:
             tops.append(entry)
     shown: list[T] = []
-    for top in tops:
-        pending = [top]
+    opened: list[str | None] = []
+
+    def close(uid: str | None) -> None:
+        pending = below.pop(uid, [])[::-1]
         while pending:
             _, uid, _, value = pending.pop()
             shown.append(value)
             pending.extend(reversed(below.pop(uid, [])))
+
+    def unshown(uid: str | None) -> Any:
+        entries = below.get(parents.get(uid), [])
+        return next((entry for entry in entries if entry[1] == uid), None)
+
+    for _, uid, _, value in tops:
+        ancestors = _ancestors(uid, above)
+        while opened and opened[-1] not in ancestors:
+            close(opened.pop())
+        between: list[Any] = []
+        up = above.get(uid)
+        while held := unshown(up):
+            between.append(held)
+            up = parents[up]
+        if up in opened:
+            for held in reversed(between):
+                below[held[2]].remove(held)
+                shown.append(held[3])
+                opened.append(held[1])
+        shown.append(value)
+        opened.append(uid)
+    while opened:
+        close(opened.pop())
     return shown
 
 
+def _ancestors(uid: str | None, parents: dict[str | None, str | None]) -> set[Any]:
+    found: set[Any] = set()
+    while uid in parents and parents[uid] not in found:
+        uid = parents[uid]
+        found.add(uid)
+    return found
+
+
 def _in_cycle(uid: str | None, parents: dict[str | None, str | None]) -> bool:
-    seen = set()
-    current = parents[uid]
-    while current in parents and current not in seen:
-        if current == uid:
-            return True
-        seen.add(current)
-        current = parents[current]
-    return False
+    return uid in _ancestors(uid, parents)
 
 
 def shown_occurrence(item: Any, master: Any) -> Any:
@@ -887,6 +969,7 @@ def _next_slot(item: Any, master: Any, anchor: date | None) -> datetime | None:
 def _moved_on(master: Any, anchor: date, slot: datetime) -> Any:
     """Return a copy of the master on the occurrence given, as the list shows it."""
     moved = deepcopy(master)
+    anchor = counted_in(anchor)
     start = as_datetime(anchor)
     if start.tzinfo is not None and slot.tzinfo is not None:
         slot = slot.astimezone(start.tzinfo)
@@ -944,13 +1027,16 @@ def event_reminders(vevents: list[Any]) -> list[Reminder]:
     """Return the alarms of the occurrences in a window.
 
     An alarm at a fixed time sits on every occurrence of its series and is
-    due once.
+    due once, for the one it falls into or else the nearest.
     """
     found: dict[tuple[Any, ...], Reminder] = {}
+    away: dict[tuple[Any, ...], timedelta] = {}
     for vevent in vevents:
         try:
-            moments = alarm_moments(vevent, vevent.dtstart.value, get_end_date(vevent))
+            end = get_end_date(vevent)
+            moments = alarm_moments(vevent, vevent.dtstart.value, end)
             event = to_event(vevent) if moments else None
+            first, last = to_utc(vevent.dtstart.value), to_utc(end)
         except UNMAPPABLE as err:
             _LOGGER.debug("Skipping the alarms of an event: %s", err)
             continue
@@ -970,7 +1056,12 @@ def event_reminders(vevents: list[Any]) -> list[Reminder]:
         ):
             if "at" not in alarm:
                 key = (*key, event.recurrence_id)
-            found.setdefault(key, Reminder(at, key, {**data, "alarm": alarm}))
+            else:
+                distance = max(first - at, at - last)
+                if key in found and distance > away[key]:
+                    continue
+                away[key] = distance
+            found[key] = Reminder(at, key, {**data, "alarm": alarm})
     return list(found.values())
 
 
@@ -1001,11 +1092,12 @@ def todo_reminders(vtodo: Any, item: TodoItem) -> list[Reminder]:
 
 def _alarm_keys(uid: Any, moments: list[tuple[datetime, Any]]) -> list[tuple[Any, ...]]:
     """Return a key per alarm that stays when another alarm is added or removed."""
-    seen: dict[datetime, int] = {}
+    seen: dict[tuple[datetime, bool], int] = {}
     keys = []
-    for at, _ in moments:
-        keys.append((uid, at, seen.get(at, 0)))
-        seen[at] = seen.get(at, 0) + 1
+    for at, alarm in moments:
+        kind = (at, "at" in alarm)
+        keys.append((uid, *kind, seen.get(kind, 0)))
+        seen[kind] = seen.get(kind, 0) + 1
     return keys
 
 
@@ -1088,7 +1180,17 @@ def _shown(component: Any) -> bool:
     return status != "CANCELLED"
 
 
-def within(component: Any, start: datetime, end: datetime) -> bool:
+def widened(start: datetime | None, end: datetime | None) -> dict[str, datetime]:
+    """Return the window to ask a server for, whose answer within() narrows."""
+    window = {}
+    if start is not None:
+        window["start"] = start - FLOATING_MARGIN
+    if end is not None:
+        window["end"] = end + FLOATING_MARGIN
+    return window
+
+
+def within(component: Any, start: datetime | None, end: datetime | None) -> bool:
     """Return whether an occurrence overlaps a window, as RFC 4791 9.9 has it.
 
     Dates and floating times count in Home Assistant's zone.
@@ -1099,7 +1201,15 @@ def within(component: Any, start: datetime, end: datetime) -> bool:
     except UNMAPPABLE as err:
         _LOGGER.debug("Skipping an event that cannot be placed: %s", err)
         return False
-    return first < end and (last > start or start <= first == last)
+    return _overlapping(first, last, start, end)
+
+
+def _overlapping(
+    first: datetime, last: datetime, start: datetime | None, end: datetime | None
+) -> bool:
+    return (end is None or first < end) and (
+        start is None or last > start or start <= first == last
+    )
 
 
 def sort_key(vevent: Any) -> datetime:
@@ -1164,16 +1274,31 @@ def _vevents(item: Any) -> list[Any]:
 
 def _alarm_reach(item: Any, end: datetime, reach: datetime) -> datetime | None:
     """Return how far ahead an object's alarms can come due by the window's end."""
-    alarms = [alarm for vevent in _vevents(item) for alarm in vevent.walk("VALARM")]
-    if not alarms:
+    triggers = _triggers(item)
+    if not triggers:
         return None
     lead = timedelta(0)
-    for alarm in alarms:
-        trigger = getattr(alarm.get("TRIGGER"), "dt", None)
+    for trigger in triggers:
         if not isinstance(trigger, timedelta):
             return reach
         lead = max(lead, -trigger)
     return min(reach, end + lead + timedelta(days=1))
+
+
+def _alarm_lag(item: Any) -> timedelta:
+    """Return how long after its event the last alarm of an object comes due."""
+    triggers = _triggers(item)
+    if not all(isinstance(each, timedelta) for each in triggers):
+        return _REMINDER_LAG
+    return max([timedelta(0), *triggers])
+
+
+def _triggers(item: Any) -> list[Any]:
+    return [
+        getattr(alarm.get("TRIGGER"), "dt", None)
+        for vevent in _vevents(item)
+        for alarm in vevent.walk("VALARM")
+    ]
 
 
 def _first(value: Any) -> Any:
@@ -1198,24 +1323,53 @@ def occurrences(item: Any, start: datetime, end: datetime) -> list[Any]:
     would take every other event of the window with it. The occurrences come
     without the VTIMEZONEs, and vobject reads a TZID it never saw as floating.
     """
-    vevents = _vevents(item)
-    if any(key in vevent for vevent in vevents for key in _RECURRING):
+    if _recurs(item):
         try:
-            for vevent in vevents:
-                rules = vevent.get("RRULE")
-                if rules is not None and "RECURRENCE-ID" not in vevent:
-                    for rule in rules if isinstance(rules, list) else [rules]:
-                        check_expandable(rule, vevent["DTSTART"].dt)
+            series = _expansion(item)
             instance = item.icalendar_instance
             zones = [
                 part for part in instance.subcomponents if part.name == "VTIMEZONE"
             ]
-            series = recurring_ical_events.of(instance, components=["VEVENT"])
             instance.subcomponents = [*zones, *series.between(start, end)]
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Skipping a series that cannot be expanded: %s", err)
             return []
     return components_of(item, "vevent")
+
+
+def _recurs(item: Any) -> bool:
+    return any(key in vevent for vevent in _vevents(item) for key in _RECURRING)
+
+
+def _expansion(item: Any) -> Any:
+    """Return the occurrences of a series to query, refusing an endless walk."""
+    for vevent in _vevents(item):
+        rules = vevent.get("RRULE")
+        if rules is not None and "RECURRENCE-ID" not in vevent:
+            for rule in rules if isinstance(rules, list) else [rules]:
+                check_expandable(rule, vevent["DTSTART"].dt)
+    return recurring_ical_events.of(item.icalendar_instance, components=["VEVENT"])
+
+
+def occurs_within(item: Any, start: datetime | None, end: datetime | None) -> bool:
+    """Return whether an object has an occurrence in a window open on either side.
+
+    A series that cannot be expanded is taken at the server's word.
+    """
+    if not _recurs(item):
+        return any(within(each, start, end) for each in components_of(item, "vevent"))
+    try:
+        series = _expansion(item)
+        for each in (
+            series.all() if start is None else series.after(start - FLOATING_MARGIN)
+        ):
+            first, last = to_utc(each.start), to_utc(each.end)
+            if _overlapping(first, last, start, None):
+                return _overlapping(first, last, start, end)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Cannot expand a series: %s", err)
+        return True
+    return False
 
 
 def _status(vevent: Any) -> dict[str, Any]:

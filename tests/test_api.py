@@ -7,7 +7,13 @@ import caldav
 from caldav.calendarobjectresource import Event as CaldavEvent
 from caldav.davclient import requests
 from caldav.elements import dav, ical
-from caldav.lib.error import AuthorizationError, NotFoundError, PutError, ReportError
+from caldav.lib.error import (
+    AuthorizationError,
+    DAVError,
+    NotFoundError,
+    PutError,
+    ReportError,
+)
 from caldav.lib.url import URL
 from conftest import RecordingClient, dav_calendar, written_through
 from icalendar import Calendar as ICalCalendar
@@ -33,6 +39,7 @@ from custom_components.ha_caldav.api import (
     set_calendar_color,
     update_todo,
 )
+from custom_components.ha_caldav.capability import Capability
 from custom_components.ha_caldav.const import EVENT_ATTRIBUTES, SORT_ORDER_PROPERTY
 from custom_components.ha_caldav.errors import Refused
 from custom_components.ha_caldav.extras import apply_extras
@@ -205,6 +212,7 @@ def test_move_carries_an_object_whose_first_component_is_an_exception() -> None:
     target.event_by_uid.side_effect = NotFoundError("uid-1 not found on server")
     target.todo_by_uid.side_effect = NotFoundError("uid-1 not found on server")
     target.journal_by_uid.side_effect = NotFoundError("uid-1 not found on server")
+    target.search.return_value = []
 
     move_event(source, target, "uid-1", keep_original=False)
 
@@ -250,9 +258,23 @@ def test_export_of_one_object_finds_a_todo_too() -> None:
     )
     calendar = Mock()
     calendar.event_by_uid.side_effect = NotFoundError("not an event")
-    calendar.todo_by_uid.return_value = written_through(Mock(data=body))
+    calendar.todo_by_uid.return_value = Mock(
+        icalendar_instance=ICalCalendar.from_ical(body)
+    )
 
     assert export_ics(calendar, "t-1") == body
+
+
+def test_export_of_one_object_keeps_the_map_location_of_apple_calendar() -> None:
+    place = "X-APPLE-STRUCTURED-LOCATION;VALUE=URI:geo:37.334859,-122.009040\r\n"
+    body = EVENT.replace("RELATED-TO:parent-uid\r\n", place)
+    event = CaldavEvent(Mock(), data=body)
+    # caldav's uid lookup has parsed it by then.
+    assert event.icalendar_instance is not None
+    calendar = Mock()
+    calendar.event_by_uid.return_value = event
+
+    assert export_ics(calendar, "uid-1") == body
 
 
 def _export_item(uid: str) -> Mock:
@@ -281,6 +303,7 @@ def _move_pair() -> tuple[Mock, Mock, Mock]:
     target.event_by_uid.side_effect = NotFoundError("uid-1 not found on server")
     target.todo_by_uid.side_effect = NotFoundError("uid-1 not found on server")
     target.journal_by_uid.side_effect = NotFoundError("uid-1 not found on server")
+    target.search.return_value = []
     return event, source, target
 
 
@@ -428,6 +451,64 @@ def test_creating_a_calendar_passes_the_component_set() -> None:
     make = client.principal.return_value.make_calendar
     assert make.call_args.kwargs["name"] == "Holidays"
     assert make.call_args.kwargs["supported_calendar_component_set"] == ["VEVENT"]
+
+
+@pytest.mark.parametrize("kinds", [["VJOURNAL"], ["VEVENT", "VJOURNAL"]])
+@pytest.mark.parametrize("offered", [True, False])
+def test_a_calendar_that_would_hold_no_journal_entries_is_not_kept(
+    kinds: list[str], offered: bool
+) -> None:
+    client = Mock()
+    made = client.principal.return_value.make_calendar.return_value
+    made.url = "https://dav.test/cal/new/"
+    held = frozenset({"VEVENT", "VTODO", *(["VJOURNAL"] if offered else [])})
+
+    with patch(
+        "custom_components.ha_caldav.api.fetch_capabilities",
+        return_value={"/cal/new": Capability(held, writable=True)},
+    ):
+        if offered:
+            assert create_calendar(client, "Diary", kinds) is made
+        else:
+            with pytest.raises(Refused, match="journals_not_offered"):
+                create_calendar(client, "Diary", kinds)
+
+    assert made.delete.called is not offered
+
+
+def test_a_calendar_nobody_could_check_is_kept() -> None:
+    client = Mock()
+    made = client.principal.return_value.make_calendar.return_value
+    made.url = "https://dav.test/cal/new/"
+
+    with patch(
+        "custom_components.ha_caldav.api.fetch_capabilities",
+        side_effect=requests.Timeout("slow"),
+    ):
+        assert create_calendar(client, "Diary", ["VJOURNAL"]) is made
+
+    made.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_new_calendar_the_server_lists_or_keeps_reports_what_it_lacks(
+    listed: bool,
+) -> None:
+    client = Mock()
+    made = client.principal.return_value.make_calendar.return_value
+    made.url = "https://dav.test/cal/new/"
+    made.delete.side_effect = DAVError("405 Method Not Allowed")
+    events = Capability(frozenset({"VEVENT"}), writable=True)
+
+    with patch(
+        "custom_components.ha_caldav.api.fetch_capabilities",
+        return_value={"/cal/new" if listed else "/cal/other": events},
+    ):
+        if listed:
+            with pytest.raises(Refused, match="journals_not_offered"):
+                create_calendar(client, "Diary", ["VJOURNAL"])
+        else:
+            assert create_calendar(client, "Diary", ["VJOURNAL"]) is made
 
 
 def test_creating_a_calendar_without_a_component_set_lets_the_server_decide() -> None:
@@ -651,6 +732,24 @@ def test_a_server_error_names_only_the_action() -> None:
     assert "cloud.example.com" not in str(reported.translation_placeholders)
 
 
+def test_a_rejected_login_is_not_reported_as_a_missing_right() -> None:
+    from custom_components.ha_caldav.errors import as_reported
+
+    rejected = AuthorizationError(url="https://dav.test/cal/", reason="Unauthorized")
+
+    assert as_reported(rejected, "update").translation_key == "server_error"
+
+
+def test_a_change_the_server_does_not_allow_is_reported_as_that() -> None:
+    from custom_components.ha_caldav.errors import as_reported
+
+    forbidden = AuthorizationError(url="https://dav.test/cal/", reason="Forbidden")
+    reported = as_reported(forbidden, "delete_calendar")
+
+    assert reported.translation_key == "forbidden"
+    assert reported.translation_placeholders == {"action": "delete_calendar"}
+
+
 def test_a_todo_update_writes_the_due_date_and_the_description() -> None:
     instance = ICalCalendar.from_ical(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n"
@@ -847,24 +946,77 @@ def test_import_refuses_a_uid_the_server_holds_as_the_other_kind() -> None:
     assert calendar.client.puts == []
 
 
+def _numbered_events(count: int) -> str:
+    events = "".join(
+        f"BEGIN:VEVENT\r\nUID:u{n}\r\nDTSTAMP:20260101T000000Z\r\n"
+        f"DTSTART:20260706T090000Z\r\nSUMMARY:{n}\r\nEND:VEVENT\r\n"
+        for n in range(count)
+    )
+    return (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n"
+        f"{events}END:VCALENDAR\r\n"
+    )
+
+
+@pytest.mark.parametrize("gone", [True, False])
+def test_a_failed_import_stops_cleaning_up_once_the_server_is_gone(
+    gone: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    calendar = _missing_calendar()
+    client = calendar.client
+    client.fail_from = 3
+    request, asked = client.request, []
+
+    def tracked(url, method="GET", *args, **kwargs):
+        if method == "DELETE":
+            asked.append(url)
+            if gone:
+                raise requests.ConnectTimeout("no answer")
+        return request(url, method, *args, **kwargs)
+
+    client.request = tracked
+
+    with pytest.raises(Refused if gone else PutError) as raised:
+        import_ics(calendar, _numbered_events(5))
+
+    assert len(asked) == (1 if gone else 3)
+    assert ("3 items may be left" in caplog.text) is gone
+    if gone:
+        assert raised.value.key == "import_incomplete"
+        assert raised.value.placeholders == {"count": "3"}
+
+
+def test_an_import_counts_what_was_refused_before_the_server_went_away() -> None:
+    calendar = _missing_calendar()
+    client = calendar.client
+    client.fail_from = 3
+    request, deletes = client.request, []
+
+    def tracked(url, method="GET", *args, **kwargs):
+        if method == "DELETE":
+            deletes.append(url)
+            if len(deletes) == 2:
+                raise requests.ConnectTimeout("no answer")
+            client.delete_status = 423
+        return request(url, method, *args, **kwargs)
+
+    client.request = tracked
+
+    with pytest.raises(Refused) as raised:
+        import_ics(calendar, _numbered_events(5))
+
+    assert raised.value.placeholders == {"count": "3"}
+
+
 def test_a_large_import_sees_a_clash_of_either_kind() -> None:
     calendar = _missing_calendar()
     calendar.event_by_uid.side_effect = ReportError("no uid filter")
     stored = Mock()
     stored.icalendar_component = {"UID": "u3"}
     calendar.search.return_value = [stored]
-    document = "".join(
-        f"BEGIN:VEVENT\r\nUID:u{n}\r\nDTSTAMP:20260101T000000Z\r\n"
-        f"DTSTART:20260706T090000Z\r\nSUMMARY:{n}\r\nEND:VEVENT\r\n"
-        for n in range(12)
-    )
 
     with pytest.raises(Refused, match="uid_clash"):
-        import_ics(
-            calendar,
-            f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n{document}"
-            "END:VCALENDAR\r\n",
-        )
+        import_ics(calendar, _numbered_events(12))
 
     # A good few servers answer a query without a component filter with nothing.
     assert [call.kwargs for call in calendar.search.call_args_list] == [
@@ -1086,17 +1238,24 @@ def test_an_import_says_so_when_it_cannot_take_back_what_it_wrote() -> None:
         for n in range(3)
     )
 
-    with pytest.raises(PutError):
+    with pytest.raises(Refused, match="import_incomplete") as raised:
         import_ics(
             calendar,
             f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n{document}"
             "END:VCALENDAR\r\n",
         )
 
+    assert raised.value.placeholders == {"count": "2"}
     assert calendar.client.deletes == [f"{calendar.url}u0.ics", f"{calendar.url}u1.ics"]
 
 
-def test_a_todo_reorder_renumbers_when_two_items_share_a_position() -> None:
+@pytest.mark.parametrize(
+    ("order", "moved", "saves"),
+    [(["c", "a", "b"], "c", [0, 0, 1]), (["a", "c", "b"], "c", [1, 1, 1])],
+)
+def test_a_todo_reorder_renumbers_only_between_items_sharing_a_position(
+    order: list[str], moved: str, saves: list[int]
+) -> None:
     items = [
         _ordered_todo("a", f"SUMMARY:A\r\n{SORT_ORDER_PROPERTY}:5"),
         _ordered_todo("b", f"SUMMARY:B\r\n{SORT_ORDER_PROPERTY}:5"),
@@ -1105,9 +1264,9 @@ def test_a_todo_reorder_renumbers_when_two_items_share_a_position() -> None:
     calendar = Mock()
     calendar.search.return_value = items
 
-    reorder_todos(calendar, ["c", "a", "b"], "c")
+    reorder_todos(calendar, order, moved)
 
-    assert [item.save.call_count for item in items] == [1, 1, 1]
+    assert [item.save.call_count for item in items] == saves
 
 
 def test_a_scan_reads_the_uid_of_an_object_icalendar_refuses() -> None:
@@ -1725,6 +1884,33 @@ def test_an_organized_event_with_attendees_is_not_moved_to_another_account() -> 
     assert source.client.deletes == source.client.moves == []
 
 
+def test_an_event_sogo_does_not_move_is_not_canceled_for_its_attendees() -> None:
+    source, target = _move_within_one_account(ORGANIZED)
+    client = source.client
+    client.move_status = 502
+    event = source.event_by_uid.return_value
+    event.url = URL("https://dav.test/SOGo/dav/iven/Calendar/personal/uid-1.ics")
+    client.stored[str(event.url)] = (ORGANIZED, '"e1"')
+
+    with pytest.raises(Refused, match="attendees_not_moved"):
+        move_event(source, target, "uid-1", False, ["mailto:iven@example.com"])
+
+    assert client.puts == client.deletes == []
+
+
+def test_an_event_without_attendees_sogo_does_not_move_is_copied_and_deleted() -> None:
+    source, target = _move_within_one_account(EVENT)
+    client = source.client
+    client.move_status = 502
+    event = source.event_by_uid.return_value
+    event.url = URL("https://dav.test/SOGo/dav/iven/Calendar/personal/uid-1.ics")
+    client.stored[str(event.url)] = (EVENT, '"e1"')
+
+    move_event(source, target, "uid-1", False)
+
+    assert len(client.puts) == len(client.deletes) == 1
+
+
 def test_an_edit_meant_for_a_todo_refuses_a_resource_holding_none() -> None:
     calendar = Mock()
     calendar.todo_by_uid.return_value = Mock(
@@ -1748,7 +1934,11 @@ def test_a_drag_over_a_position_no_float_can_hold_still_lands() -> None:
 
     reorder_todos(calendar, ["b", "a", "c"], "b")
 
-    assert all(todo.save.called for todo in todos.values())
+    places = {
+        uid: int(todo.icalendar_instance.walk("VTODO")[0][SORT_ORDER_PROPERTY])
+        for uid, todo in todos.items()
+    }
+    assert places["b"] < places["a"] < places["c"]
 
 
 def test_an_object_no_read_can_reach_is_skipped_by_a_scan_without_failing() -> None:
@@ -1994,6 +2184,7 @@ def test_a_move_whose_delete_landed_before_the_timeout_keeps_its_copy() -> None:
     event, source, target = _move_pair()
     event.delete.side_effect = requests.Timeout("slow")
     source.event_by_uid.side_effect = [event, NotFoundError("uid-1 is gone")]
+    source.search.return_value = []
 
     with pytest.raises(requests.Timeout):
         move_event(source, target, "uid-1", keep_original=False)
@@ -2073,6 +2264,17 @@ def test_an_import_refuses_a_line_it_cannot_read() -> None:
 
     assert raised.value.placeholders == {"lines": "RRULE"}
     assert _written(calendar) == []
+
+
+def test_an_import_refuses_a_text_continued_on_a_line_of_its_own() -> None:
+    ics = UNREADABLE_RULE.replace(
+        "RRULE:FREQ=WEEKLY;UNTIL=2026-12-31", "DESCRIPTION:Bring:\r\nyour shoes"
+    )
+
+    with pytest.raises(Refused, match="unreadable_lines") as raised:
+        import_ics(_missing_calendar(), ics)
+
+    assert "your shoes" in raised.value.placeholders["lines"]
 
 
 def test_an_import_of_text_that_is_not_icalendar_names_the_line() -> None:
@@ -2233,6 +2435,17 @@ def test_a_reorder_reads_the_todos_and_not_the_events() -> None:
 
     assert str(todos["b"].icalendar_component[SORT_ORDER_PROPERTY]) == "-1024"
     todos["a"].save.assert_not_called()
+
+
+def test_an_item_dropped_below_one_numbered_ahead_of_now_comes_after_it() -> None:
+    todos = {
+        "a": _ordered_todo("a", f"SUMMARY:a\r\n{SORT_ORDER_PROPERTY}:0"),
+        "b": _ordered_todo("b", f"SUMMARY:b\r\n{SORT_ORDER_PROPERTY}:9999999999"),
+    }
+
+    reorder_todos(_todos_only(todos), ["b", "a"], "a")
+
+    assert str(todos["a"].icalendar_component[SORT_ORDER_PROPERTY]) == "10000000000"
 
 
 def _stored_todo(client: RecordingClient, etag: str, read: str | None = None):
@@ -2613,3 +2826,13 @@ def test_only_the_servers_kind_precondition_names_the_kind_not_held(
     assert refusal.value.key == key
     assert refusal.value.placeholders == {"name": "Home"}
     assert calendar.client.deletes == [f"{calendar.url}u0.ics"]
+
+
+def test_a_server_that_gives_up_on_a_long_series_is_named_as_the_reason() -> None:
+    from custom_components.ha_caldav.errors import as_reported
+
+    refused = "500 Sabre\\VObject\\Recur\\MaxInstancesExceededException"
+
+    for err in (ReportError(refused), PutError(refused)):
+        reported = as_reported(err, "get_free_busy")
+        assert reported.translation_key == "series_too_long"

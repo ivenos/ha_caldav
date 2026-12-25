@@ -9,11 +9,16 @@ from icalendar import Calendar as ICalendar
 import pytest
 from test_subtasks import TodoList, _task
 
-from custom_components.ha_caldav.api import _occurrences, create_todo, update_todo
+from custom_components.ha_caldav.api import (
+    _occurrences,
+    create_todo,
+    first_slot,
+    update_todo,
+)
 from custom_components.ha_caldav.coordinator import master_of, shown_occurrence, to_todo
 from custom_components.ha_caldav.errors import Refused
 from custom_components.ha_caldav.extras import date_values, rule_from
-from custom_components.ha_caldav.task import parent_uid
+from custom_components.ha_caldav.task import apply_fields, counts_from, parent_uid
 
 
 def _vtodo(body: str) -> str:
@@ -302,27 +307,21 @@ def test_a_recurring_todo_with_both_anchors_rolls_by_the_start() -> None:
     assert vtodo["DUE"].dt == date(2026, 7, 14)
 
 
-def test_a_due_date_cannot_be_moved_in_front_of_the_start() -> None:
-    """RFC 5545 puts DUE after DTSTART, and Home Assistant shows no start for a
-    to-do."""
-
-    from custom_components.ha_caldav.errors import Refused
-
+def test_a_due_date_moved_in_front_of_the_start_takes_it_along() -> None:
+    """Home Assistant shows no start for a to-do."""
     calendar = FakeTodoCalendar(
         _vtodo("DTSTART:20260710T090000Z\r\nDUE:20260711T090000Z")
     )
 
-    with pytest.raises(Refused, match="due_before_start"):
-        update_todo(
-            calendar,
-            "t1",
-            {
-                "summary": "Water plants",
-                "due": datetime(2026, 7, 5, 9, 0, tzinfo=UTC),
-            },
-        )
+    update_todo(
+        calendar,
+        "t1",
+        {"summary": "Water plants", "due": datetime(2026, 7, 5, 9, 0, tzinfo=UTC)},
+    )
 
-    assert not calendar.todo.saved
+    vtodo = calendar.todo.stored()
+    assert vtodo["DTSTART"].dt == datetime(2026, 7, 4, 9, 0, tzinfo=UTC)
+    assert vtodo["DUE"].dt == datetime(2026, 7, 5, 9, 0, tzinfo=UTC)
 
 
 def test_renaming_a_recurring_todo_that_is_already_done_does_not_roll_it() -> None:
@@ -2128,3 +2127,524 @@ def test_ticking_off_moves_the_reminder_apple_set_for_the_occurrence_along() -> 
     assert timed["TRIGGER"].dt == datetime(2026, 10, 25, 13, 0, tzinfo=UTC)
     assert timed["TRIGGER"].params["VALUE"] == "DATE-TIME"
     assert placed["TRIGGER"].dt == datetime(1976, 4, 1, 0, 55, 45, tzinfo=UTC)
+
+
+def _shown_due(todos: TodoList) -> date:
+    item = todos.search(todo=True)[0]
+    return to_todo(shown_occurrence(item, master_of(item, "vtodo"))).due
+
+
+def _ticked_to_the_end(todos: TodoList, most: int = 99) -> list[str]:
+    dues: list[str] = []
+    while str(todos.held()["t"].get("STATUS")) != "COMPLETED" and len(dues) < most:
+        dues.append(f"{_shown_due(todos):%d.%m.}")
+        update_todo(todos, "t", {"status": "COMPLETED"}, as_shown=False)
+    return dues
+
+
+@pytest.mark.parametrize(
+    ("ha_zone", "due", "rule", "following"),
+    [
+        ("Europe/Berlin", "20261024T070000Z", "DAILY", "2026-10-25 09:00"),
+        ("Europe/Berlin", "20260705T223000Z", "WEEKLY;BYDAY=MO", "2026-07-13 00:30"),
+        ("America/New_York", "20260707T000000Z", "WEEKLY;BYDAY=MO", "2026-07-13 20:00"),
+        (
+            "America/New_York",
+            "20260801T010000Z",
+            "MONTHLY;BYMONTHDAY=31",
+            "2026-08-31 21:00",
+        ),
+    ],
+    indirect=["ha_zone"],
+)
+@pytest.mark.usefixtures("ha_zone")
+def test_a_series_nextcloud_tasks_wrote_in_utc_repeats_by_local_time(
+    due: str, rule: str, following: str
+) -> None:
+    todos = TodoList(_task("t", f"DUE:{due}", f"RRULE:FREQ={rule}"))
+
+    update_todo(todos, "t", {"status": "COMPLETED"}, as_shown=False)
+
+    assert f"{_shown_due(todos):%Y-%m-%d %H:%M}" == following
+    assert todos.held()["t"]["DUE"].dt.tzinfo is not None
+
+
+@pytest.mark.parametrize("ha_zone", ["America/New_York"], indirect=True)
+@pytest.mark.usefixtures("ha_zone")
+def test_a_rule_added_to_a_due_written_in_utc_names_the_local_day() -> None:
+    todos = TodoList(_task("t", "DUE:20260707T000000Z"))
+
+    update_todo(todos, "t", {"rrule": "FREQ=WEEKLY;BYDAY=MO"}, as_shown=False)
+
+    assert todos.held()["t"]["DUE"].dt == datetime(2026, 7, 7, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("ha_zone", ["America/New_York"], indirect=True)
+@pytest.mark.usefixtures("ha_zone")
+def test_an_earlier_time_for_a_due_written_in_utc_moves_the_end_by_that_time() -> None:
+    new_york = ZoneInfo("America/New_York")
+    todos = TodoList(
+        _task(
+            "t",
+            "DUE:20260707T000000Z",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260721T000000Z",
+        )
+    )
+
+    due = datetime(2026, 7, 6, 19, 0, tzinfo=new_york)
+    update_todo(todos, "t", {"due": due}, as_shown=False)
+
+    assert todos.held()["t"]["RRULE"]["UNTIL"] == [
+        datetime(2026, 7, 20, 23, 0, tzinfo=UTC)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("lines", "due", "dues"),
+    [
+        (
+            ("DUE;VALUE=DATE:20261221", "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20270104"),
+            date(2026, 12, 20),
+            ["20.12.", "21.12.", "28.12.", "04.01."],
+        ),
+        (
+            ("DUE;VALUE=DATE:20261221", "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20270104"),
+            date(2026, 12, 28),
+            ["28.12.", "04.01."],
+        ),
+        (
+            (
+                "DUE;TZID=Europe/Berlin:20261221T090000",
+                "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20270104T080000Z",
+            ),
+            datetime(2026, 12, 19, 10, tzinfo=ZoneInfo("Europe/Berlin")),
+            ["19.12.", "21.12.", "28.12.", "04.01."],
+        ),
+        (
+            (
+                "DUE;VALUE=DATE:20261215",
+                "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=20270215",
+            ),
+            date(2026, 12, 11),
+            ["11.12.", "15.12.", "15.01.", "15.02."],
+        ),
+    ],
+)
+@pytest.mark.usefixtures("berlin")
+def test_a_rule_that_names_its_days_keeps_its_end_when_the_due_date_moves(
+    lines: tuple[str, ...], due: date, dues: list[str]
+) -> None:
+    todos = TodoList(_task("t", *lines))
+
+    update_todo(todos, "t", {"due": due}, as_shown=False)
+
+    assert _ticked_to_the_end(todos) == dues
+
+
+@pytest.mark.usefixtures("berlin")
+def test_an_occurrence_deleted_on_a_named_day_stays_deleted_when_the_series_moves() -> (
+    None
+):
+    berlin = ZoneInfo("Europe/Berlin")
+    todos = TodoList(
+        _task(
+            "t",
+            "DTSTART;TZID=Europe/Berlin:20261221T090000",
+            "DUE;TZID=Europe/Berlin:20261221T100000",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4",
+            "EXDATE;TZID=Europe/Berlin:20261228T090000",
+        )
+    )
+
+    moved = {
+        "start": datetime(2026, 12, 22, 8, tzinfo=berlin),
+        "due": datetime(2026, 12, 22, 9, tzinfo=berlin),
+    }
+    update_todo(todos, "t", moved, as_shown=False)
+
+    assert _ticked_to_the_end(todos)[:2] == ["22.12.", "04.01."]
+
+
+def _apple(trigger: str = "20261226T130000Z") -> TodoList:
+    return TodoList(
+        _task(
+            "t",
+            "DTSTART;TZID=Europe/Berlin:20261226T140000",
+            "DUE;TZID=Europe/Berlin:20261226T140000",
+            _reminder(f"TRIGGER;VALUE=DATE-TIME:{trigger}"),
+        )
+    )
+
+
+@pytest.mark.parametrize("day", [25, 27])
+@pytest.mark.usefixtures("berlin")
+def test_a_new_due_date_takes_the_start_and_reminder_apple_set_for_it_along(
+    day: int,
+) -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    todos = _apple()
+
+    due = datetime(2026, 12, day, 15, tzinfo=berlin)
+    update_todo(todos, "t", {"due": due}, as_shown=False)
+
+    vtodo = todos.held()["t"]
+    assert vtodo["DUE"].dt == vtodo["DTSTART"].dt == due
+    trigger = vtodo.walk("VALARM")[0]["TRIGGER"]
+    assert trigger.dt == datetime(2026, 12, day, 14, tzinfo=UTC)
+    assert trigger.params["VALUE"] == "DATE-TIME"
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_whole_day_due_date_keeps_the_time_of_the_reminder_apple_set() -> None:
+    todos = _apple()
+
+    update_todo(todos, "t", {"due": date(2026, 12, 30)}, as_shown=False)
+
+    vtodo = todos.held()["t"]
+    assert vtodo["DUE"].dt == vtodo["DTSTART"].dt == date(2026, 12, 30)
+    trigger = vtodo.walk("VALARM")[0]["TRIGGER"]
+    assert trigger.dt == datetime(2026, 12, 30, 13, tzinfo=UTC)
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_reminder_past_midnight_keeps_its_local_time_on_a_whole_day() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DUE:20261226T233000Z",
+            _reminder("TRIGGER;VALUE=DATE-TIME:20261226T233000Z"),
+        )
+    )
+
+    update_todo(todos, "t", {"due": date(2026, 12, 30)}, as_shown=False)
+
+    trigger = todos.held()["t"].walk("VALARM")[0]["TRIGGER"]
+    assert trigger.dt == datetime(2026, 12, 29, 23, 30, tzinfo=UTC)
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_reminder_at_the_start_moves_with_the_start() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DTSTART;TZID=Europe/Berlin:20261226T090000",
+            "DUE;TZID=Europe/Berlin:20261226T140000",
+            _reminder("TRIGGER;VALUE=DATE-TIME:20261226T080000Z"),
+        )
+    )
+
+    due = datetime(2026, 12, 25, 14, tzinfo=ZoneInfo("Europe/Berlin"))
+    update_todo(todos, "t", {"due": due}, as_shown=False)
+
+    vtodo = todos.held()["t"]
+    assert vtodo["DTSTART"].dt == due.replace(hour=9)
+    assert vtodo.walk("VALARM")[0]["TRIGGER"].dt == datetime(
+        2026, 12, 25, 8, tzinfo=UTC
+    )
+
+
+def test_a_monthly_reminder_of_apple_moved_to_another_day_repeats_on_that_day() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DTSTART;TZID=Europe/Berlin:20270328T203000",
+            "DUE;TZID=Europe/Berlin:20270328T203000",
+            "RRULE:FREQ=MONTHLY",
+        )
+    )
+    due = datetime(2027, 4, 4, 20, 30, tzinfo=ZoneInfo("Europe/Berlin"))
+
+    update_todo(todos, "t", {"due": due}, as_shown=False)
+    update_todo(todos, "t", {"status": "COMPLETED"}, as_shown=False)
+
+    assert todos.held()["t"]["DUE"].dt == due.replace(month=5)
+
+
+def test_a_series_moved_back_to_a_deleted_date_shows_the_date_given() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DTSTART;VALUE=DATE:20270317",
+            "DUE;VALUE=DATE:20270317",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+            "EXDATE;VALUE=DATE:20270316,20270318",
+        )
+    )
+
+    update_todo(todos, "t", {"due": date(2027, 3, 16)}, as_shown=False)
+
+    (item,) = todos.search(todo=True)
+    shown = to_todo(shown_occurrence(item, master_of(item, "vtodo")))
+    assert shown.due == date(2027, 3, 16)
+    assert date_values(todos.held()["t"], "EXDATE") == [date(2027, 3, 18)]
+
+
+@pytest.mark.parametrize("zone", ["", ";TZID=Europe/Berlin"])
+def test_ticking_a_series_on_to_its_last_day_gives_its_end_a_time(
+    zone: str,
+) -> None:
+    """Tasks.org writes a whole day as the end of a timed series, before which
+    Radicale refuses a start with a time."""
+    todos = TodoList(
+        _task(
+            "t",
+            f"DTSTART{zone}:20271111T203000",
+            f"DUE{zone}:20271111T203000",
+            "RRULE:FREQ=DAILY;UNTIL=20271112",
+        )
+    )
+
+    update_todo(todos, "t", {"status": "COMPLETED"}, as_shown=False)
+
+    held = todos.held()["t"]
+    assert held["DTSTART"].dt.day == 12
+    assert held["RRULE"]["UNTIL"][0] >= held["DTSTART"].dt
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_new_due_date_leaves_a_reminder_at_another_time() -> None:
+    todos = _apple("20261224T080000Z")
+
+    due = datetime(2026, 12, 27, 14, tzinfo=ZoneInfo("Europe/Berlin"))
+    update_todo(todos, "t", {"due": due}, as_shown=False)
+
+    trigger = todos.held()["t"].walk("VALARM")[0]["TRIGGER"]
+    assert trigger.dt == datetime(2026, 12, 24, 8, tzinfo=UTC)
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_due_date_cleared_leaves_its_reminder_where_it_was() -> None:
+    todos = _apple()
+
+    update_todo(todos, "t", {"due": None}, as_shown=False)
+
+    trigger = todos.held()["t"].walk("VALARM")[0]["TRIGGER"]
+    assert trigger.dt == datetime(2026, 12, 26, 13, tzinfo=UTC)
+
+
+def _just_past_midnight(*lines: str) -> Any:
+    """Return a series of Nextcloud Tasks, on a Tuesday in Berlin, Monday in UTC."""
+    text = _task("t", "DTSTART:20261130T233000Z", *lines)
+    return next(iter(ICalendar.from_ical(text).walk("VTODO")))
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_utc_start_is_on_a_rule_that_names_its_local_day() -> None:
+    vtodo = _just_past_midnight("DUE:20261203T090000Z", "RRULE:FREQ=WEEKLY;BYDAY=TU")
+
+    assert counts_from(vtodo) == "DTSTART"
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_utc_series_that_excludes_its_start_is_on_the_next_local_day() -> None:
+    vtodo = _just_past_midnight("RRULE:FREQ=WEEKLY;BYDAY=TU", "EXDATE:20261130T233000Z")
+
+    assert first_slot(vtodo) == datetime(2026, 12, 7, 23, 30, tzinfo=UTC)
+
+
+@pytest.mark.usefixtures("berlin")
+def test_deleted_dates_keep_their_local_day_when_a_utc_series_gets_a_new_time() -> None:
+    vtodo = _just_past_midnight(
+        "DUE:20261130T233000Z", "RRULE:FREQ=WEEKLY;BYDAY=TU", "EXDATE:20261207T233000Z"
+    )
+    berlin = ZoneInfo("Europe/Berlin")
+
+    apply_fields(vtodo, {"due": datetime(2026, 12, 1, 8, 0, tzinfo=berlin)})
+
+    (deleted,) = date_values(vtodo, "EXDATE")
+    assert deleted == datetime(2026, 12, 8, 8, 0, tzinfo=berlin)
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_reminder_of_apple_keeps_its_time_on_every_new_due_date() -> None:
+    todos = _apple()
+    reminders = []
+
+    for due in (
+        date(2026, 12, 28),
+        date(2026, 12, 30),
+        datetime(2026, 12, 31, 18, tzinfo=ZoneInfo("Europe/Berlin")),
+    ):
+        update_todo(todos, "t", {"due": due}, as_shown=False)
+        reminders.append(todos.held()["t"].walk("VALARM")[0]["TRIGGER"].dt)
+
+    assert reminders == [
+        datetime(2026, 12, day, 13, tzinfo=UTC) for day in (28, 30, 31)
+    ]
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_new_whole_day_due_date_leaves_a_reminder_on_another_day() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DUE;VALUE=DATE:20261226",
+            _reminder("TRIGGER;VALUE=DATE-TIME:20261224T080000Z"),
+        )
+    )
+
+    update_todo(todos, "t", {"due": date(2026, 12, 27)}, as_shown=False)
+
+    trigger = todos.held()["t"].walk("VALARM")[0]["TRIGGER"]
+    assert trigger.dt == datetime(2026, 12, 24, 8, tzinfo=UTC)
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_series_in_utc_past_a_deleted_date_shows_its_local_due_time() -> None:
+    # Berlin leaves summer time on 2026-10-25.
+    todos = TodoList(
+        _task(
+            "t",
+            "DTSTART:20261021T103000Z",
+            "DUE:20261025T113000Z",
+            "RRULE:FREQ=MONTHLY",
+            "EXDATE:20261021T103000Z",
+        )
+    )
+
+    assert _shown_due(todos) == datetime(2026, 11, 25, 11, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("ha_zone", "start", "due"),
+    [
+        ("America/New_York", "20261112T010000Z", "20261114T010000Z"),
+        ("Europe/Berlin", "20261110T230000Z", "20261113T170000Z"),
+    ],
+    indirect=["ha_zone"],
+)
+@pytest.mark.usefixtures("ha_zone")
+def test_a_start_in_utc_keeps_its_local_day_when_the_due_loses_its_time(
+    start: str, due: str
+) -> None:
+    todos = TodoList(_task("t", f"DTSTART:{start}", f"DUE:{due}"))
+
+    update_todo(todos, "t", {"due": date(2026, 11, 13)}, as_shown=False)
+
+    vtodo = todos.held()["t"]
+    assert (vtodo["DTSTART"].dt, vtodo["DUE"].dt) == (
+        date(2026, 11, 11),
+        date(2026, 11, 13),
+    )
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_start_in_utc_keeps_its_days_to_a_due_date_set_before_it() -> None:
+    todos = TodoList(_task("t", "DTSTART:20261110T100000Z", "DUE:20261112T233000Z"))
+
+    update_todo(todos, "t", {"due": date(2026, 11, 9)}, as_shown=False)
+
+    assert todos.held()["t"]["DTSTART"].dt == date(2026, 11, 6)
+
+
+def _with_statuses(status: str, *days: int) -> TodoList:
+    changed = (
+        line
+        for day in days
+        for line in (
+            "END:VTODO",
+            "BEGIN:VTODO",
+            "UID:t",
+            "DTSTAMP:20260101T000000Z",
+            f"RECURRENCE-ID;VALUE=DATE:202611{day}",
+            f"DTSTART;VALUE=DATE:202611{day}",
+            "SUMMARY:Old",
+            f"STATUS:{status}",
+        )
+    )
+    return TodoList(
+        _task(
+            "t", "DTSTART;VALUE=DATE:20261110", "RRULE:FREQ=WEEKLY;BYDAY=TU", *changed
+        )
+    )
+
+
+def test_a_series_moved_back_to_a_date_done_in_thunderbird_shows_it_open() -> None:
+    todos = _with_statuses("COMPLETED", 10, 24)
+
+    update_todo(
+        todos, "t", {"due": date(2026, 11, 10), "summary": "New"}, as_shown=False
+    )
+
+    (item,) = todos.search(todo=True)
+    shown = to_todo(shown_occurrence(item, master_of(item, "vtodo")))
+    assert (shown.due, shown.summary) == (date(2026, 11, 10), "New")
+    assert _ticked_to_the_end(todos, 3) == ["10.11.", "17.11.", "01.12."]
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_date_done_in_thunderbird_opens_with_the_time_it_is_given() -> None:
+    todos = _with_statuses("COMPLETED", 10)
+    due = datetime(2026, 11, 10, 9, tzinfo=ZoneInfo("Europe/Berlin"))
+
+    update_todo(todos, "t", {"due": due}, as_shown=False)
+
+    assert _shown_due(todos) == due
+
+
+def test_a_changed_date_moved_onto_a_done_one_leaves_that_one_done() -> None:
+    dates = {
+        day: (f"DTSTART;VALUE=DATE:202611{day}", f"DUE;VALUE=DATE:202611{day}")
+        for day in (10, 17)
+    }
+    changed = (
+        line
+        for day, status in ((10, "NEEDS-ACTION"), (17, "COMPLETED"))
+        for line in (
+            "END:VTODO",
+            "BEGIN:VTODO",
+            "UID:t",
+            "DTSTAMP:20260101T000000Z",
+            f"RECURRENCE-ID;VALUE=DATE:202611{day}",
+            *dates[day],
+            f"STATUS:{status}",
+        )
+    )
+    todos = TodoList(_task("t", *dates[10], "RRULE:FREQ=WEEKLY;BYDAY=TU", *changed))
+
+    update_todo(todos, "t", {"due": date(2026, 11, 17)}, as_shown=False)
+    update_todo(todos, "t", {"status": "COMPLETED"}, as_shown=False)
+
+    assert _shown_due(todos) == date(2026, 11, 24)
+
+
+def test_a_series_moved_to_a_date_begun_in_thunderbird_keeps_it_begun() -> None:
+    todos = _with_statuses("IN-PROCESS", 24)
+
+    update_todo(todos, "t", {"start": date(2026, 11, 24)}, as_shown=False)
+
+    (item,) = todos.search(todo=True)
+    assert "IN-PROCESS" in item.data
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_series_that_ends_with_a_day_keeps_its_last_day_at_a_later_time() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DUE;TZID=Europe/Berlin:20261110T080000",
+            "RRULE:FREQ=DAILY;UNTIL=20261112T225959Z",
+        )
+    )
+
+    due = datetime(2026, 11, 10, 16, tzinfo=ZoneInfo("Europe/Berlin"))
+    update_todo(todos, "t", {"due": due}, as_shown=False)
+    update_todo(todos, "t", {"due": date(2026, 11, 10)}, as_shown=False)
+
+    assert _ticked_to_the_end(todos) == ["10.11.", "11.11.", "12.11."]
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_series_that_ends_with_a_day_ends_with_another_when_it_moves() -> None:
+    todos = TodoList(
+        _task(
+            "t",
+            "DUE;TZID=Europe/Berlin:20261110T080000",
+            "RRULE:FREQ=DAILY;UNTIL=20261112T225959Z",
+        )
+    )
+
+    due = datetime(2026, 11, 12, 7, tzinfo=ZoneInfo("Europe/Berlin"))
+    update_todo(todos, "t", {"due": due}, as_shown=False)
+
+    assert _ticked_to_the_end(todos) == ["12.11.", "13.11.", "14.11."]

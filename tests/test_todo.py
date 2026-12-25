@@ -5,22 +5,27 @@ import threading
 import time
 from unittest.mock import Mock, patch
 
+from caldav.davclient import requests
+from caldav.elements import dav
 from caldav.lib.error import DAVError, NotFoundError
 from conftest import written_through
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.todo import (
     TodoItem,
     TodoItemStatus,
     TodoListEntityFeature,
 )
 from homeassistant.const import CONF_PASSWORD, CONF_URL, CONF_USERNAME, CONF_VERIFY_SSL
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_component import EntityComponent
+from homeassistant.helpers.event import async_track_state_change_event
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 from test_subtasks import TodoList, _task, _under
 import vobject
 
+from custom_components.ha_caldav.api import update_todo
 from custom_components.ha_caldav.const import CONF_READ_ONLY, DOMAIN
 from custom_components.ha_caldav.errors import Refused
 
@@ -207,10 +212,10 @@ def test_sort_order_puts_unordered_items_last() -> None:
 
     ordered = sort_order(vtodo("X-APPLE-SORT-ORDER:2"))
     unordered = sort_order(vtodo("LOCATION:here"))
-    unparseable = sort_order(vtodo("X-APPLE-SORT-ORDER:nonsense"))
 
     assert ordered < unordered
-    assert unparseable == unordered
+    for value in ("nonsense", "nan", "-inf"):
+        assert sort_order(vtodo(f"X-APPLE-SORT-ORDER:{value}")) == unordered
 
 
 def test_unordered_items_keep_the_order_they_were_created_in() -> None:
@@ -308,6 +313,25 @@ def test_reorder_writes_nothing_when_the_order_already_holds() -> None:
 
     todos["a"].save.assert_not_called()
     todos["b"].save.assert_not_called()
+
+
+async def test_an_item_added_after_drags_to_the_end_is_listed_last(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    def created(uid: str, minute: int) -> str:
+        return _task(uid, f"CREATED:20260101T12{minute:02}00Z")
+
+    freezer.move_to("2026-01-01 12:04:00+00:00")
+    todos = TodoList(created("a", 0), created("b", 1), created("c", 2))
+    await _setup_list(hass, todos)
+    entity = _entity(hass)
+    await entity.async_move_todo_item("a", previous_uid="c")
+    await entity.async_move_todo_item("b", previous_uid="a")
+
+    todos.client.stored[f"{todos.url}new.ics"] = (created("new", 5), '"new-1"')
+    await entity.coordinator.async_refresh()
+
+    assert [item.uid for item in entity.todo_items] == ["c", "a", "b", "new"]
 
 
 def test_an_item_written_with_two_sequences_can_still_be_dragged() -> None:
@@ -528,7 +552,6 @@ async def test_deleting_an_item_forwards_its_etag(hass: HomeAssistant) -> None:
 
 async def test_the_poll_caches_an_etag_for_every_item(hass: HomeAssistant) -> None:
     calendar = _calendar("Personal")
-    from caldav.elements import dav
     import vobject
 
     resource = Mock()
@@ -946,6 +969,30 @@ async def _update_at_once(hass: HomeAssistant, *changes: dict) -> None:
     )
 
 
+def _slow_lookups(todos: TodoList) -> None:
+    search = todos.search
+
+    def slow_search(**kwargs):
+        time.sleep(0.05)
+        return search(**kwargs)
+
+    todos.search = slow_search
+
+
+async def _tick_at_once(hass: HomeAssistant, *calls: tuple[str, str]) -> None:
+    await asyncio.gather(
+        *(
+            hass.services.async_call(
+                *service.split("."),
+                {"entity_id": "todo.personal", "item": item, "status": "completed"},
+                blocking=True,
+            )
+            for service, item in calls
+        ),
+        return_exceptions=True,
+    )
+
+
 async def test_an_item_not_listed_yet_clears_what_the_call_left_out(
     hass: HomeAssistant,
 ) -> None:
@@ -1076,8 +1123,6 @@ async def test_two_tick_offs_at_once_complete_one_occurrence_and_a_later_the_nex
 async def test_an_occurrence_ticked_off_on_the_phone_since_the_poll_is_ticked_once(
     hass: HomeAssistant, service: str
 ) -> None:
-    from custom_components.ha_caldav.api import update_todo
-
     todos = TodoList(_task("shop"), _under("milk", "shop", *_WEEKLY))
     await _setup_slow_list(hass, todos)
     update_todo(todos, "milk", {"status": "COMPLETED"}, as_shown=False)
@@ -1091,6 +1136,182 @@ async def test_an_occurrence_ticked_off_on_the_phone_since_the_poll_is_ticked_on
         },
         blocking=True,
     )
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
+
+
+@pytest.mark.parametrize("item", ["shop", "milk"])
+async def test_a_series_without_due_ticked_off_on_the_phone_is_ticked_once(
+    hass: HomeAssistant, item: str
+) -> None:
+    weekly = ("DTSTART;VALUE=DATE:20261110", "RRULE:FREQ=WEEKLY")
+    todos = TodoList(_task("shop"), _under("milk", "shop", *weekly))
+    await _setup_slow_list(hass, todos)
+    update_todo(todos, "milk", {"status": "COMPLETED"}, as_shown=False)
+
+    await _tick_at_once(hass, ("ha_caldav.update_todo", item))
+
+    assert todos.held()["milk"]["DTSTART"].dt == date(2026, 11, 17)
+
+
+@pytest.mark.parametrize("second", ["todo.update_item", "ha_caldav.update_todo"])
+async def test_two_quick_ticks_after_one_on_the_phone_tick_nothing_more(
+    hass: HomeAssistant, second: str
+) -> None:
+    todos = TodoList(_task("milk", *_WEEKLY))
+    _slow_lookups(todos)
+    await _setup_slow_list(hass, todos)
+    update_todo(todos, "milk", {"status": "COMPLETED"}, as_shown=False)
+
+    await _tick_at_once(hass, ("todo.update_item", "milk"), (second, "milk"))
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
+
+
+async def test_two_quick_ticks_of_a_parent_changed_on_the_phone_spare_its_subtask(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("shop"), _under("milk", "shop", *_WEEKLY))
+    _slow_lookups(todos)
+    await _setup_slow_list(hass, todos)
+    update_todo(todos, "milk", {"status": "COMPLETED"}, as_shown=False)
+    update_todo(todos, "shop", {"summary": "Groceries"}, as_shown=False)
+
+    await _tick_at_once(
+        hass, ("todo.update_item", "shop"), ("todo.update_item", "shop")
+    )
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
+
+
+@pytest.mark.parametrize("second", ["todo.update_item", "ha_caldav.update_todo"])
+async def test_a_tick_queued_behind_another_item_spares_one_ticked_on_the_phone(
+    hass: HomeAssistant, second: str
+) -> None:
+    todos = TodoList(_task("bread"), _task("eggs", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    update_todo(todos, "eggs", {"status": "COMPLETED"}, as_shown=False)
+
+    await _tick_at_once(hass, ("todo.update_item", "bread"), (second, "eggs"))
+
+    assert todos.statuses()["bread"] == "COMPLETED"
+    assert todos.held()["eggs"]["DUE"].dt == date(2026, 11, 17)
+
+
+@pytest.mark.parametrize("first", ["due change", "rename"])
+async def test_an_earlier_edit_of_an_item_spares_one_ticked_on_the_phone(
+    hass: HomeAssistant, first: str
+) -> None:
+    todos = TodoList(_task("bread"), _task("eggs", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    entity = _entity(hass)
+    phone = {"status": "COMPLETED"}
+    if first == "due change":
+        await _update_at_once(hass, {"item": "eggs", "due_date": "2026-11-12"})
+        update_todo(todos, "eggs", phone, as_shown=False)
+        await _tick_at_once(
+            hass, ("todo.update_item", "bread"), ("todo.update_item", "eggs")
+        )
+    else:
+        update_todo(todos, "eggs", phone, as_shown=False)
+        await asyncio.gather(
+            entity.async_update_full_item("eggs", {"summary": "Free-range eggs"}),
+            entity.async_update_full_item("eggs", phone),
+        )
+
+    due = date(2026, 11, 19 if first == "due change" else 17)
+    assert todos.held()["eggs"]["DUE"].dt == due
+
+
+@pytest.mark.parametrize(
+    ("change", "after"),
+    [
+        ({"start": date(2026, 11, 12)}, date(2026, 11, 19)),
+        ({"rrule": "FREQ=WEEKLY;BYDAY=WE"}, date(2026, 11, 18)),
+    ],
+    ids=["start", "rule"],
+)
+async def test_a_tick_queued_behind_a_change_of_the_dates_completes_the_new_one(
+    hass: HomeAssistant, change: dict, after: date
+) -> None:
+    todos = TodoList(_task("milk", "DTSTART;VALUE=DATE:20261110", "RRULE:FREQ=WEEKLY"))
+    await _setup_slow_list(hass, todos)
+    entity = _entity(hass)
+
+    await asyncio.gather(
+        entity.async_update_full_item("milk", change),
+        entity.async_update_full_item("milk", {"status": "COMPLETED"}),
+    )
+
+    assert todos.held()["milk"]["DTSTART"].dt == after
+
+
+async def test_a_parent_ticked_behind_another_item_spares_its_repeating_subtask(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("bread"), _task("shop"), _under("eggs", "shop", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    update_todo(todos, "eggs", {"status": "COMPLETED"}, as_shown=False)
+
+    await _tick_at_once(
+        hass, ("todo.update_item", "bread"), ("todo.update_item", "shop")
+    )
+
+    assert todos.held()["eggs"]["DUE"].dt == date(2026, 11, 17)
+
+
+@pytest.mark.parametrize("service", ["todo.update_item", "ha_caldav.update_todo"])
+async def test_a_tick_while_the_list_is_read_again_spares_one_ticked_on_the_phone(
+    hass: HomeAssistant, service: str
+) -> None:
+    todos = TodoList(_task("bread"), _task("eggs", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    entity = _entity(hass)
+    state, read, release = _gate_polls(entity, todos)
+    update_todo(todos, "eggs", {"status": "COMPLETED"}, as_shown=False)
+    refresh = entity.coordinator.async_refresh
+
+    async def gated_refresh() -> None:
+        state["armed"] = True
+        await refresh()
+
+    entity.coordinator.async_refresh = gated_refresh
+    rename = hass.async_create_task(
+        _update_at_once(hass, {"item": "bread", "rename": "Rye"})
+    )
+    await hass.async_add_executor_job(read.wait, 5)
+    entity.coordinator.async_refresh = refresh
+    shown = {item.uid: item.due for item in entity.todo_items}["eggs"]
+    tick = hass.async_create_task(_tick_at_once(hass, (service, "eggs")))
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.gather(rename, tick)
+
+    assert shown == date(2026, 11, 10)
+    assert todos.held()["eggs"]["DUE"].dt == date(2026, 11, 17)
+
+
+def _lose_first_answer(todos: TodoList) -> None:
+    put = todos.client.put
+
+    def lossy_put(*args, **kwargs):
+        todos.client.put = put
+        put(*args, **kwargs)
+        raise requests.exceptions.ReadTimeout("no answer")
+
+    todos.client.put = lossy_put
+
+
+@pytest.mark.parametrize("item", ["shop", "milk"])
+@pytest.mark.parametrize("service", ["todo.update_item", "ha_caldav.update_todo"])
+async def test_a_second_tick_behind_one_whose_answer_got_lost_ticks_nothing_more(
+    hass: HomeAssistant, service: str, item: str
+) -> None:
+    todos = TodoList(_task("shop"), _under("milk", "shop", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    _lose_first_answer(todos)
+
+    await _tick_at_once(hass, (service, item), (service, item))
 
     assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
 
@@ -1366,3 +1587,37 @@ async def test_a_series_moved_back_to_a_date_ticked_before_ticks_off_again(
     await _update_at_once(hass, {"item": "milk", "status": "completed"})
 
     assert str(todos.held()["milk"]["DUE"].dt) == "2026-11-17"
+
+
+@pytest.mark.parametrize("service", ["todo.update_item", "ha_caldav.update_todo"])
+async def test_a_tick_shows_repeating_items_completed_before_their_next_dates(
+    hass: HomeAssistant, service: str
+) -> None:
+    todos = TodoList(
+        _task("shop", *_WEEKLY),
+        _under("milk", "shop", *_WEEKLY),
+        _under("eggs", "shop", *_WEEKLY),
+        _task("call", *_WEEKLY),
+    )
+    await _setup_slow_list(hass, todos)
+    shown: list[dict[str, str]] = []
+    counts: list[str] = []
+
+    @callback
+    def listen(items) -> None:
+        items = [each if isinstance(each, dict) else vars(each) for each in items]
+        shown.append({each["uid"]: str(each["status"]) for each in items})
+
+    @callback
+    def count(event) -> None:
+        counts.append(event.data["new_state"].state)
+
+    _entity(hass).async_subscribe_updates(listen)
+    async_track_state_change_event(hass, "todo.personal", count)
+
+    await _tick_at_once(hass, (service, "shop"))
+
+    open_, done = "needs_action", "completed"
+    assert shown[0] == {"shop": done, "milk": done, "eggs": done, "call": open_}
+    assert set(shown[-1].values()) == {open_}
+    assert not set(counts) & {"0", "1"}

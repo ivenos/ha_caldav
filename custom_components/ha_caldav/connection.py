@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 from http import HTTPStatus
+import inspect
 import logging
 from math import inf
 import threading
@@ -15,9 +16,15 @@ import caldav
 from caldav.davclient import requests
 from caldav.elements import dav
 from caldav.lib.error import AuthorizationError
-from homeassistant.const import CONF_VERIFY_SSL
+from homeassistant.const import CONF_URL, CONF_VERIFY_SSL
 
-from .const import CONF_CA_BUNDLE, CONF_CLIENT_CERT, CONF_CLIENT_KEY, DEFAULT_TIMEOUT
+from .const import (
+    CONF_CA_BUNDLE,
+    CONF_CLIENT_CERT,
+    CONF_CLIENT_KEY,
+    CONF_PRINCIPAL,
+    DEFAULT_TIMEOUT,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,6 +33,13 @@ WELL_KNOWN = "/.well-known/caldav"
 UNREACHABLE = requests.exceptions.ConnectTimeout
 
 _LOGIN_CLEARED_FOR = 10
+
+# caldav 3 expands every series it found to recheck it.
+UNFILTERED = (
+    {"post_filter": False}
+    if "post_filter" in inspect.signature(caldav.Calendar.search).parameters
+    else {}
+)
 
 
 def calendar_key(url: object) -> str:
@@ -124,6 +138,11 @@ def distinctive(key: str, keys: Iterable[str]) -> str:
     return key
 
 
+def on_sogo(resource: Any) -> bool:
+    """Return whether SOGo holds a resource, which its fixed path tells."""
+    return "/SOGo/dav/" in str(resource.url)
+
+
 def display_name(calendar: object) -> str:
     """Return the name a calendar is selected and shown by."""
     # caldav 2 keeps the listed name in an attribute, caldav 3 in props behind
@@ -180,6 +199,15 @@ def url_candidates(url: str, kwargs: Mapping[str, Any]) -> Iterator[str]:
             yield resolved
 
 
+def stored_principal(data: Mapping[str, Any]) -> list[str]:
+    """Return the stored principal url, if it is on the server entered.
+
+    The account may have been entered by a calendar that is gone since.
+    """
+    url, entered = data.get(CONF_PRINCIPAL), data[CONF_URL]
+    return [url] if url and urlparse(url)[:2] == urlparse(entered)[:2] else []
+
+
 def _resolve_bootstrap(probe: str, kwargs: Mapping[str, Any]) -> str | None:
     """Return where the bootstrap points, followed without credentials.
 
@@ -229,6 +257,9 @@ class DeadlineAdapter(requests.adapters.HTTPAdapter):
         self, request: Any, stream: bool = False, timeout: Any = None, **kwargs: Any
     ) -> Any:
         """Send a request and read its answer while it keeps coming."""
+        if isinstance(login := request.headers.get("Authorization"), str):
+            # As text a header goes out as latin-1, servers read UTF-8 (RFC 7616 4).
+            request.headers["Authorization"] = login.encode()
         response = super().send(request, stream=True, timeout=timeout, **kwargs)
         if stream or response.raw is None or not isinstance(timeout, int | float):
             return response
@@ -367,6 +398,10 @@ class HostLockedSession(requests.Session):
             raise
         if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
             self.throttled = True
+        if method.upper() in ("PROPFIND", "REPORT") and _is_a_page(response):
+            raise requests.exceptions.RequestException(
+                "A web page came back instead of a CalDAV answer", response=response
+            )
         if response.status_code in (401, 403):
             response.reason = HTTPStatus(response.status_code).phrase
         if login and response.status_code == HTTPStatus.UNAUTHORIZED:
@@ -383,8 +418,10 @@ class HostLockedSession(requests.Session):
             location = response.headers.get("Location")
             if response.status_code not in (301, 302, 307, 308) or not location:
                 break
-            target = urljoin(url, location)
-            if self.should_strip_auth(url, target):
+            # requests writes a host in punycode, as the server's answer does.
+            asked = response.url or url
+            target = urljoin(asked, location)
+            if self.should_strip_auth(asked, target):
                 break
             if response.status_code in (301, 308):
                 self.moved_to = self.moved_to or target
@@ -397,6 +434,19 @@ class HostLockedSession(requests.Session):
         super().rebuild_auth(prepared_request, response)
         if self.should_strip_auth(response.request.url, prepared_request.url):
             prepared_request.hooks["response"] = []
+
+
+def _is_a_page(response: Any) -> bool:
+    """Return whether a proxy or login page answered in place of the server.
+
+    RFC 4918 9.1 has a 207 as the answer, and caldav reads a page that parses
+    as XML as a server without calendars.
+    """
+    return (
+        response.status_code == HTTPStatus.OK
+        and "html" in (response.headers.get("Content-Type") or "").lower()
+        and b"multistatus" not in (response.content or b"")
+    )
 
 
 def build_client(

@@ -11,7 +11,7 @@
           "verify_ssl": "Vérifier le certificat SSL"
         },
         "data_description": {
-          "url": "L'adresse de votre serveur CalDAV. Sur la plupart des serveurs, le nom d'hôte suffit.",
+          "url": "L'adresse de votre serveur CalDAV. Sur la plupart des serveurs, le nom d'hôte suffit. Un serveur sans TLS nécessite http:// devant.",
           "verify_ssl": "Désactivée, quiconque intercepte la connexion peut se faire passer pour le serveur et lire le mot de passe."
         },
         "sections": {
@@ -40,7 +40,7 @@
           "verify_ssl": "Vérifier le certificat SSL"
         },
         "data_description": {
-          "url": "L'adresse de votre serveur CalDAV. Sur la plupart des serveurs, le nom d'hôte suffit.",
+          "url": "L'adresse de votre serveur CalDAV. Sur la plupart des serveurs, le nom d'hôte suffit. Un serveur sans TLS nécessite http:// devant.",
           "password": "Laissez vide pour conserver le mot de passe actuel.",
           "verify_ssl": "Désactivée, quiconque intercepte la connexion peut se faire passer pour le serveur et lire le mot de passe."
         },
@@ -179,6 +179,9 @@
     "attendees_copied": {
       "message": "L'événement a des participants, il peut seulement être déplacé vers un autre calendrier de ce compte, pas copié."
     },
+    "attendees_not_moved": {
+      "message": "Le serveur a refusé de déplacer l'événement, et le déplacer autrement l'annulerait pour ses participants."
+    },
     "bad_recurrence_id": {
       "message": "{value} n'est ni une date ni une date avec heure."
     },
@@ -201,13 +204,16 @@
       "message": "La fin doit être postérieure au début."
     },
     "etag_conflict": {
-      "message": "Cet élément a changé sur le serveur depuis la dernière lecture par Home Assistant. Rechargez le calendrier et refaites la modification."
+      "message": "Cet élément a changé sur le serveur depuis la dernière lecture par Home Assistant. Rechargez la page et refaites la modification. Enregistrer sans recharger écrase celle du serveur."
     },
     "invalid_auth": {
       "message": "Authentification non valide"
     },
     "invalid_rrule": {
       "message": "La règle de récurrence n'est pas valide : {reason}"
+    },
+    "not_an_address": {
+      "message": "{value} n'est pas une adresse e-mail."
     },
     "last_selected_calendar": {
       "message": "{name} est le seul calendrier inclus pour ce compte. Incluez-en d'abord un autre dans les options."
@@ -247,6 +253,9 @@
     },
     "no_free_busy": {
       "message": "Ce serveur ne gère pas la planification CalDAV, il ne peut donc pas indiquer quand d'autres personnes sont occupées."
+    },
+    "series_too_long": {
+      "message": "Le serveur ne peut pas faire cela, car une série du calendrier compte trop de dates."
     },
     "no_busy_query": {
       "message": "Ce serveur ne peut pas indiquer quand ce calendrier est occupé."
@@ -317,6 +326,12 @@
     "server_error": {
       "message": "L'appel au serveur CalDAV a échoué ({action}). Les détails sont dans le journal."
     },
+    "forbidden": {
+      "message": "Le serveur CalDAV n'autorise pas cela ({action})."
+    },
+    "import_incomplete": {
+      "message": "Le serveur a cessé de répondre pendant l'importation, et {count} des entrées déjà écrites sont encore dans le calendrier. Supprimez-les, puis relancez l'importation."
+    },
     "uid_clash": {
       "message": "Déjà dans ce calendrier : {uids}"
     },
@@ -352,6 +367,12 @@
     },
     "no_journals": {
       "message": "{name} n'accepte pas les entrées de journal."
+    },
+    "series_answer_not_passed_on": {
+      "message": "SOGo ne transmet plus à l'organisateur une réponse à la série entière, car au moins une de ses dates a sa propre réponse. Répondez aux dates une par une, ou à la série dans SOGo même."
+    },
+    "journals_not_offered": {
+      "message": "Ce serveur n'a pas de calendriers pour les entrées de journal, {name} n'a donc pas été créé."
     },
     "no_events": {
       "message": "{name} n'accepte pas les événements."
@@ -612,7 +633,7 @@
     },
     "update_event": {
       "name": "Modifier un événement",
-      "description": "Modifie tout ou partie des propriétés d'un événement, y compris celles hors de portée de l'action de calendrier standard.",
+      "description": "Modifie tout ou partie des propriétés d'un événement, y compris celles hors de portée de l'action de calendrier standard. Un champ donné vide est effacé.",
       "fields": {
         "uid": {
           "name": "UID",
@@ -620,7 +641,7 @@
         },
         "recurrence_id": {
           "name": "ID de récurrence",
-          "description": "L'occurrence à modifier, pour une série récurrente."
+          "description": "L'occurrence à modifier, pour une série récurrente. search_events avec un début et une fin la renvoie sous recurrence_id."
         },
         "recurrence_range": {
           "name": "Portée de la récurrence",
@@ -720,7 +741,7 @@
         },
         "recurrence_id": {
           "name": "ID de récurrence",
-          "description": "L'occurrence à supprimer, pour une série récurrente."
+          "description": "L'occurrence à supprimer, pour une série récurrente. search_events avec un début et une fin la renvoie sous recurrence_id."
         },
         "recurrence_range": {
           "name": "Portée de la récurrence",
@@ -1122,7 +1143,7 @@
         },
         "access": {
           "name": "Accès",
-          "description": "Si le compte peut seulement lire ou aussi écrire."
+          "description": "Si le compte peut seulement lire ou aussi écrire. Sans indication, lecture seule, même s'il pouvait écrire auparavant."
         }
       }
     },
@@ -1150,7 +1171,7 @@
         },
         "recurrence_id": {
           "name": "ID de récurrence",
-          "description": "Ne répondre qu'à cette occurrence d'une série récurrente."
+          "description": "Ne répondre qu'à cette occurrence d'une série récurrente. search_events avec un début et une fin la renvoie sous recurrence_id."
         },
         "response": {
           "name": "Réponse",

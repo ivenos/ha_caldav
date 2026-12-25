@@ -1,4 +1,4 @@
-"""Calendar colors and names read from the CalDAV server."""
+"""Calendar colors, names and rights read from the CalDAV server."""
 
 from __future__ import annotations
 
@@ -9,7 +9,12 @@ import caldav
 from caldav.elements import cdav, dav, ical
 from homeassistant.util.color import color_name_to_rgb
 
-from .capability import home_properties, objects_and_props
+from .capability import (
+    CurrentUserPrivilegeSet,
+    home_properties,
+    is_writable,
+    objects_and_props,
+)
 
 _HEX = re.compile(r"[0-9a-fA-F]+")
 _EXPANDABLE = (3, 4)
@@ -39,34 +44,39 @@ def normalize_color(value: object) -> str | None:
 
 
 class Collection(NamedTuple):
-    """The color, display name and kind the server reports for one collection.
+    """The color, display name, kind and rights the server reports for one collection.
 
-    A kind the server did not say is None.
+    A kind the server did not say is None, as are rights it was not asked for.
     """
 
     color: str | None
     name: str | None
     calendar: bool | None = None
+    writable: bool | None = None
 
 
 def fetch_collections(
-    client: caldav.DAVClient, delegations: Any = ()
+    client: caldav.DAVClient, delegations: Any = (), rights: bool = False
 ) -> dict[str, Collection]:
     """Return calendar key -> color, name and kind for everything the home sets hold.
 
     Whatever a calendar lacks holds None. A calendar is what caldav lists as
     one: a collection whose resource type names it. The account's own
-    calendars in a delegator's home stay out, as in the listing.
+    calendars in a delegator's home and SOGo's copies of delegated ones stay
+    out, as in the listing.
     """
     collections: dict[str, Collection] = {}
-    own = {key for delegation in delegations for key in delegation.own}
-    for home, response in home_properties(
-        client,
-        delegations,
-        [ical.CalendarColor(), dav.DisplayName(), dav.ResourceType()],
-    ):
+    left_out = {
+        key
+        for delegation in delegations
+        for key in (*delegation.own, *delegation.copies)
+    }
+    asked = [ical.CalendarColor(), dav.DisplayName(), dav.ResourceType()]
+    if rights:
+        asked.append(CurrentUserPrivilegeSet())
+    for home, response in home_properties(client, delegations, asked):
         for key, props in objects_and_props(response, home.url).items():
-            if key in own:
+            if key in left_out:
                 continue
             color = props.get(ical.CalendarColor.tag)
             name = props.get(dav.DisplayName.tag)
@@ -77,5 +87,6 @@ def fetch_collections(
                 None
                 if kind is None
                 else any(item.tag == cdav.Calendar.tag for item in kind),
+                is_writable(props.get(CurrentUserPrivilegeSet.tag)) if rights else None,
             )
     return collections

@@ -56,7 +56,8 @@ jobs:
           fi
           include=$(jq -cn --argjson m "$majors" \
             '[$m[] | {server: "nextcloud", tag: (. | tostring)}]
-             + [{server: "radicale", tag: "latest"}, {server: "baikal", tag: "latest"}]')
+             + [{server: "radicale", tag: "latest"}, {server: "baikal", tag: "latest"},
+                {server: "sogo", tag: "latest"}]')
           echo "include=$include" >> "$GITHUB_OUTPUT"
 
   live:

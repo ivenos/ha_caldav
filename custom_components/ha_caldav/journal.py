@@ -17,6 +17,7 @@ from .api import (
     stamp,
     zoned_document,
 )
+from .connection import UNFILTERED
 from .const import (
     ATTR_ATTACHMENTS,
     ATTR_CATEGORIES,
@@ -24,7 +25,7 @@ from .const import (
     ATTR_EVENT_STATUS,
     ATTR_URL,
 )
-from .coordinator import UNFILTERED, get_attr_value, master_of, to_local
+from .coordinator import get_attr_value, master_of, to_local, widened, within
 from .errors import Refused
 from .extras import apply_extras, read_extras, replace, replace_text
 
@@ -92,11 +93,13 @@ def read_journals(
 
     A window leaves out the entries without a date, as RFC 4791 9.9 has it.
     """
-    window = {key: value for key, value in (("start", start), ("end", end)) if value}
+    window = widened(start, end)
     found = []
     for item in calendar.search(journal=True, **window, **UNFILTERED):
         entry = master_of(item, "vjournal")
         if entry is None or (uid := get_attr_value(entry, "uid")) is None:
+            continue
+        if window and not within(entry, start, end):
             continue
         journal: dict[str, Any] = {
             "uid": uid,

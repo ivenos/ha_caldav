@@ -35,6 +35,7 @@ from custom_components.ha_caldav.coordinator import (
     to_local,
     to_todo,
     todo_unique_id,
+    within,
 )
 from custom_components.ha_caldav.errors import Refused
 from custom_components.ha_caldav.extras import check_expandable
@@ -614,6 +615,41 @@ async def test_an_own_write_is_read_once_and_later_polls_stay_quiet(
     calendar.search.assert_not_called()
 
 
+async def test_a_write_the_token_does_not_show_is_read_back(
+    hass: HomeAssistant,
+) -> None:
+    """SOGo's token counts seconds."""
+    coordinator = _polled(hass, minutes=15)
+    await coordinator.async_refresh()
+    calendar = coordinator.calendar
+    calendar.search.side_effect = lambda **kw: (
+        [_upcoming("Added")] if kw.get("event") else []
+    )
+
+    coordinator.forget_etags("etags", ())
+    await coordinator.async_refresh()
+
+    assert coordinator.data.next_event.summary == "Added"
+
+
+async def test_a_token_ahead_of_a_restored_server_is_dropped_within_the_hour(
+    hass: HomeAssistant, freezer
+) -> None:
+    """Baikal hands a token it has not reached yet back and lists no change."""
+    coordinator = _polled(hass, minutes=15)
+    calendar = coordinator.calendar
+    calendar.objects_by_sync_token.side_effect = lambda token: SimpleNamespace(
+        sync_token=token or "3", objects=[]
+    )
+    coordinator._sync_token = "13"
+    await coordinator.async_refresh()
+
+    freezer.tick(timedelta(hours=1))
+    await coordinator.async_refresh()
+
+    assert coordinator._sync_token == "3"
+
+
 EVERY_HOUR = ",".join(map(str, range(24)))
 
 
@@ -1050,3 +1086,45 @@ async def test_a_window_that_keeps_moving_leaves_only_its_latest_views_behind(
         (WEEK + timedelta(minutes=minutes)).isoformat()
         for minutes in [*range(6, _VIEWS + 5), 0]
     ]
+
+
+async def test_a_write_that_lands_between_two_reads_of_a_poll_is_read_back(
+    hass: HomeAssistant,
+) -> None:
+    """The sync token of SOGo counts seconds, so it may show nothing of the write."""
+    coordinator = _polled(hass, minutes=15)
+    await coordinator.async_refresh()
+    coordinator._fetched_at -= timedelta(hours=1)
+    read = coordinator._fetch_todos
+
+    def after_a_write():
+        coordinator.forget_etags("etags", ())
+        return read()
+
+    with patch.object(coordinator, "_fetch_todos", after_a_write):
+        await coordinator.async_refresh()
+    coordinator.calendar.search.side_effect = lambda **kwargs: (
+        [_upcoming("Added")] if kwargs.get("event") else []
+    )
+    await coordinator.async_refresh()
+
+    assert coordinator.data.next_event.summary == "Added"
+
+
+@pytest.mark.parametrize(
+    ("dates", "shown"),
+    [
+        ("DTSTART:20260706T080000Z\nDTEND:20260706T100000Z", False),
+        ("DTSTART:20260706T100000Z", True),
+        ("DTSTART:20260706T120000Z\nDTEND:20260706T130000Z", False),
+        ("DTSTART:20260706T120000Z", False),
+    ],
+    ids=["ends at its start", "at its start", "starts at its end", "at its end"],
+)
+def test_a_window_holds_its_start_but_not_its_end(dates: str, shown: bool) -> None:
+    window = (
+        datetime(2026, 7, 6, 10, tzinfo=UTC),
+        datetime(2026, 7, 6, 12, tzinfo=UTC),
+    )
+
+    assert within(vevent(dates), *window) is shown

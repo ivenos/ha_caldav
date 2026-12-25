@@ -171,6 +171,7 @@ update_event:
       selector:
         text:
     recurrence_id:
+      example: "2026-08-17T20:00:00+02:00"
       selector:
         text:
     recurrence_range:
@@ -282,6 +283,7 @@ delete_event:
       selector:
         text:
     recurrence_id:
+      example: "2026-08-17T20:00:00+02:00"
       selector:
         text:
     recurrence_range:
@@ -621,6 +623,7 @@ respond_to_invitation:
       selector:
         text:
     recurrence_id:
+      example: "2026-08-17T20:00:00+02:00"
       selector:
         text:
     response:

@@ -495,13 +495,14 @@ def test_repeating_a_split_neither_clones_the_tail_nor_moves_the_head(
         )
         once = stored_of(first)
         second = FakeCalendar(once)
-        update_event(
-            second,
-            UID,
-            {"summary": "Split"},
-            recurrence_id=marker,
-            this_and_future=True,
-        )
+        with pytest.raises(Refused, match="occurrence_not_found"):
+            update_event(
+                second,
+                UID,
+                {"summary": "Split"},
+                recurrence_id=marker,
+                this_and_future=True,
+            )
 
         assert not second.created
         assert occurrences(stored_of(second)) == occurrences(once)

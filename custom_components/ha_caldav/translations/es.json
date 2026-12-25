@@ -11,7 +11,7 @@
           "verify_ssl": "Verificar el certificado SSL"
         },
         "data_description": {
-          "url": "La dirección de tu servidor CalDAV. En la mayoría de los servidores basta con el nombre del host.",
+          "url": "La dirección de tu servidor CalDAV. En la mayoría de los servidores basta con el nombre del host. Un servidor sin TLS necesita http:// delante.",
           "verify_ssl": "Desactivado, cualquiera que intercepte la conexión puede hacerse pasar por el servidor y leer la contraseña."
         },
         "sections": {
@@ -40,7 +40,7 @@
           "verify_ssl": "Verificar el certificado SSL"
         },
         "data_description": {
-          "url": "La dirección de tu servidor CalDAV. En la mayoría de los servidores basta con el nombre del host.",
+          "url": "La dirección de tu servidor CalDAV. En la mayoría de los servidores basta con el nombre del host. Un servidor sin TLS necesita http:// delante.",
           "password": "Déjala vacía para conservar la actual.",
           "verify_ssl": "Desactivado, cualquiera que intercepte la conexión puede hacerse pasar por el servidor y leer la contraseña."
         },
@@ -179,6 +179,9 @@
     "attendees_copied": {
       "message": "El evento tiene asistentes, así que solo se puede mover a otro calendario de esta cuenta, no copiar."
     },
+    "attendees_not_moved": {
+      "message": "El servidor ha rechazado mover el evento, y moverlo de otra forma lo cancelaría para sus asistentes."
+    },
     "bad_recurrence_id": {
       "message": "{value} no es una fecha ni una fecha con hora."
     },
@@ -201,13 +204,16 @@
       "message": "El fin tiene que ser posterior al inicio."
     },
     "etag_conflict": {
-      "message": "Este elemento ha cambiado en el servidor desde la última vez que Home Assistant lo leyó. Recarga el calendario y vuelve a hacer el cambio."
+      "message": "Este elemento ha cambiado en el servidor desde la última vez que Home Assistant lo leyó. Recarga la página y vuelve a hacer el cambio. Si guardas sin recargar, sobrescribes el cambio del servidor."
     },
     "invalid_auth": {
       "message": "Autenticación no válida"
     },
     "invalid_rrule": {
       "message": "La regla de recurrencia no es válida: {reason}"
+    },
+    "not_an_address": {
+      "message": "{value} no es una dirección de correo electrónico."
     },
     "last_selected_calendar": {
       "message": "{name} es el único calendario incluido en esta cuenta. Incluye primero otro en las opciones."
@@ -247,6 +253,9 @@
     },
     "no_free_busy": {
       "message": "Este servidor no admite la planificación CalDAV, así que no puede decir cuándo están ocupadas otras personas."
+    },
+    "series_too_long": {
+      "message": "El servidor no puede hacerlo porque una serie del calendario tiene demasiadas fechas."
     },
     "no_busy_query": {
       "message": "Este servidor no puede decir cuándo está ocupado este calendario."
@@ -317,6 +326,12 @@
     "server_error": {
       "message": "La llamada al servidor CalDAV ha fallado ({action}). El registro tiene los detalles."
     },
+    "forbidden": {
+      "message": "El servidor CalDAV no permite esto ({action})."
+    },
+    "import_incomplete": {
+      "message": "El servidor dejó de responder durante la importación y {count} de las entradas ya escritas siguen en el calendario. Elimínalas y vuelve a importar."
+    },
     "uid_clash": {
       "message": "Ya están en este calendario: {uids}"
     },
@@ -352,6 +367,12 @@
     },
     "no_journals": {
       "message": "{name} no admite entradas de diario."
+    },
+    "series_answer_not_passed_on": {
+      "message": "SOGo ya no transmite al organizador una respuesta a la serie completa, porque al menos una de sus fechas tiene una respuesta propia. Responde a las fechas una por una, o a la serie en el propio SOGo."
+    },
+    "journals_not_offered": {
+      "message": "Este servidor no tiene calendarios para entradas de diario, así que no se ha creado {name}."
     },
     "no_events": {
       "message": "{name} no admite eventos."
@@ -612,7 +633,7 @@
     },
     "update_event": {
       "name": "Modificar evento",
-      "description": "Cambia cualquier propiedad de un evento, incluidas las que la acción de calendario estándar no alcanza.",
+      "description": "Cambia cualquier propiedad de un evento, incluidas las que la acción de calendario estándar no alcanza. Un campo indicado vacío se borra.",
       "fields": {
         "uid": {
           "name": "UID",
@@ -620,7 +641,7 @@
         },
         "recurrence_id": {
           "name": "ID de recurrencia",
-          "description": "La ocurrencia concreta a modificar, en una serie recurrente."
+          "description": "La ocurrencia concreta a modificar, en una serie recurrente. search_events con inicio y fin la devuelve como recurrence_id."
         },
         "recurrence_range": {
           "name": "Alcance de la recurrencia",
@@ -720,7 +741,7 @@
         },
         "recurrence_id": {
           "name": "ID de recurrencia",
-          "description": "La ocurrencia concreta a eliminar, en una serie recurrente."
+          "description": "La ocurrencia concreta a eliminar, en una serie recurrente. search_events con inicio y fin la devuelve como recurrence_id."
         },
         "recurrence_range": {
           "name": "Alcance de la recurrencia",
@@ -1122,7 +1143,7 @@
         },
         "access": {
           "name": "Acceso",
-          "description": "Si la cuenta solo puede leer o también escribir."
+          "description": "Si la cuenta solo puede leer o también escribir. Si se omite, solo leer, aunque antes pudiera escribir."
         }
       }
     },
@@ -1150,7 +1171,7 @@
         },
         "recurrence_id": {
           "name": "ID de recurrencia",
-          "description": "Responder solo a esta ocurrencia de una serie recurrente."
+          "description": "Responder solo a esta ocurrencia de una serie recurrente. search_events con inicio y fin la devuelve como recurrence_id."
         },
         "response": {
           "name": "Respuesta",

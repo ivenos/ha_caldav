@@ -11,6 +11,7 @@ from caldav.lib.url import URL
 from conftest import RecordingClient
 from icalendar import Calendar as ICalCalendar
 import pytest
+import vobject
 
 from custom_components.ha_caldav.api import (
     create_todo,
@@ -634,3 +635,165 @@ def test_reopening_a_subtask_again_after_a_failure_reopens_every_parent() -> Non
     update_todo(todos, "milk", {"summary": "milk", "status": "NEEDS-ACTION"})
 
     assert todos.statuses() == dict.fromkeys(("shop", "trip", "milk"), "NEEDS-ACTION")
+
+
+def test_reopening_a_subtask_whose_parent_is_gone_reopens_it_alone() -> None:
+    todos = TodoList(_under("milk", "deleted", "STATUS:COMPLETED"))
+
+    update_todo(todos, "milk", {"status": "NEEDS-ACTION"}, as_shown=False)
+
+    assert todos.statuses() == {"milk": "NEEDS-ACTION"}
+
+
+def test_a_move_whose_delete_went_through_before_the_timeout_keeps_the_copy() -> None:
+    source, target = _two_lists(_task("shop"))
+    request = source.client.request
+
+    def timed_out(url, method="GET", *args, **kwargs):
+        answer = request(url, method, *args, **kwargs)
+        if method == "DELETE":
+            raise TimeoutError
+        return answer
+
+    source.client.request = timed_out
+
+    with pytest.raises(TimeoutError):
+        move_todo(source, target, "shop", keep_original=False)
+
+    assert source.held() == {}
+    assert set(target.held()) == {"shop"}
+
+
+def test_a_new_subtask_is_listed_after_the_siblings_already_sorted() -> None:
+    todos = TodoList(
+        _task("party", "X-APPLE-SORT-ORDER:0"),
+        _under("cake", "party", "X-APPLE-SORT-ORDER:10"),
+        _under("candles", "cake", "CREATED:20260101T100000Z"),
+        _under("drinks", "party", "X-APPLE-SORT-ORDER:20"),
+        _under("music", "party", "CREATED:20260101T110000Z"),
+        _task("trash", "X-APPLE-SORT-ORDER:30"),
+        _under("guests", "party", "X-APPLE-SORT-ORDER:40"),
+    )
+
+    assert _listed(todos) == [
+        *("party", "cake", "candles", "drinks", "music", "trash", "guests")
+    ]
+
+
+@pytest.mark.parametrize("first", [["kitchen"], []])
+def test_a_repeating_subtask_goes_no_further_than_its_parent(first: list[str]) -> None:
+    weekly = ("RRULE:FREQ=WEEKLY", "DUE;VALUE=DATE:20260103")
+    todos = TodoList(_task("cleaning", *weekly), _under("kitchen", "cleaning", *weekly))
+
+    for uid in [*first, "cleaning"]:
+        _complete(todos, uid)
+
+    assert {item["DUE"].dt for item in todos.held().values()} == {date(2026, 1, 10)}
+
+
+def test_a_subtask_due_after_the_next_date_of_its_parent_is_closed_with_it() -> None:
+    todos = TodoList(
+        _task("cleaning", "RRULE:FREQ=WEEKLY", "DUE;VALUE=DATE:20260103"),
+        _under("soap", "cleaning", "DUE;VALUE=DATE:20260120"),
+    )
+
+    _complete(todos, "cleaning")
+
+    assert todos.held()["soap"]["STATUS"] == "COMPLETED"
+
+
+def test_a_repeating_subtask_moves_on_with_a_parent_that_does_not_repeat() -> None:
+    due = "DUE;VALUE=DATE:20260103"
+    todos = TodoList(
+        _task("party", due), _under("plants", "party", "RRULE:FREQ=WEEKLY", due)
+    )
+
+    _complete(todos, "party")
+
+    assert todos.held()["plants"]["DUE"].dt == date(2026, 1, 10)
+
+
+def test_a_subtask_sorted_above_its_first_parent_stays_there() -> None:
+    todos = TodoList(
+        _task("trip", "CREATED:20260102T100000Z"),
+        _under("pack", "trip", "CREATED:20260102T110000Z"),
+        _under("shoes", "pack", "X-APPLE-SORT-ORDER:0"),
+    )
+
+    assert _listed(todos) == ["shoes", "trip", "pack"]
+
+
+def test_a_sorted_subtask_is_listed_below_its_unsorted_parents() -> None:
+    todos = TodoList(
+        _task("trip", "CREATED:20260101T100000Z"),
+        _under("pack", "trip", "CREATED:20260101T110000Z"),
+        _under("clothes", "pack", "CREATED:20260101T120000Z"),
+        _under("socks", "clothes", "CREATED:20260101T130000Z"),
+        _under("shoes", "clothes", "X-APPLE-SORT-ORDER:788968900"),
+        _task("bread", "CREATED:20260102T100000Z"),
+    )
+
+    assert _listed(todos) == ["trip", "pack", "clothes", "shoes", "socks", "bread"]
+
+
+def test_items_stored_under_each_other_are_all_listed() -> None:
+    todos = TodoList(
+        _under("a", "b", "X-APPLE-SORT-ORDER:0"),
+        _under("b", "a", "X-APPLE-SORT-ORDER:10"),
+        _under("c", "a", "CREATED:20260101T100000Z"),
+    )
+
+    assert _listed(todos) == ["a", "b", "c"]
+
+
+def test_items_on_one_number_do_not_make_a_drag_write_the_list() -> None:
+    from custom_components.ha_caldav.api import reorder_todos
+
+    todos = TodoList(
+        *(_task(f"i{n}", f"X-APPLE-SORT-ORDER:{n // 2 * 1024}") for n in range(8))
+    )
+    wanted = ["i0", "i1", "i4", "i2", "i3", "i5", "i6", "i7"]
+
+    reorder_todos(todos, wanted, "i4")
+
+    assert _listed(todos) == wanted
+    assert len(todos.client.puts) == 1
+
+
+def _listed(todos: TodoList) -> list[str]:
+    """Return the uids in the order the list shows them."""
+    from custom_components.ha_caldav.coordinator import list_order, sort_order
+    from custom_components.ha_caldav.task import parent_of
+
+    rows = []
+    for item in todos.search(todo=True):
+        vtodo = vobject.readOne(str(item.data)).vtodo
+        rows.append(
+            (sort_order(vtodo), vtodo.uid.value, parent_of(vtodo), vtodo.uid.value)
+        )
+    return list_order(rows)
+
+
+@pytest.mark.parametrize(
+    ("gap", "target", "writes"),
+    [(1024, 0, 3), (1024, 5, 3), (1024, 9, 3), (1024, 11, 3), (1, 5, 11)],
+    ids=["to the top", "between", "beside them", "to the end", "without room"],
+)
+def test_a_drag_numbers_only_the_item_and_the_subtasks_without_a_number(
+    gap: int, target: int, writes: int
+) -> None:
+    from custom_components.ha_caldav.api import reorder_todos
+
+    todos = TodoList(
+        *(_task(f"i{n}", f"X-APPLE-SORT-ORDER:{n * gap}") for n in range(10)),
+        _under("one", "i7", "CREATED:20261225T100000Z"),
+        _under("two", "i7", "CREATED:20261225T110000Z"),
+    )
+    wanted = [uid for uid in _listed(todos) if uid != "i2"]
+    assert wanted[wanted.index("i7") + 1 :][:2] == ["one", "two"]
+    wanted.insert(target, "i2")
+
+    reorder_todos(todos, wanted, "i2")
+
+    assert _listed(todos) == wanted
+    assert len(todos.client.puts) == writes

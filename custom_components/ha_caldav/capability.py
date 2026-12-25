@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from functools import cache, partial
 import logging
 from typing import Any, ClassVar, NamedTuple
@@ -14,7 +14,7 @@ from caldav.elements import cdav, dav
 from caldav.elements.base import BaseElement
 from caldav.lib.namespace import ns
 
-from .connection import calendar_key, display_name, origin
+from .connection import calendar_key, display_name, on_sogo, origin
 from .const import COMPONENT_EVENT, COMPONENT_JOURNAL, COMPONENT_TODO, WRITE_PRIVILEGES
 
 _LOGGER = logging.getLogger(__name__)
@@ -90,14 +90,17 @@ class Delegation:
     """An account this one acts for, by its calendars and its addresses.
 
     Own holds the keys of the account's own calendars it shared into this
-    home, which the listing leaves out. Listed is False when the home could
-    not be listed.
+    home, which the listing leaves out. Copies map the keys of what SOGo keeps
+    of these calendars in the account's own home, which the listing leaves out
+    too, to the calendar each copies. Listed is False when the home could not
+    be listed.
     """
 
     home: Any
     addresses: list[str]
     owner: str
     own: frozenset[str] = frozenset()
+    copies: Mapping[str, str] = field(default_factory=dict)
     listed: bool = True
 
 
@@ -153,9 +156,11 @@ def account_calendars(
     """Return the calendars of the account and of those it is a delegate of.
 
     A delegated calendar is named with its owner unless its name holds it, as
-    it may share its name with one of the account's own. An own calendar shared
-    with the delegator is not listed again. The delegations are None when the
-    server could not tell them.
+    it may share its name with one of the account's own. SOGo names it so by
+    itself until the account renames it, and lists a copy of it among the
+    account's own, which is left out.
+    An own calendar shared with the delegator is not listed again. The
+    delegations are None when the server could not tell them.
     """
     principal = client.principal()
     # caldav moves the client to the host of the home on reading it, as on iCloud.
@@ -163,6 +168,7 @@ def account_calendars(
     calendars = list(principal.calendars())
     delegations = fetch_delegations(client, principal)
     seen = {calendar_key(calendar.url) for calendar in calendars}
+    own_names = {_name(key): key for key in seen}
     owners = cache(partial(_owners, principal.calendar_home_set))
     for index, delegation in enumerate(delegations or []):
         try:
@@ -171,16 +177,27 @@ def account_calendars(
             _LOGGER.debug(
                 "Could not list the calendars of %s: %s", delegation.owner, err
             )
-            delegations[index] = replace(delegation, listed=False)
+            delegated = []
+        # caldav 3.3 reads a refused request as a home without calendars.
+        if not delegated:
+            delegations[index] = replace(
+                delegation,
+                listed=False,
+                copies=_copies(own_names, delegation, None, owners),
+            )
             continue
-        mine = _shared_back(delegation.home, principal, owners) if delegated else set()
-        if mine:
-            delegations[index] = replace(delegation, own=frozenset(mine))
+        mine = _shared_back(delegation.home, principal, owners)
+        copies = _copies(own_names, delegation, delegated, owners)
+        if mine or copies:
+            delegations[index] = replace(delegation, own=frozenset(mine), copies=copies)
         for calendar in delegated:
             if (key := calendar_key(calendar.url)) not in seen and key not in mine:
                 seen.add(key)
                 name = display_name(calendar)
-                if delegation.owner.lower() not in name.lower():
+                if (
+                    not on_sogo(calendar)
+                    and delegation.owner.lower() not in name.lower()
+                ):
                     name = f"{name} ({delegation.owner})"
                 calendars.append(
                     caldav.Calendar(
@@ -190,7 +207,77 @@ def account_calendars(
                         name=name,
                     )
                 )
-    return calendars, delegations
+    hidden = {key for delegation in delegations or [] for key in delegation.copies}
+    return [
+        calendar for calendar in calendars if calendar_key(calendar.url) not in hidden
+    ], delegations
+
+
+# SOGo's asCSSIdentifier (NSString+Utilities.m), which it names a subscription by.
+_CSS_ESCAPES = str.maketrans(
+    {
+        "_": "_U_",
+        ".": "_D_",
+        "#": "_H_",
+        "@": "_A_",
+        "*": "_S_",
+        ":": "_C_",
+        ";": "_SC_",
+        ",": "_CO_",
+        " ": "_SP_",
+        "'": "_SQ_",
+        '"': "_DQ_",
+        "(": "_LP_",
+        ")": "_RP_",
+        "[": "_LS_",
+        "]": "_RS_",
+        "{": "_LC_",
+        "}": "_RC_",
+        "&": "_AM_",
+        "+": "_P_",
+        "$": "_DS_",
+    }
+)
+
+
+def _copies(
+    own: dict[str, str],
+    delegation: Delegation,
+    delegated: list[Any] | None,
+    owners: Callable[[], dict[str, _Holder] | None],
+) -> dict[str, str]:
+    """Return own calendar key -> delegated calendar key, for SOGo's copies.
+
+    SOGo subscribes a delegate to each calendar it may act on, in the
+    delegate's own home as <owner>_<name> and owned by the account it acts for.
+    The name alone counts when the owners could not be read, and the owner
+    alone when the delegated calendars, then None, could not be listed.
+    """
+    login = delegation.owner.translate(_CSS_ESCAPES)
+    if login[:1].isdecimal():
+        login = f"_{login}"
+    if delegated is None:
+        home = calendar_key(delegation.home.url)
+        named = {
+            key: f"{home}/{name.removeprefix(f'{login}_')}"
+            for name, key in own.items()
+            if name.startswith(f"{login}_")
+        }
+    else:
+        named = {
+            key: calendar_key(calendar.url)
+            for calendar in delegated
+            if (key := own.get(f"{login}_{_name(calendar.url)}")) is not None
+        }
+    if not named:
+        return {}
+    if (holders := owners()) is None:
+        return {} if delegated is None else named
+    return {
+        key: theirs
+        for key, theirs in named.items()
+        if (holder := holders.get(key)) is not None and holder.owner == delegation.owner
+    }
 
 
 class _Holder(NamedTuple):
@@ -199,10 +286,11 @@ class _Holder(NamedTuple):
     shared_in: bool
 
 
-def _owners(home: Any) -> dict[str, _Holder]:
+def _owners(home: Any) -> dict[str, _Holder] | None:
     """Return calendar key -> who owns it and the resource it shares, for a home.
 
-    Shared in means another account shared it with this one.
+    Shared in means another account shared it with this one. None when the
+    server could not tell.
     """
     try:
         response = home.get_properties(
@@ -213,7 +301,7 @@ def _owners(home: Any) -> dict[str, _Holder]:
         found = objects_and_props(response, home.url)
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Could not read who owns the calendars: %s", err)
-        return {}
+        return None
     holders = {}
     for key, props in found.items():
         owner = href_in(props.get(dav.Owner.tag))
@@ -239,7 +327,7 @@ def href_in(holder: Any) -> str | None:
 
 
 def _shared_back(
-    home: Any, principal: Any, owners: Callable[[], dict[str, _Holder]]
+    home: Any, principal: Any, owners: Callable[[], dict[str, _Holder] | None]
 ) -> set[str]:
     """Return the keys in a delegator's home of calendars the account owns.
 
@@ -253,7 +341,7 @@ def _shared_back(
     if any(item.shared_in and item.resource for item in theirs.values()):
         shared = {
             item.resource
-            for item in owners().values()
+            for item in (owners() or {}).values()
             if item.resource and not item.shared_in
         }
     return {
@@ -303,7 +391,7 @@ def fetch_capabilities(
             components = _components(props.get(cdav.SupportedCalendarComponentSet.tag))
             capabilities[href] = Capability(
                 components=components or UNKNOWN.components,
-                writable=_writable(props.get(CurrentUserPrivilegeSet.tag)),
+                writable=is_writable(props.get(CurrentUserPrivilegeSet.tag)),
             )
     return capabilities
 
@@ -364,7 +452,21 @@ def _components(element: Any) -> frozenset[str]:
     )
 
 
-def _writable(element: Any) -> bool:
+def may_change(item: Any) -> bool:
+    """Return whether the account may change an object on the server.
+
+    SOGo can share a calendar for adding events without letting anyone change one.
+    """
+    response = item.get_properties(
+        [CurrentUserPrivilegeSet()], depth=0, parse_response_xml=False
+    )
+    return all(
+        is_writable(props.get(CurrentUserPrivilegeSet.tag))
+        for props in objects_and_props(response, item.url).values()
+    )
+
+
+def is_writable(element: Any) -> bool:
     """Return whether a privilege set allows writing, true when it names none."""
     privileges = _privileges(element)
     return bool(privileges & WRITE_PRIVILEGES) if privileges else True

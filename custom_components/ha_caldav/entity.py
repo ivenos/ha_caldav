@@ -215,19 +215,21 @@ class HaCaldavEntity(RemindingEntity):
 
     async def async_write(
         self,
-        job: Callable[[], object],
+        job: Callable[[], Any],
         action: str,
         forget: tuple[str, tuple[str, ...]] | None = None,
+        written: Callable[[Any], None] | None = None,
     ) -> None:
         """Run a write in the executor, one per collection at a time, then refresh.
 
         The job and the refresh behind it both run under the lock, so what a
         job reads off the coordinator is past every earlier write. Core merges
         an update into the item it holds, which a debounced refresh leaves stale.
+        Written gets what the job returned, before the refresh.
         """
         async with self.managed.write_lock:
             try:
-                await self.hass.async_add_executor_job(job)
+                result = await self.hass.async_add_executor_job(job)
             except Exception as err:
                 # An answer that never came may still have left the write behind.
                 if not isinstance(err, Refused) or err.key == "etag_conflict":
@@ -236,5 +238,7 @@ class HaCaldavEntity(RemindingEntity):
                 # caldav asserts on an unexpected response and raises TypeError
                 # on html; as_reported names only the type.
                 raise as_reported(err, action) from err
+            if written is not None:
+                written(result)
             self.coordinator.forget_etags(*(forget or ("etags", ())))
             await self.coordinator.async_refresh()

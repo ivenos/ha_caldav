@@ -9,8 +9,9 @@ Supported servers:
 - Baikal
 - Synology Calendar
 - Radicale
+- SOGo
 
-Of Nextcloud, the current and the previous major version are supported, of Baikal and Radicale the current release. iCloud and Synology Calendar are supported without tests against a real server.
+Of Nextcloud, the current and the previous major version are supported, of Baikal, Radicale and SOGo the current release. iCloud and Synology Calendar are supported without tests against a real server.
 
 Supported apps, meaning the data they write to the server:
 
@@ -43,5 +44,5 @@ The alternative is to handle every CalDAV server, whatever any app writes, and a
 ## Drawbacks
 
 - Data from another app can come out wrong without a warning until someone reports it.
-- SOGo, Xandikos and other servers aren't tested.
+- Xandikos and other servers aren't tested.
 - A rare case, such as changing a share on Baikal by another name of the account than the one it was made with, gets a refusal until the server is fixed.

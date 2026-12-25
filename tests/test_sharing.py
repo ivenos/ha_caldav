@@ -779,3 +779,33 @@ def test_a_nextcloud_group_with_a_space_is_listed_and_taken_back_by_its_name(
 
     assert share["user"] == "Family Members"
     assert read_shares(calendar) == []
+
+
+def test_the_owner_of_a_nextcloud_calendar_with_a_public_link_is_no_share() -> None:
+    # Nextcloud 35.0.4 lists the owner with read-write once a share link exists.
+    calendar = SharedCalendar("oc", owner="users/me")
+    calendar.sharees = {
+        "principal:principals/users/me": "read-write",
+        "principal:principals/users/ann": "read",
+    }
+
+    assert [share["user"] for share in read_shares(calendar)] == ["ann"]
+
+
+def test_the_owner_of_a_calendar_shared_on_sabre_is_no_share() -> None:
+    calendar = SharedCalendar("dav", owner="/dav.php/principals/me/")
+    calendar.sharees = {
+        "/dav.php/principals/me": "read-write",
+        "/dav.php/principals/ann": "read",
+    }
+
+    assert [share["user"] for share in read_shares(calendar)] == ["ann"]
+
+
+def test_nextcloud_shares_with_a_user_name_two_accounts_have_as_their_address() -> None:
+    calendar = SharedCalendar("oc", known=("bob@example.org", "carl"))
+    calendar.emails = {"Bob@example.org": "bob@example.org", "bob@example.org": "carl"}
+
+    share_calendar(calendar, "bob@example.org", write=False)
+
+    assert calendar.sharees == {"principal:principals/users/bob@example.org": "read"}

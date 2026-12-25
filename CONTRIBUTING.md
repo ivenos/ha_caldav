@@ -58,11 +58,11 @@ version=$(sed -n 's/^pytest-homeassistant==//p' requirements_test.txt)
 - The live tests run against a real CalDAV server in throwaway [Docker](https://www.docker.com/) containers, which are removed afterwards:
 
 ```bash
-tests/live-test.sh nextcloud             # also baikal, radicale
+tests/live-test.sh nextcloud             # also baikal, radicale, sogo
 tests/live-test.sh nextcloud 31 -- -v    # an image tag, then pytest arguments
 ```
 
-- CI runs the live tests against the current and previous [Nextcloud](https://nextcloud.com/) major, [Radicale](https://radicale.org/) and [Baikal](https://sabre.io/baikal/), on changes and weekly.
+- CI runs the live tests against the current and previous [Nextcloud](https://nextcloud.com/) major, [Radicale](https://radicale.org/), [Baikal](https://sabre.io/baikal/) and [SOGo](https://www.sogo.nu/) as [mailcow](https://mailcow.email/) ships it, on changes and weekly.
 - No hosted test accounts, [iCloud](https://www.icloud.com/calendar/) included.
 - The end-to-end tests in `tests/e2e/` run a real Home Assistant with a real Radicale or Nextcloud in throwaway Docker containers and use them through the same API as the Home Assistant frontend:
 
@@ -95,6 +95,7 @@ E2E_CODE=/path/to/custom_components .venv/bin/pytest -m e2e                     
 - Change only the docs that your change makes wrong or incomplete. Open a separate pull request to reword something or add other sections.
 - One line per paragraph or list item, no hard wraps.
 - Links to files in this repository and image paths are relative. Link a project or tool at its first mention on each page.
+- Features in the README lists what ha_caldav offers beyond Home Assistant's own CalDAV integration.
 - In the README, which [HACS](https://hacs.xyz/) shows, HTML links and images are absolute and the logo is a plain `<img>` without `<picture>`.
 
 ### Adding an option

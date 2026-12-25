@@ -1,7 +1,7 @@
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import Mock, patch
 
-from caldav.lib.error import DAVError
+from caldav.lib.error import DAVError, ReportError
 from caldav.lib.url import URL
 from conftest import RecordingClient, stored
 from homeassistant.config_entries import ConfigEntryState
@@ -225,9 +225,11 @@ async def test_update_event_only_forwards_the_named_fields(
     assert update.call_args.args[1] == "uid-1"
 
 
-@pytest.mark.parametrize(("given", "forwarded"), [("Agenda", "Agenda"), ("", None)])
+@pytest.mark.parametrize(
+    ("given", "forwarded"), [("Agenda", "Agenda"), ("", None), (None, None)]
+)
 async def test_update_event_forwards_a_description_and_clears_an_empty_one(
-    hass: HomeAssistant, given: str, forwarded: str | None
+    hass: HomeAssistant, given: str | None, forwarded: str | None
 ) -> None:
     await _setup(hass)
 
@@ -848,7 +850,8 @@ async def test_the_search_window_reaches_past_both_ends_for_times_without_a_zone
         return_response=True,
     )
 
-    assert calendar.search.call_args.kwargs["start"] == start - timedelta(hours=14)
+    asked = calendar.search.call_args.kwargs["start"]
+    assert asked == start - timedelta(days=35, hours=14)
     assert calendar.search.call_args.kwargs["end"] == start + timedelta(hours=38)
 
 
@@ -2332,6 +2335,32 @@ async def test_an_empty_text_from_an_automation_clears_the_field(
     assert data["url"] is None
 
 
+async def test_a_found_event_without_a_place_can_be_created_again(
+    hass: HomeAssistant,
+) -> None:
+    """search_events returns null for a description or a place an event lacks."""
+    calendar = _calendar("Personal")
+    _record_writes(calendar)
+    await _setup(hass, [calendar])
+
+    await hass.services.async_call(
+        DOMAIN,
+        "create_event",
+        {
+            "entity_id": "calendar.personal",
+            "summary": "Standup",
+            "start_date_time": "2026-07-06 09:00:00",
+            "end_date_time": "2026-07-06 10:00:00",
+            "description": None,
+            "location": None,
+        },
+        blocking=True,
+    )
+
+    [event] = ICalCalendar.from_ical(calendar.client.bodies[-1]).walk("VEVENT")
+    assert not {"DESCRIPTION", "LOCATION"} & set(event)
+
+
 EMPTY_EXTRAS = ["attendees", "categories", "organizer", "url", "attachments"]
 
 
@@ -2769,6 +2798,11 @@ async def test_the_open_invitations_are_the_events_nobody_answered_for_us(
         _invitation(
             INVITATION.replace("uid-1", "uid-2").replace("NEEDS-ACTION", "ACCEPTED")
         ),
+        _invitation(
+            INVITATION.replace("uid-1", "uid-5\r\nSTATUS:CANCELLED").replace(
+                "Standup", "Canceled"
+            )
+        ),
         _invitation(INVITATION.replace("uid-1", "uid-3").replace("boss@", "iven@")),
         _invitation(ICS.replace("uid-1", "uid-4")),
     ]
@@ -2841,6 +2875,148 @@ async def test_one_occurrence_asked_again_is_listed_beside_its_answered_series(
     [invitation] = result["calendar.personal"]["invitations"]
     assert invitation["summary"] == "Standup moved"
     assert invitation["recurrence_id"] is not None
+
+
+_BERLIN = "Europe/Berlin"
+
+
+def _whole_days(uid: str, day: int, *lines: str, ics: str = ICS) -> Mock:
+    dates = f"DTSTART;VALUE=DATE:202703{day:02}\r\nX-WAS:"
+    text = ics.replace("uid-1", uid).replace("DTSTART:", dates)
+    text = text.replace("DTEND:20260706T100000Z\r\n", "")
+    extra = "".join(f"{line}\r\n" for line in lines)
+    return stored(text.replace("SUMMARY:", f"{extra}SUMMARY:"))
+
+
+@pytest.mark.parametrize(
+    ("window", "found"),
+    [
+        ({"start": "2027-03-10 00:00:00"}, ["10", "11", "weekly", "ends 10"]),
+        ({"end": "2027-03-10 00:00:00"}, ["9", "weekly", "ends 9", "ends 10"]),
+        ({"end": "2027-03-10 00:30:00"}, ["9", "10", "weekly", "ends 9", "ends 10"]),
+    ],
+    ids=["start", "end", "end after midnight"],
+)
+async def test_a_search_open_on_one_side_counts_days_in_home_assistant(
+    hass: HomeAssistant, window: dict[str, str], found: list[str]
+) -> None:
+    """A server places a date in UTC."""
+    await hass.config.async_set_time_zone(_BERLIN)
+    calendar = _calendar("Personal")
+    await _setup(hass, [calendar])
+    calendar.search.return_value = [
+        *(_whole_days(str(day), day) for day in (9, 10, 11)),
+        _whole_days("weekly", 9, "RRULE:FREQ=WEEKLY"),
+        _whole_days("ends 9", 7, "RRULE:FREQ=DAILY;COUNT=3"),
+        _whole_days("ends 10", 7, "RRULE:FREQ=DAILY;UNTIL=20270310"),
+    ]
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        "search_events",
+        {"entity_id": "calendar.personal", **window},
+        blocking=True,
+        return_response=True,
+    )
+
+    events = response["calendar.personal"]["events"]
+    assert [event["uid"] for event in events] == found
+    assert all(event["recurrence_id"] is None for event in events)
+
+
+async def test_a_series_that_cannot_be_expanded_is_found_from_a_start_on(
+    hass: HomeAssistant,
+) -> None:
+    calendar = _calendar("Personal")
+    await _setup(hass, [calendar])
+    calendar.search.return_value = [
+        _whole_days("lunar", 9, "RRULE:RSCALE=CHINESE;FREQ=YEARLY")
+    ]
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        "search_events",
+        {"entity_id": "calendar.personal", "start": "2027-04-01 00:00:00"},
+        blocking=True,
+        return_response=True,
+    )
+
+    assert len(response["calendar.personal"]["events"]) == 1
+
+
+async def test_invitations_of_a_window_leave_out_the_days_around_it(
+    hass: HomeAssistant,
+) -> None:
+    await hass.config.async_set_time_zone(_BERLIN)
+    calendar = _calendar("Personal")
+    entry = await _setup(hass, [calendar])
+    entry.runtime_data.address_set = ["mailto:iven@example.com"]
+    weekly = _whole_days("weekly", 8, "RRULE:FREQ=WEEKLY", ics=INVITATION)
+    moved = "".join(
+        f"BEGIN:VEVENT\r\nUID:weekly\r\nDTSTAMP:20260101T000000Z\r\n"
+        f"RECURRENCE-ID;VALUE=DATE:202703{day}\r\nDTSTART;VALUE=DATE:202703{to}\r\n"
+        "SUMMARY:Moved\r\nORGANIZER:mailto:boss@example.com\r\n"
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:iven@example.com\r\nEND:VEVENT\r\n"
+        for day, to in ((15, 16), (22, 23))
+    )
+    calendar.search.return_value = [
+        *(_whole_days(str(day), day, ics=INVITATION) for day in (9, 10, 17)),
+        stored(weekly.data.replace("END:VCALENDAR", f"{moved}END:VCALENDAR")),
+        _whole_days("over", 2, "RRULE:FREQ=WEEKLY;COUNT=2", ics=INVITATION),
+    ]
+
+    result = await hass.services.async_call(
+        DOMAIN,
+        "get_invitations",
+        {
+            "entity_id": "calendar.personal",
+            "start": "2027-03-10 00:00:00",
+            "end": "2027-03-17 00:00:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+
+    invitations = result["calendar.personal"]["invitations"]
+    assert [(each["uid"], each["start"]) for each in invitations] == [
+        ("10", "2027-03-10"),
+        ("weekly", "2027-03-08"),
+        ("weekly", "2027-03-16"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("action", "answer"),
+    [("search_events", "events"), ("get_invitations", "invitations")],
+)
+async def test_a_very_long_daily_series_on_baikal_fails_no_search(
+    hass: HomeAssistant, action: str, answer: str
+) -> None:
+    calendar = _calendar("Personal")
+    entry = await _setup(hass, [calendar])
+    entry.runtime_data.address_set = ["mailto:iven@example.com"]
+    held = [_whole_days(str(day), day, ics=INVITATION) for day in (9, 10, 11)]
+
+    def search(**kwargs):
+        if "start" in kwargs or "end" in kwargs:
+            raise ReportError("MaxInstancesExceededException")
+        return held
+
+    calendar.search.side_effect = search
+
+    result = await hass.services.async_call(
+        DOMAIN,
+        action,
+        {
+            "entity_id": "calendar.personal",
+            "start": "2027-03-10 00:00:00",
+            "end": "2027-03-11 00:00:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+
+    assert [each["uid"] for each in result["calendar.personal"][answer]] == ["10"]
 
 
 async def test_invitations_need_a_scheduling_server(hass: HomeAssistant) -> None:

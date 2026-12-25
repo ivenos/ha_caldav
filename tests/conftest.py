@@ -52,7 +52,7 @@ class RecordingClient:
         if method == "MOVE":
             target = headers["Destination"]
             self.moves.append((url, target))
-            taken = target in self.stored and headers["Overwrite"] == "F"
+            taken = target in self.stored and headers.get("Overwrite") == "F"
             if taken or (held and headers.get("If-Match", held[1]) != held[1]):
                 return _answer(412, "Precondition Failed")
             if self.move_status < 300 and held is not None:

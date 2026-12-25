@@ -1,5 +1,5 @@
 import asyncio
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import timedelta
@@ -199,6 +199,7 @@ def _server(
     gzip: bool = False,
     chunked: bool = True,
     headers: Mapping[str, str] | None = None,
+    status: int = 207,
 ) -> Iterator[tuple[str, threading.Event]]:
     """Answer one request piece by piece; the event is set once the client hangs up."""
     compressor = zlib.compressobj(wbits=31)
@@ -207,10 +208,13 @@ def _server(
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def do_REPORT(self) -> None:
+            self.do_PROPFIND()
+
         def do_PROPFIND(self) -> None:
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             self.close_connection = True
-            self.send_response(207)
+            self.send_response(status)
             fields = (
                 {"Transfer-Encoding": "chunked"}
                 if chunked
@@ -299,6 +303,45 @@ def test_a_small_answer_that_ends_after_the_timeout_is_kept(
         response = HostLockedSession().request("PROPFIND", url, data="<x/>", timeout=1)
 
     assert response.content == b"<a><b/></a>"
+
+
+@pytest.mark.parametrize("method", ["PROPFIND", "REPORT"])
+def test_a_web_page_in_place_of_the_server_is_an_error(
+    socket_enabled: None, method: str
+) -> None:
+    page = {"Content-Type": "text/html; charset=utf-8"}
+
+    with (
+        _server([b"<html/>"], pause=0, headers=page, status=200) as (url, _),
+        pytest.raises(requests.RequestException, match="web page"),
+    ):
+        HostLockedSession().request(method, url, data="<x/>")
+
+
+def test_a_refused_login_with_a_web_page_stays_a_refused_login(
+    socket_enabled: None,
+) -> None:
+    page = {"Content-Type": "text/html"}
+
+    with _server([b"<html/>"], pause=0, headers=page, status=401) as (url, _):
+        response = HostLockedSession().request("PROPFIND", url, data="<x/>")
+
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("body", "kind"),
+    [(b"<multistatus/>", "text/html"), (b"BEGIN:VCALENDAR", "text/calendar")],
+)
+def test_an_answer_with_status_200_that_is_no_page_is_kept(
+    socket_enabled: None, body: bytes, kind: str
+) -> None:
+    fields = {"Content-Type": kind}
+
+    with _server([body], pause=0, headers=fields, status=200) as (url, _):
+        response = HostLockedSession().request("PROPFIND", url, data="<x/>")
+
+    assert response.content == body
 
 
 def test_an_answer_without_a_timeout_is_read_as_requests_reads_it(
@@ -676,6 +719,20 @@ def test_a_write_redirected_on_the_same_host_goes_on_as_it_was_sent(
     )
 
 
+@pytest.mark.parametrize("location", ["https://xn--mller-kva.example/dav/", "/dav/"])
+def test_a_domain_with_an_umlaut_is_the_same_host_in_punycode(location: str) -> None:
+    session = HostLockedSession()
+    home = "https://xn--mller-kva.example/dav/"
+    moved = _answer(301, "https://xn--mller-kva.example/dav", location=location)
+    answer = _answer(207, home)
+
+    with patch.object(requests.Session, "request", side_effect=[moved, answer]):
+        response = session.request("PROPFIND", "https://müller.example/dav")
+
+    assert response is answer
+    assert session.moved_to == home
+
+
 def test_a_write_follows_every_hop_of_a_redirect_chain() -> None:
     session = HostLockedSession()
     hops = [
@@ -920,6 +977,39 @@ def test_a_digest_password_handed_over_as_bytes_is_signed_as_text() -> None:
         HostLockedSession().request("PROPFIND", "https://x/", auth=auth, data="<x/>")
 
     assert auth.password == "pässwort"
+
+
+@pytest.mark.parametrize("scheme", ["basic", "digest"])
+@pytest.mark.parametrize("name", ["iven", "jürgen", "Łukasz"])
+def test_a_login_reaches_the_server_in_utf_8(name: str, scheme: str) -> None:
+    sent: list[bytes] = []
+
+    def send(self, request, **kwargs):
+        reply = requests.Response()
+        reply.status_code, reply.request, reply.url = 207, request, request.url
+        reply.connection, reply.raw = session.get_adapter(request.url), Mock()
+        reply._content = b""
+        login = request.headers.get("Authorization")
+        if login is None:
+            reply.status_code = 401
+            reply.headers["WWW-Authenticate"] = 'Digest realm="Baikal",nonce="n"'
+        else:
+            sent.append(login if isinstance(login, bytes) else login.encode("latin-1"))
+        return reply
+
+    session = HostLockedSession()
+    kind = {
+        "basic": requests.auth.HTTPBasicAuth,
+        "digest": requests.auth.HTTPDigestAuth,
+    }
+    with patch.object(requests.adapters.HTTPAdapter, "send", send):
+        session.request("PROPFIND", "https://x/", auth=kind[scheme](name, "p"))
+
+    (login,) = sent
+    if scheme == "digest":
+        assert f'username="{name}"'.encode() in login
+    else:
+        assert b64decode(login.removeprefix(b"Basic ")) == f"{name}:p".encode()
 
 
 async def test_one_round_of_polls_after_a_password_change_logs_in_once(

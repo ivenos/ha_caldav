@@ -11,7 +11,7 @@
           "verify_ssl": "Verify the SSL certificate"
         },
         "data_description": {
-          "url": "The address of your CalDAV server. On most servers the bare host name is enough.",
+          "url": "The address of your CalDAV server. On most servers the bare host name is enough. A server without TLS needs http:// in front of it.",
           "verify_ssl": "With this off, anyone who can intercept the connection can pose as the server and read the password."
         },
         "sections": {
@@ -40,7 +40,7 @@
           "verify_ssl": "Verify the SSL certificate"
         },
         "data_description": {
-          "url": "The address of your CalDAV server. On most servers the bare host name is enough.",
+          "url": "The address of your CalDAV server. On most servers the bare host name is enough. A server without TLS needs http:// in front of it.",
           "password": "Leave empty to keep the current one.",
           "verify_ssl": "With this off, anyone who can intercept the connection can pose as the server and read the password."
         },
@@ -179,6 +179,9 @@
     "attendees_copied": {
       "message": "The event has attendees, so it can only be moved to another calendar of this account, not copied."
     },
+    "attendees_not_moved": {
+      "message": "The server refused to move the event, and moving it any other way would cancel it for its attendees."
+    },
     "bad_recurrence_id": {
       "message": "{value} is not a date or a date and time."
     },
@@ -201,13 +204,16 @@
       "message": "The end has to be after the start."
     },
     "etag_conflict": {
-      "message": "This item changed on the server since Home Assistant last read it. Reload the calendar and make the edit again."
+      "message": "This item changed on the server since Home Assistant last read it. Reload the page and make the edit again. Saving without reloading overwrites that change."
     },
     "invalid_auth": {
       "message": "Invalid authentication"
     },
     "invalid_rrule": {
       "message": "The recurrence rule is not valid: {reason}"
+    },
+    "not_an_address": {
+      "message": "{value} is not an email address."
     },
     "last_selected_calendar": {
       "message": "{name} is the only calendar included for this account. Include another one in the options first."
@@ -247,6 +253,9 @@
     },
     "no_free_busy": {
       "message": "This server does not do CalDAV scheduling, so it cannot tell when other people are busy."
+    },
+    "series_too_long": {
+      "message": "The server cannot do this because a series on the calendar has too many dates."
     },
     "no_busy_query": {
       "message": "This server cannot tell when this calendar is busy."
@@ -317,6 +326,12 @@
     "server_error": {
       "message": "The call to the CalDAV server failed ({action}). The log has the details."
     },
+    "forbidden": {
+      "message": "The CalDAV server does not allow this ({action})."
+    },
+    "import_incomplete": {
+      "message": "The server stopped answering during the import, and {count} of the entries already written are still on the calendar. Delete them, then import again."
+    },
     "uid_clash": {
       "message": "Already on this calendar: {uids}"
     },
@@ -352,6 +367,12 @@
     },
     "no_journals": {
       "message": "{name} does not hold journal entries."
+    },
+    "series_answer_not_passed_on": {
+      "message": "SOGo no longer passes an answer to the whole series on to the organizer, because at least one of its dates has an answer of its own. Answer the dates one by one, or the series in SOGo itself."
+    },
+    "journals_not_offered": {
+      "message": "This server has no calendars for journal entries, so {name} was not created."
     },
     "no_events": {
       "message": "{name} does not hold events."
@@ -612,7 +633,7 @@
     },
     "update_event": {
       "name": "Update event",
-      "description": "Changes any subset of an event's properties, the ones the standard calendar action cannot reach included.",
+      "description": "Changes any subset of an event's properties, the ones the standard calendar action cannot reach included. A field given empty is cleared.",
       "fields": {
         "uid": {
           "name": "UID",
@@ -620,7 +641,7 @@
         },
         "recurrence_id": {
           "name": "Recurrence ID",
-          "description": "The occurrence to change, for a recurring series."
+          "description": "The occurrence to change, for a recurring series. search_events with a start and end returns it as recurrence_id."
         },
         "recurrence_range": {
           "name": "Recurrence range",
@@ -720,7 +741,7 @@
         },
         "recurrence_id": {
           "name": "Recurrence ID",
-          "description": "The occurrence to delete, for a recurring series."
+          "description": "The occurrence to delete, for a recurring series. search_events with a start and end returns it as recurrence_id."
         },
         "recurrence_range": {
           "name": "Recurrence range",
@@ -1122,7 +1143,7 @@
         },
         "access": {
           "name": "Access",
-          "description": "Whether the account may only read or also write."
+          "description": "Whether the account may only read or also write. Read only if left out, even if it could write before."
         }
       }
     },
@@ -1150,7 +1171,7 @@
         },
         "recurrence_id": {
           "name": "Recurrence ID",
-          "description": "Answer only this occurrence of a recurring series."
+          "description": "Answer only this occurrence of a recurring series. search_events with a start and end returns it as recurrence_id."
         },
         "response": {
           "name": "Response",

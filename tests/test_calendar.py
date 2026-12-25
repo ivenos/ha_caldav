@@ -866,7 +866,9 @@ async def test_the_days_option_sets_the_search_window(hass: HomeAssistant) -> No
         call for call in calendar.search.call_args_list if call.kwargs.get("event")
     )
     window = read.kwargs["end"] - read.kwargs["start"]
-    assert window == timedelta(days=60, hours=28)
+    # A week back for reminders that come due after their event, and five for the
+    # last date of a series moved past its end.
+    assert window == timedelta(days=102, hours=28)
 
 
 def _utc_server(body: str) -> Mock:
@@ -1751,6 +1753,63 @@ async def test_a_dead_half_beside_one_still_serving_is_not_a_failed_poll(
     assert hass.states.get("todo.personal").state == STATE_UNAVAILABLE
 
 
+@pytest.mark.parametrize("broken", ["events", "todos"])
+async def test_a_half_that_goes_unavailable_alone_is_logged_once(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture, broken: str
+) -> None:
+    calendar = _calendar("Personal")
+    calendar.objects_by_sync_token.side_effect = lambda token=None: Mock(
+        sync_token=object()
+    )
+    await _setup(hass, [calendar])
+    coordinator = _entity(hass, "calendar.personal").coordinator
+
+    def search(**kwargs):
+        if ("todos" if kwargs.get("todo") else "events") == broken:
+            raise Timeout("secret detail")
+        return []
+
+    def logged() -> list[str]:
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelname == "WARNING" and record.name.endswith("coordinator")
+        ]
+
+    calendar.search.side_effect = search
+    for _ in range(_MAX_KEPT_POLLS):
+        await coordinator.async_refresh()
+    assert logged() == []
+    for _ in range(3):
+        await coordinator.async_refresh()
+    assert logged() == [f"Could not read the {broken} of Personal: Timeout"]
+
+    calendar.search.side_effect = None
+    await coordinator.async_refresh()
+    calendar.search.side_effect = search
+    for _ in range(_MAX_KEPT_POLLS + 1):
+        await coordinator.async_refresh()
+    assert len(logged()) == 2
+
+
+async def test_a_server_that_is_down_is_not_logged_for_each_half(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    calendar = _calendar("Personal")
+    calendar.objects_by_sync_token.side_effect = lambda token=None: Mock(
+        sync_token=object()
+    )
+    await _setup(hass, [calendar])
+    coordinator = _entity(hass, "calendar.personal").coordinator
+
+    calendar.search.side_effect = Timeout("down")
+    for _ in range(_MAX_KEPT_POLLS + 3):
+        await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is False
+    assert "Could not read the" not in caplog.text
+
+
 async def test_a_401_beside_a_half_that_read_cleanly_is_not_a_reauth(
     hass: HomeAssistant,
 ) -> None:
@@ -2041,3 +2100,84 @@ async def test_only_an_edit_from_the_dialog_is_read_as_the_rule_editor_wrote_it(
         True,
         False,
     ]
+
+
+def _days(first: str, *lines: str) -> object:
+    extra = "".join(f"{line}\n" for line in lines)
+    return stored(
+        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//test//test//EN\nBEGIN:VEVENT\n"
+        "UID:days\nDTSTAMP:20260101T000000Z\n"
+        f"DTSTART;VALUE=DATE:{first}\n{extra}SUMMARY:Trash\n"
+        "END:VEVENT\nEND:VCALENDAR\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "lines", "window", "found"),
+    [
+        ("20270303", [], (None, 10), True),
+        ("20270303", ["EXDATE;VALUE=DATE:20270303"], (None, 10), False),
+        ("20270303", ["EXDATE;VALUE=DATE:20270303"], (None, 11), True),
+        ("20270324", [], (10, 20), False),
+        ("20270303", [], (4, 10), False),
+        ("20270303", [], (4, 11), True),
+    ],
+)
+async def test_a_weekly_series_is_found_by_the_dates_it_has(
+    hass: HomeAssistant,
+    first: str,
+    lines: list[str],
+    window: tuple[int | None, int],
+    found: bool,
+) -> None:
+    from custom_components.ha_caldav.coordinator import occurs_within
+
+    zone = ZoneInfo("Pacific/Auckland")
+    await hass.config.async_set_time_zone(zone.key)
+    start, end = (
+        None if day is None else datetime(2027, 3, day, tzinfo=zone) for day in window
+    )
+
+    assert occurs_within(_days(first, "RRULE:FREQ=WEEKLY", *lines), start, end) is found
+
+
+async def test_a_series_that_ends_in_the_night_before_a_window_is_no_part_of_it(
+    hass: HomeAssistant,
+) -> None:
+    from custom_components.ha_caldav.coordinator import occurs_within
+
+    zone = ZoneInfo("America/Los_Angeles")
+    await hass.config.async_set_time_zone(zone.key)
+    item = _days("20270301", "RRULE:FREQ=DAILY;COUNT=2")
+    evening = datetime(2027, 3, 2, 23, tzinfo=zone)
+
+    assert occurs_within(item, evening, None)
+    assert occurs_within(item, evening.astimezone(UTC), None)
+    assert not occurs_within(item, datetime(2027, 3, 3, tzinfo=zone), None)
+
+
+def test_an_event_without_a_length_is_found_from_its_own_moment_on() -> None:
+    from custom_components.ha_caldav.coordinator import within
+
+    moment = datetime(2027, 3, 2, 9, tzinfo=UTC)
+    vevent = vobject.readOne(
+        "BEGIN:VEVENT\r\nDTSTART:20270302T090000Z\r\nDTEND:20270302T090000Z\r\n"
+        "END:VEVENT\r\n"
+    )
+
+    assert within(vevent, moment, None)
+    assert not within(vevent, moment + timedelta(seconds=1), None)
+
+
+def test_only_the_refusal_of_a_long_series_reads_the_whole_calendar() -> None:
+    from caldav.lib.error import ReportError
+
+    from custom_components.ha_caldav.coordinator import search_events
+
+    calendar = Mock()
+    calendar.search.side_effect = ReportError("500 Internal Server Error")
+
+    with pytest.raises(ReportError):
+        search_events(calendar, datetime(2027, 3, 2, tzinfo=UTC), None)
+
+    assert calendar.search.call_count == 1

@@ -66,16 +66,16 @@ These options are in the settings of the integration:
 
 ## Compatibility
 
-| | [Nextcloud](https://nextcloud.com/) | [Baikal](https://sabre.io/baikal/) | [Radicale](https://radicale.org/) | [iCloud](https://www.icloud.com/calendar/) | [Synology Calendar](https://www.synology.com/en-global/dsm/feature/calendar) |
-|---|:-:|:-:|:-:|:-:|:-:|
-| Events, calendar names and colors | ✅ | ✅ | ✅ | 🟡 | 🟡 |
-| To-dos | ✅ | ✅ | ✅ | ❌ | 🟡 |
-| Journal entries | ✅ | ✅ | ✅ | ❌ | 🟡 |
-| Invitations | ✅ | ✅ | ❌ | 🟡 | 🟡 |
-| Busy times of a calendar | ✅ | ✅ | ✅ | ❌ | 🟡 |
-| Free/busy of other people | ✅ | 🟡 | ❌ | 🟡 | 🟡 |
-| Sharing a calendar | ✅ | ✅ | ❌ | ❌ | 🟡 |
-| Delegated calendars | ✅ | ✅ | ❌ | ❌ | 🟡 |
+| | [Nextcloud](https://nextcloud.com/) | [Baikal](https://sabre.io/baikal/) | [Radicale](https://radicale.org/) | [SOGo](https://www.sogo.nu/) | [iCloud](https://www.icloud.com/calendar/) | [Synology Calendar](https://www.synology.com/en-global/dsm/feature/calendar) |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| Events, calendar names and colors | ✅ | ✅ | ✅ | ✅ | 🟡 | 🟡 |
+| To-dos | ✅ | ✅ | ✅ | ✅ | ❌ | 🟡 |
+| Journal entries | ✅ | ✅ | ✅ | ❌ | ❌ | 🟡 |
+| Invitations | ✅ | ✅ | ❌ | ✅ | 🟡 | 🟡 |
+| Busy times of a calendar | ✅ | ✅ | ✅ | ❌ | ❌ | 🟡 |
+| Free/busy of other people | ✅ | ✅ | ❌ | ❌ | 🟡 | 🟡 |
+| Sharing a calendar | ✅ | ✅ | ❌ | ❌ | ❌ | 🟡 |
+| Delegated calendars | ✅ | ✅ | ❌ | ✅ | ❌ | 🟡 |
 
 ✅ is tested, 🟡 is expected to work but not tested, ❌ is not available. Signing in with OAuth and publishing a calendar under a public link are not supported.
 

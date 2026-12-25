@@ -125,8 +125,6 @@ from .const import (
     TODO_STATUSES,
 )
 from .coordinator import (
-    FLOATING_MARGIN,
-    UNFILTERED,
     UNMAPPABLE,
     HaCaldavConfigEntry,
     ManagedCalendar,
@@ -135,12 +133,15 @@ from .coordinator import (
     list_order,
     master_of,
     occurrences,
+    occurs_within,
     reminder_unique_id,
+    search_events,
     shown_occurrence,
     sort_order,
     to_event,
     to_todo,
     todo_unique_id,
+    widened,
     within,
 )
 from .errors import as_reported
@@ -331,8 +332,8 @@ CREATE_EVENT_SCHEMA = vol.All(
         {
             vol.Required("summary"): cv.string,
             **SPAN_FIELDS,
-            vol.Optional("description"): cv.string,
-            vol.Optional("location"): cv.string,
+            vol.Optional("description"): _blank_as_none(cv.string),
+            vol.Optional("location"): _blank_as_none(cv.string),
             vol.Optional("rrule"): cv.string,
             **_BLANK_EXTRAS,
         }
@@ -353,8 +354,8 @@ UPDATE_EVENT_SCHEMA = vol.All(
             ),
             vol.Optional("summary"): cv.string,
             **SPAN_FIELDS,
-            vol.Optional("description"): cv.string,
-            vol.Optional("location"): cv.string,
+            vol.Optional("description"): _blank_as_none(cv.string),
+            vol.Optional("location"): _blank_as_none(cv.string),
             vol.Optional("rrule"): cv.string,
             **_BLANK_EXTRAS,
         }
@@ -717,23 +718,22 @@ def _found_events(
     with its master.
     """
     window = len(span) == 2
-    query = dict(span)
-    if window:
-        query["start"] = span["start"] - FLOATING_MARGIN
-        query["end"] = span["end"] + FLOATING_MARGIN
+    start, end = span.get("start"), span.get("end")
+    query = widened(start, end)
     events = []
     # caldav asks servers for text with upper and lower case kept apart.
-    for item in calendar.search(event=True, **query, **UNFILTERED):
+    for item in search_events(calendar, start, end):
         if not _may_carry(item, text):
             continue
         if window:
             vevents = [
                 vevent
                 for vevent in occurrences(item, query["start"], query["end"])
-                if within(vevent, span["start"], span["end"])
-                and _carries(vevent, field, text)
+                if within(vevent, start, end) and _carries(vevent, field, text)
             ]
-        elif any(_carries(held, field, text) for held in components_of(item, "vevent")):
+        elif any(
+            _carries(held, field, text) for held in components_of(item, "vevent")
+        ) and (not span or occurs_within(item, start, end)):
             vevents = [master_of(item)]
         else:
             continue
@@ -796,15 +796,18 @@ def _found_invitations(
     A series answers with its master, and with each exception that waits for
     an answer of its own.
     """
-    window = {"start": start} if end is None else {"start": start, "end": end}
     invitations = []
-    for item in calendar.search(event=True, **window, **UNFILTERED):
+    for item in search_events(calendar, start, end):
         for vevent in components_of(item, "vevent"):
             if not awaits_reply(vevent, addresses):
                 continue
             if (event := to_event(vevent)) is None:
                 continue
-            if event.recurrence_id and event.end_datetime_local <= start:
+            if not (
+                within(vevent, start, end)
+                if event.recurrence_id
+                else occurs_within(item, start, end)
+            ):
                 continue
             invitations.append(_event_entry(vevent, event))
     return invitations
@@ -947,9 +950,6 @@ def _check_span(start: Any, end: Any) -> None:
         )
 
 
-_CLEARABLE = ("description", "location")
-
-
 def _check_paths(hass: HomeAssistant, fields: Mapping[str, Any]) -> None:
     """Refuse to attach a file from outside the folders Home Assistant may read."""
     for attachment in fields.get(ATTR_ATTACHMENTS) or []:
@@ -976,9 +976,6 @@ def _event_fields(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, Any
         name = str(key)
         if name in data:
             fields[name] = data[name]
-    for name in _CLEARABLE:
-        if fields.get(name) == "":
-            fields[name] = None
     return fields
 
 

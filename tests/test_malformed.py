@@ -1355,7 +1355,7 @@ def test_writing_extras_from_hostile_text_keeps_one_component(text: str) -> None
             "url": text,
             "status": text,
             "categories": [text, ""],
-            "organizer": text,
+            "organizer": f"{text}@b",
             "attendees": [{"email": "a@b", "name": text}],
         },
     )

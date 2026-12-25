@@ -43,6 +43,7 @@ from .extras import (
     rule_from,
     rule_parts,
     shifted,
+    start_of,
     to_utc,
 )
 
@@ -153,6 +154,16 @@ def names_slot(recurrence_id: Any, anchor: Any) -> bool:
         return False
 
 
+def counted_in(value: Any) -> Any:
+    """Return a date of a series in the zone its rule counts in.
+
+    Nextcloud Tasks writes a local time in UTC and repeats it by local time.
+    """
+    if isinstance(value, datetime) and str(value.tzinfo) == "UTC":
+        return dt_util.as_local(value)
+    return value
+
+
 def closed(vtodo: Any) -> bool:
     """Return whether an icalendar VTODO is completed or canceled."""
     return str(vtodo.get("STATUS", "")).upper() in SETTLED
@@ -211,12 +222,14 @@ def apply_fields(
     own_address: str | None = None,
     folded: bool = False,
     exceptions: Collection[Any] = (),
-) -> None:
+) -> list[Any]:
     """Write the named fields onto an icalendar VTODO.
 
     Only keys present in ``data`` are touched; an explicit None clears one.
-    Exceptions of a series move with it.
+    Exceptions of a series move with it. Returns those done on the date it was
+    given, which the caller has to remove.
     """
+    replaced: list[Any] = []
     span, old = _span(vtodo), _anchor(vtodo, exceptions)
     for key in ("summary", "description", "location"):
         if key in data:
@@ -232,12 +245,13 @@ def apply_fields(
         _set_moment(vtodo, "DUE", data["due"])
         if "start" not in data:
             _start_like_due(vtodo, span[1])
+            _start_with_due(vtodo, span)
     if _span(vtodo) != span:
         _check_span(vtodo)
         if None not in span and "DUE" in vtodo and _span(vtodo)[0] == span[0]:
             counted = _KEYS.index(counts_from(vtodo, exceptions))
             if old != span[counted]:
-                old = _span(vtodo)[counted]
+                old = counted_in(_span(vtodo)[counted])
         if "RRULE" in vtodo and "rrule" not in data:
             _check_due_days(vtodo, span, old, exceptions)
             _keep_zone(vtodo, span[0])
@@ -245,7 +259,7 @@ def apply_fields(
             if ("DTSTART" in vtodo) == (span[0] is not None):
                 own = move
             else:
-                own = _mover(span[1], _span(vtodo)[1])
+                own = _mover(counted_in(span[1]), _span(vtodo)[1])
             for exception in exceptions:
                 _shift_exception(exception, move, own)
         if (
@@ -257,13 +271,21 @@ def apply_fields(
             replace(vtodo, "rrule", framed_rule(vtodo["RRULE"], anchor))
         if (anchor := _anchor(vtodo, exceptions)) is not None:
             _retype_dates(vtodo, old, anchor)
+            _include(vtodo, anchor)
             if "RECURRENCE-ID" not in vtodo:
                 for exception in exceptions:
                     _retype_exception(exception, vtodo, old, anchor)
+                replaced = [
+                    exception
+                    for exception in exceptions
+                    if closed(exception)
+                    and names_slot(exception["RECURRENCE-ID"].dt, anchor)
+                ]
     if "rrule" in data:
         _set_rule(vtodo, data["rrule"])
     if _span(vtodo) != span:
         check_movable(vtodo)
+        _move_reminders(vtodo, span)
     undated = _span(vtodo) == (None, None)
     if undated and span != (None, None) and "RRULE" in vtodo:
         raise Refused("rrule_needs_date")
@@ -280,6 +302,7 @@ def apply_fields(
         extras[ATTR_ALARMS] = _anchored(vtodo, extras[ATTR_ALARMS])
     if extras:
         apply_extras(vtodo, extras, own_address)
+    return replaced
 
 
 def check_movable(vtodo: Any) -> None:
@@ -292,12 +315,16 @@ def check_movable(vtodo: Any) -> None:
 
 def _move_dates(
     vtodo: Any, old: Any, exceptions: Collection[Any] = ()
-) -> Callable[[Any], Any] | None:
+) -> partial[Any] | None:
     """Move the EXDATE values and UNTIL of a series along with its start.
 
+    A rule that names its days stays on them, so only the time of day moves.
     Returns how a date of the series moves, None if it stays.
     """
-    move = _mover(old, _anchor(vtodo, exceptions))
+    new = _anchor(vtodo, exceptions)
+    if any(vtodo["RRULE"].get(part) for part in ("BYDAY", "BYMONTHDAY", "BYYEARDAY")):
+        new = _on_day_of(old, new)
+    move = _mover(old, new)
     if move is None:
         return None
     values = date_values(vtodo, "EXDATE")
@@ -308,11 +335,38 @@ def _move_dates(
     recur = vtodo["RRULE"]
     if until := recur.get("UNTIL"):
         with suppress(OverflowError):
-            recur["UNTIL"] = [move(until[0])]
+            recur["UNTIL"] = [_until_moved(until[0], move)]
     return move
 
 
-def _mover(old: Any, new: Any) -> Callable[[Any], Any] | None:
+def _until_moved(until: Any, move: partial[Any]) -> Any:
+    """Move the end of a series, by whole days if it is the end of a day."""
+    end = time(23, 59, 59)
+    if isinstance(until, datetime) and (
+        _framed(until, move.keywords["zone"]).time() == end
+    ):
+        return move(until, delta=move.keywords["days"])
+    return move(until)
+
+
+def _include(vtodo: Any, day: Any) -> None:
+    """Take a date given for an item out of the deleted dates of its series."""
+    values = date_values(vtodo, "EXDATE")
+    kept = [value for value in values if to_utc(start_of(value)) != to_utc(day)]
+    if len(kept) != len(values):
+        vtodo.pop("EXDATE")
+        for value in kept:
+            vtodo.add("EXDATE", vDDDTypes(value))
+
+
+def _on_day_of(old: Any, new: Any) -> Any:
+    """Return the time of day of a new start on the day of the old one."""
+    if not isinstance(new, datetime) or not isinstance(old, datetime):
+        return old
+    return datetime.combine(old, _framed(new, old.tzinfo).time(), old.tzinfo)
+
+
+def _mover(old: Any, new: Any) -> partial[Any] | None:
     """Return how a date of a series follows its start from old to new.
 
     By the wall clock of the old start, so the shift holds across DST. None if
@@ -421,7 +475,46 @@ def _start_like_due(vtodo: Any, old_due: Any) -> None:
     if timed:
         replace(vtodo, "dtstart", datetime.combine(start, time.min, due.tzinfo))
     else:
-        replace(vtodo, "dtstart", start.date())
+        replace(vtodo, "dtstart", counted_in(start).date())
+
+
+def _start_with_due(vtodo: Any, span: tuple[Any, ...]) -> None:
+    """Move a start that is the due date itself, or would come after the new one.
+
+    Core's to-do dialog shows only the due date. Apple Reminders stores one
+    moment as both, and Nextcloud Tasks keeps the distance the same way.
+    """
+    start, old = span
+    if start is None or "DTSTART" not in vtodo or "DUE" not in vtodo:
+        return
+    due = vtodo["DUE"].dt
+    if old is not None and to_utc(start) == to_utc(old):
+        _set_moment(vtodo, "DTSTART", due)
+    elif to_utc(due) < to_utc(vtodo["DTSTART"].dt):
+        move = _mover(counted_in(old), due)
+        _set_moment(vtodo, "DTSTART", move(vtodo["DTSTART"].dt) if move else due)
+
+
+def _move_reminders(vtodo: Any, span: tuple[Any, ...]) -> None:
+    """Move a reminder set to the time of the due date or start along with it.
+
+    Apple Reminders stores its reminder as a fixed time.
+    """
+    for alarm in vtodo.walk("VALARM"):
+        trigger = alarm.get("TRIGGER")
+        at = getattr(trigger, "dt", None)
+        if not isinstance(at, datetime):
+            continue
+        for key, old in (("DUE", span[1]), ("DTSTART", span[0])):
+            wall = dt_util.as_local(at)
+            whole = not isinstance(old, datetime)
+            if wall.date() == old if whole else to_utc(old) == to_utc(at):
+                if key in vtodo:
+                    new = vtodo[key].dt
+                    if whole or not isinstance(new, datetime):
+                        new = wall.replace(year=new.year, month=new.month, day=new.day)
+                    trigger.dt = to_utc(new).astimezone(at.tzinfo)
+                break
 
 
 _KEYS = ("DTSTART", "DUE")
@@ -581,7 +674,7 @@ def counts_from(vtodo: Any, exceptions: Collection[Any] = ()) -> str:
 
 
 def _on_rule(vtodo: Any, key: str) -> bool:
-    moment = vtodo[key].dt
+    moment = counted_in(vtodo[key].dt)
     slot = as_datetime(moment)
     try:
         rule = rule_from(vtodo["RRULE"], moment).replace(count=None, until=slot)
@@ -592,7 +685,7 @@ def _on_rule(vtodo: Any, key: str) -> bool:
 
 def _anchor(vtodo: Any, exceptions: Collection[Any] = ()) -> date | None:
     key = counts_from(vtodo, exceptions)
-    return vtodo[key].dt if key in vtodo else None
+    return counted_in(vtodo[key].dt) if key in vtodo else None
 
 
 def _set_rule(vtodo: Any, rrule: str | None) -> None:
@@ -612,9 +705,7 @@ def _set_rule(vtodo: Any, rrule: str | None) -> None:
     old = vtodo.get("RRULE")
     replace(vtodo, "rrule", recur)
     if old is None or rule_parts(old) != rule_parts(recur):
-        move_onto_rule(
-            vtodo, recur, _KEYS if counts_from(vtodo) == "DTSTART" else _KEYS[::-1]
-        )
+        move_onto_rule(vtodo, recur, _anchor(vtodo), _KEYS)
 
 
 def _anchored(vtodo: Any, alarms: list[Any]) -> list[Any]:

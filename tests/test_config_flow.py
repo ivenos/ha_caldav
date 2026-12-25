@@ -5,7 +5,7 @@ import ssl
 from unittest.mock import Mock, patch
 
 from caldav.davclient import requests
-from caldav.lib.error import AuthorizationError
+from caldav.lib.error import AuthorizationError, NotFoundError
 from homeassistant.config_entries import (
     SOURCE_RECONFIGURE,
     SOURCE_USER,
@@ -27,7 +27,11 @@ import urllib3
 
 from custom_components.ha_caldav.capability import Capability, Delegation
 from custom_components.ha_caldav.config_flow import _labels
-from custom_components.ha_caldav.connection import HostLockedSession, distinctive
+from custom_components.ha_caldav.connection import (
+    HostLockedSession,
+    calendar_key,
+    distinctive,
+)
 from custom_components.ha_caldav.const import (
     CONF_BUSY_ONLY,
     CONF_CA_BUNDLE,
@@ -1102,10 +1106,14 @@ async def test_the_account_form_tells_two_calendars_of_one_name_apart(
     result = await hass.config_entries.options.async_init(entry.entry_id)
     with patch(
         "custom_components.ha_caldav.config_flow._calendar_choices",
-        return_value={
-            "/remote.php/dav/Personal": "Personal",
-            "/remote.php/dav/shared/Personal": "Personal",
-        },
+        return_value=(
+            {
+                "/remote.php/dav/Personal": "Personal",
+                "/remote.php/dav/shared/Personal": "Personal",
+            },
+            set(),
+            True,
+        ),
     ):
         result = await hass.config_entries.options.async_configure(
             result["flow_id"], {"next_step_id": "account"}
@@ -1129,11 +1137,15 @@ async def test_the_account_form_lists_the_calendars_by_name(
     result = await hass.config_entries.options.async_init(entry.entry_id)
     with patch(
         "custom_components.ha_caldav.config_flow._calendar_choices",
-        return_value={
-            "/remote.php/dav/work": "Work",
-            "/remote.php/dav/home": "Household",
-            "/remote.php/dav/diary": "Diary",
-        },
+        return_value=(
+            {
+                "/remote.php/dav/work": "Work",
+                "/remote.php/dav/home": "Household",
+                "/remote.php/dav/diary": "Diary",
+            },
+            set(),
+            True,
+        ),
     ):
         result = await hass.config_entries.options.async_configure(
             result["flow_id"], {"next_step_id": "account"}
@@ -1264,6 +1276,140 @@ async def test_a_calendar_one_listing_left_out_stays_selected(
         "/remote.php/dav/Personal",
         "/remote.php/dav/Work",
     ]
+
+
+@pytest.mark.parametrize("since_the_start", [False, True])
+async def test_unticking_a_calendar_keeps_one_this_listing_left_out(
+    hass: HomeAssistant, since_the_start: bool
+) -> None:
+    entry = await _setup_entry(hass)
+    personal, work = (_dav_calendar(name) for name in ("Personal", "Work"))
+    with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
+        principal = client.return_value.principal.return_value
+        principal.calendars.return_value = [personal, work, _dav_calendar("Shared")]
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        principal.calendars.return_value = [personal, work]
+        if since_the_start:
+            await hass.config_entries.async_reload(entry.entry_id)
+            await hass.async_block_till_done()
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": "account"}
+        )
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_CALENDARS: ["/remote.php/dav/Personal"]}
+        )
+        await hass.async_block_till_done()
+
+    assert entry.options[CONF_CALENDARS] == [
+        "/remote.php/dav/Personal",
+        "/remote.php/dav/Shared",
+    ]
+
+
+async def test_a_calendar_selected_by_name_stays_while_the_listing_leaves_it_out(
+    hass: HomeAssistant,
+) -> None:
+    entry = await _setup_entry(hass, options={CONF_CALENDARS: ["Personal", "Trips"]})
+    with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
+        client.return_value.principal.return_value.calendars.return_value = [
+            _dav_calendar("Personal")
+        ]
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": "account"}
+        )
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_CALENDARS: ["/remote.php/dav/Personal"]}
+        )
+        await hass.async_block_till_done()
+
+    assert entry.options[CONF_CALENDARS] == ["/remote.php/dav/Personal", "Trips"]
+
+
+async def test_unticking_a_calendar_sogo_first_listed_as_its_copy_drops_it(
+    hass: HomeAssistant,
+) -> None:
+    own, theirs = _dav_calendar("Personal"), _dav_calendar("anna/work")
+    copy = _dav_calendar("anna_work")
+    delegation = Delegation(
+        Mock(url="https://cloud.example.com/remote.php/dav/anna/"),
+        [],
+        "anna",
+        copies={calendar_key(copy.url): calendar_key(theirs.url)},
+    )
+    entry = await _setup_entry(hass)
+    listing = "account_calendars"
+    with (
+        patch("custom_components.ha_caldav.caldav.DAVClient"),
+        patch("custom_components.ha_caldav.fetch_capabilities", return_value={}),
+        patch(
+            f"custom_components.ha_caldav.{listing}", return_value=([own, copy], None)
+        ),
+        patch(
+            f"custom_components.ha_caldav.config_flow.{listing}",
+            return_value=([own, theirs], [delegation]),
+        ),
+    ):
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": "account"}
+        )
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_CALENDARS: [calendar_key(own.url)]}
+        )
+        await hass.async_block_till_done()
+
+    selected = entry.options[CONF_CALENDARS]
+    assert calendar_key(own.url) in selected
+    assert not {calendar_key(copy.url), calendar_key(theirs.url)} & {*selected}
+
+
+async def test_ticking_every_calendar_forgets_a_selected_one_long_gone(
+    hass: HomeAssistant,
+) -> None:
+    entry = await _setup_entry(hass, options={CONF_CALENDARS: ["/remote.php/dav/Gone"]})
+    with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
+        client.return_value.principal.return_value.calendars.return_value = [
+            _dav_calendar("Personal")
+        ]
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_CALENDARS: ["/remote.php/dav/Personal"]}
+        )
+        await hass.async_block_till_done()
+
+    assert CONF_CALENDARS not in entry.options
+
+
+async def test_ticking_every_calendar_listed_keeps_following_the_server(
+    hass: HomeAssistant,
+) -> None:
+    entry = await _setup_entry(hass)
+    personal = _dav_calendar("Personal")
+    with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
+        principal = client.return_value.principal.return_value
+        principal.calendars.return_value = [personal, _dav_calendar("Shared")]
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        principal.calendars.return_value = [personal]
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": "account"}
+        )
+        await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_CALENDARS: ["/remote.php/dav/Personal"]}
+        )
+        await hass.async_block_till_done()
+
+    assert CONF_CALENDARS not in entry.options
 
 
 async def test_an_account_tracking_everything_is_not_frozen_by_a_visit(
@@ -1995,3 +2141,140 @@ async def test_reconfigure_drops_a_gone_calendar_of_a_listed_home(
     )
 
     assert entry.options == {CONF_CALENDAR_OPTIONS: {}}
+
+
+_PRINCIPAL = "https://cloud.example.com/dav/principals/iven/"
+
+
+@pytest.mark.parametrize(
+    ("start", "result", "typed"),
+    [
+        ("start_reauth_flow", "reauth_successful", {}),
+        (
+            "start_reconfigure_flow",
+            "reconfigure_successful",
+            {CONF_URL: "https://cloud.example.com/dav/iven/temp/"},
+        ),
+    ],
+)
+async def test_an_account_entered_by_a_calendar_that_is_gone_takes_a_new_password(
+    hass: HomeAssistant, start: str, result: str, typed: dict[str, str]
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            **USER_INPUT,
+            CONF_URL: "https://cloud.example.com/dav/iven/temp/",
+            CONF_PRINCIPAL: _PRINCIPAL,
+        },
+        unique_id="x",
+        minor_version=2,
+    )
+    entry.add_to_hass(hass)
+    tried = []
+
+    def server(url, username, password, **_kwargs):
+        tried.append(url)
+        client = Mock()
+        client.session.throttled = False
+        client.session.moved_to = None
+        client.principal.return_value.url = url
+        if password != "new":
+            client.principal.side_effect = AuthorizationError(reason="Unauthorized")
+        elif url != _PRINCIPAL:
+            client.principal.side_effect = NotFoundError("gone")
+        return client
+
+    form = await getattr(entry, start)(hass)
+    with (
+        patch(
+            "custom_components.ha_caldav.config_flow.caldav.DAVClient",
+            side_effect=server,
+        ),
+        patch("custom_components.ha_caldav.async_setup_entry", return_value=True),
+    ):
+        form = await hass.config_entries.flow.async_configure(
+            form["flow_id"], {**typed, CONF_PASSWORD: "wrong"}
+        )
+        assert form["errors"] == {"base": "invalid_auth"}
+        assert _PRINCIPAL not in tried
+        form = await hass.config_entries.flow.async_configure(
+            form["flow_id"], {**typed, CONF_PASSWORD: "new"}
+        )
+        await hass.async_block_till_done()
+
+    assert form["reason"] == result
+    assert entry.data[CONF_PASSWORD] == "new"
+
+
+async def test_reconfigure_never_swaps_a_mistyped_path_for_the_stored_account(
+    hass: HomeAssistant,
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={**USER_INPUT, CONF_PRINCIPAL: _PRINCIPAL},
+        unique_id="x",
+        minor_version=2,
+    )
+    entry.add_to_hass(hass)
+
+    form = await entry.start_reconfigure_flow(hass)
+    with patch("custom_components.ha_caldav.config_flow.caldav.DAVClient") as client:
+        client.return_value.principal.side_effect = NotFoundError("gone")
+        form = await hass.config_entries.flow.async_configure(
+            form["flow_id"], {CONF_URL: "https://cloud.example.com/dva"}
+        )
+
+    assert form["errors"] == {"base": "cannot_connect"}
+    assert _PRINCIPAL not in [call.args[0] for call in client.call_args_list]
+
+
+async def _save_account(hass: HomeAssistant, entry: MockConfigEntry, **fields) -> None:
+    """Save the account form as it is shown, but for these fields."""
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    if result["type"] is FlowResultType.MENU:
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": "account"}
+        )
+    shown = next(
+        key.default() for key in result["data_schema"].schema if key == CONF_CALENDARS
+    )
+    await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_CALENDARS: shown, **fields}
+    )
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("told", [True, False])
+async def test_a_calendar_of_a_home_that_does_not_answer_stays_unticked(
+    hass: HomeAssistant, told: bool
+) -> None:
+    own, more, theirs = (
+        _dav_calendar(name) for name in ("Personal", "Work", "anna/work")
+    )
+    home = Mock(url="https://cloud.example.com/remote.php/dav/anna/")
+    silent = [Delegation(home, [], "anna", listed=False)] if told else None
+    ticked = [calendar_key(own.url), calendar_key(more.url)]
+    entry = await _setup_entry(hass, options={CONF_CALENDARS: ticked})
+    with (
+        patch("custom_components.ha_caldav.caldav.DAVClient"),
+        patch("custom_components.ha_caldav.fetch_capabilities", return_value={}),
+        patch(
+            "custom_components.ha_caldav.account_calendars",
+            return_value=([own, more, theirs], [Delegation(home, [], "anna")]),
+        ),
+        patch(
+            "custom_components.ha_caldav.config_flow.account_calendars",
+            return_value=([own, more], silent),
+        ),
+    ):
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        await _save_account(hass, entry, **{CONF_SCAN_INTERVAL: 20})
+        assert entry.options[CONF_CALENDARS] == ticked
+
+        await _save_account(hass, entry, **{CONF_CALENDARS: ticked[:1]})
+        assert entry.options[CONF_CALENDARS] == ticked[:1]
+        await _save_account(hass, entry, **{CONF_CALENDARS: ticked})
+
+    assert CONF_CALENDARS not in entry.options

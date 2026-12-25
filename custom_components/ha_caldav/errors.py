@@ -78,6 +78,19 @@ def as_reported(err: Exception, action: str) -> HomeAssistantError:
         return ServiceValidationError(
             translation_domain=DOMAIN, translation_key="not_found"
         )
+    if isinstance(err, AuthorizationError) and not rejected(err):
+        _LOGGER.error("CalDAV %s is not allowed: %s", action, err)
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="forbidden",
+            translation_placeholders={"action": action},
+        )
+    if "MaxInstancesExceeded" in str(err):
+        # sabre gives up on a calendar with a series past 3500 occurrences.
+        _LOGGER.debug("CalDAV %s failed: %s", action, err)
+        return ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="series_too_long"
+        )
     if isinstance(err, ValueError) and not isinstance(err, NETWORK_ERRORS):
         # The HTTP libraries raise ValueErrors too, which name the collection.
         return ServiceValidationError(

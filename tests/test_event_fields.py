@@ -2,12 +2,12 @@ from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from homeassistant.util import dt as dt_util
-from icalendar import Calendar as ICalCalendar, Event as ICalEvent
+from icalendar import Calendar as ICalCalendar, Event as ICalEvent, vCalAddress
 import pytest
 import vobject
 
 from custom_components.ha_caldav.errors import Refused
-from custom_components.ha_caldav.extras import apply_extras, read_extras
+from custom_components.ha_caldav.extras import apply_extras, parse_rule, read_extras
 
 
 def _vevent(body: str):
@@ -278,6 +278,26 @@ def test_an_email_alarm_with_nobody_to_send_it_to_is_refused() -> None:
 
     with pytest.raises(Refused, match="email_alarm_needs_recipient"):
         apply_extras(component, {"alarms": [{"minutes_before": 60, "action": "EMAIL"}]})
+
+
+def test_an_email_alarm_already_there_is_kept_without_anybody_to_send_it_to() -> None:
+    alarm = "BEGIN:VALARM\nACTION:EMAIL\nTRIGGER:-PT1H\nDESCRIPTION:Soon\nEND:VALARM\n"
+    component = ICalEvent.from_ical(f"BEGIN:VEVENT\nUID:e-1\n{alarm}END:VEVENT\n")
+
+    apply_extras(
+        component,
+        {"alarms": [{"minutes_before": 60, "action": "EMAIL", "attendees": []}]},
+    )
+
+    assert _written(component).count("ACTION:EMAIL") == 1
+
+
+def test_the_alarm_apple_calendar_marks_no_reminder_with_is_not_read() -> None:
+    vevent = _vevent(
+        "BEGIN:VALARM\nACTION:NONE\nTRIGGER;VALUE=DATE-TIME:19760401T005545Z\nEND:VALARM"
+    )
+
+    assert "alarms" not in read_extras(vevent)
 
 
 def test_an_alarm_named_again_keeps_what_another_client_stored_on_it() -> None:
@@ -852,3 +872,49 @@ def test_an_organizer_named_by_principal_url_stays_a_url() -> None:
     )
 
     assert str(component["ORGANIZER"]) == "/remote.php/dav/principals/users/iven/"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        *(f"ann@example.com{by}bob@example.com" for by in (", ", ",", "; ", " ")),
+        "Bob <bob@example.com>",
+    ],
+)
+def test_more_than_an_address_in_one_entry_is_refused(entry: str) -> None:
+
+    with pytest.raises(Refused, match="not_an_address"):
+        apply_extras(_component(), {"attendees": [entry]})
+
+
+@pytest.mark.parametrize("field", ["organizer", "attendees"])
+def test_a_name_without_an_address_is_refused(field: str) -> None:
+    value = "Bob" if field == "organizer" else ["ann@example.com", "Bob"]
+
+    with pytest.raises(Refused) as refusal:
+        apply_extras(_component(), {field: value})
+
+    assert refusal.value.key == "not_an_address"
+    assert refusal.value.placeholders == {"value": "Bob"}
+
+
+def test_an_attendee_stored_without_an_address_can_stay() -> None:
+    component = _component()
+    component.add("ATTENDEE", vCalAddress("Bob"), encode=False)
+
+    apply_extras(component, {"attendees": ["Bob", "ann@example.com"]})
+
+    assert "ATTENDEE;" in _written(component)
+    assert ":Bob" in _written(component)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["every week", "", "FREQ=WEEKLY; BYDAY=MO", "INTERVAL=2", "RRULE:FREQ=WEEKLY"],
+)
+def test_a_rule_that_is_none_is_named_in_the_refusal(text: str) -> None:
+    with pytest.raises(Refused) as refusal:
+        parse_rule(text)
+
+    assert refusal.value.key == "invalid_rrule"
+    assert refusal.value.placeholders == {"reason": text}

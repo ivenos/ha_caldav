@@ -3,11 +3,13 @@ becomes a different exception in each caldav version."""
 
 from unittest.mock import ANY, Mock
 
+from caldav.elements import dav
 from caldav.lib.error import NotFoundError, ReportError
 from conftest import RecordingClient, dav_calendar, written_through
 import pytest
 
 from custom_components.ha_caldav.api import delete_todos, object_by_uid, update_todo
+from custom_components.ha_caldav.connection import UNFILTERED
 from custom_components.ha_caldav.recurrence import delete_event, update_event
 
 # caldav 2.1.0 turns the 412 into this, through its own broken retry; 2.2 and
@@ -80,7 +82,22 @@ def test_a_genuinely_missing_object_is_not_scanned_for(todo) -> None:
     with pytest.raises(NotFoundError):
         object_by_uid(calendar, "evt-1", todo=todo)
 
-    calendar.search.assert_not_called()
+    assert all(call.kwargs["uid"] == "evt-1" for call in calendar.search.mock_calls)
+
+
+@pytest.mark.skipif(not UNFILTERED, reason="caldav 2 filters nothing itself")
+@pytest.mark.parametrize("todo", [False, True, None])
+def test_an_object_caldav_leaves_out_itself_is_found(todo) -> None:
+    calendar = _calendar(
+        NotFoundError("gone"), [_resource("evt-10"), _resource("evt-1")]
+    )
+
+    found = object_by_uid(calendar, "evt-1", todo=todo)
+
+    assert found.icalendar_component["UID"] == "evt-1"
+    for call in calendar.search.mock_calls:
+        assert call.kwargs["include_completed"]
+        assert [prop.tag for prop in call.kwargs["props"]] == [dav.GetEtag.tag]
 
 
 @pytest.mark.parametrize("todo", [False, True])

@@ -100,9 +100,12 @@ def _per_day(recur: Any, freq: str) -> int:
 def parse_rule(text: str) -> vRecur:
     """Return an RRULE value, refusing text icalendar cannot read as one."""
     try:
-        return vRecur.from_ical(text)
+        recur = vRecur.from_ical(text)
     except ValueError as err:
         raise Refused("invalid_rrule", reason=text) from err
+    if "FREQ" not in recur or not all(re.fullmatch(r"[\w-]+", part) for part in recur):
+        raise Refused("invalid_rrule", reason=text)
+    return recur
 
 
 def check_rule(recur: Any, dtstart: datetime | date) -> None:
@@ -117,15 +120,17 @@ def check_rule(recur: Any, dtstart: datetime | date) -> None:
 
 
 def move_onto_rule(
-    component: Any, recur: Any, keys: tuple[str, ...] = ("DTSTART", "DTEND")
+    component: Any,
+    recur: Any,
+    start: datetime | date,
+    keys: tuple[str, ...] = ("DTSTART", "DTEND"),
 ) -> None:
     """Move a start its rule doesn't give onto the first date the rule gives after it.
 
     RFC 5545 3.8.5.3 leaves such a recurrence set undefined, so clients disagree
-    on whether the start is one of its dates. The rule counts from the first of
-    the keys the component has; the others keep their distance.
+    on whether the start is one of its dates. The dates under the keys keep
+    their distance.
     """
-    start = next(component[key].dt for key in keys if key in component)
     first = next(iter(rule_from(recur, start)), None)
     if first is None:
         return
@@ -375,9 +380,14 @@ def _read_attendees(vevent: Any) -> list[dict[str, Any]]:
 
 
 def _read_alarms(vevent: Any) -> list[dict[str, Any]]:
-    """Return the alarms, an offset as minutes before and a fixed time as it is."""
+    """Return the alarms, an offset as minutes before and a fixed time as it is.
+
+    Apple Calendar marks an event without one by an alarm whose action is NONE.
+    """
     found = (_read_alarm(valarm) for valarm in getattr(vevent, "valarm_list", []) or [])
-    return [alarm for alarm in found if alarm is not None]
+    return [
+        alarm for alarm in found if alarm is not None and alarm.get("action") != "NONE"
+    ]
 
 
 def _read_alarm(valarm: Any) -> dict[str, Any] | None:
@@ -480,8 +490,14 @@ def _read_attachments(vevent: Any) -> list[dict[str, Any]]:
 
 
 def awaits_reply(vevent: Any, addresses: list[str]) -> bool:
-    """Return whether a vobject VEVENT is an invitation the account has not answered."""
-    return own_reply(vevent, addresses) == "NEEDS-ACTION"
+    """Return whether a vobject VEVENT is an invitation the account has not answered.
+
+    A canceled one stays on Nextcloud and Baikal, unanswered.
+    """
+    status = str(getattr(getattr(vevent, "status", None), "value", "") or "")
+    return (
+        status.upper() != "CANCELLED" and own_reply(vevent, addresses) == "NEEDS-ACTION"
+    )
 
 
 def own_reply(vevent: Any, addresses: list[str]) -> str | None:
@@ -572,7 +588,7 @@ def _set_organizer(component: Any, organizer: Any) -> None:
         del component["ORGANIZER"]
     if not organizer:
         return
-    address = vCalAddress(mailto(_one_line(organizer)))
+    address = _cal_address(organizer)
     if held is not None and comparable_address(str(held)) == comparable_address(
         str(address)
     ):
@@ -617,9 +633,8 @@ def _set_attendees(component: Any, attendees: list[Any]) -> None:
         del component["ATTENDEE"]
     for attendee in attendees:
         spec = {"email": attendee} if isinstance(attendee, str) else dict(attendee)
-        email = _one_line(spec["email"])
-        kept = held.get(comparable_address(email))
-        address = kept or vCalAddress(mailto(email))
+        kept = held.get(comparable_address(_one_line(spec["email"])))
+        address = kept or _cal_address(spec["email"])
         _set_param(address, "CN", spec.get("name"), None)
         _set_param(address, "ROLE", spec.get("role"), "REQ-PARTICIPANT")
         _set_param(address, "PARTSTAT", spec.get("status"), "NEEDS-ACTION")
@@ -632,6 +647,15 @@ def _set_attendees(component: Any, attendees: list[Any]) -> None:
             None if kept is not None else "TRUE",
         )
         component.add("ATTENDEE", address, encode=False)
+
+
+def _cal_address(text: str) -> vCalAddress:
+    """Return an entered address as a value, refusing a mere name."""
+    address = mailto(_one_line(text))
+    named = re.search(r"<.+@.+>|@.*[,;\s].*@", address)
+    if named or (":" not in address and not address.startswith("/")):
+        raise Refused("not_an_address", value=text)
+    return vCalAddress(address)
 
 
 def _set_param(address: Any, name: str, value: Any, default: str | None) -> None:
@@ -653,7 +677,7 @@ def _set_alarms(
     held: dict[tuple[Any, ...], list[Any]] = {}
     others = []
     for sub in component.subcomponents:
-        if sub.name == "VALARM" and (key := _alarm_key(sub)) is not None:
+        if sub.name == "VALARM" and (key := alarm_key(sub)) is not None:
             held.setdefault(key, []).append(sub)
         else:
             others.append(sub)
@@ -667,14 +691,17 @@ def _set_alarms(
         else:
             trigger = timedelta(minutes=-int(spec["minutes_before"]))
             related = str(spec.get("related", "")).upper() == "END"
-        kept = held.get((action, trigger, related))
-        valarm = kept.pop(0) if kept else _new_alarm(action, trigger, related)
+        same = held.get((action, trigger, related))
+        kept = same.pop(0) if same else None
+        valarm = kept if kept is not None else _new_alarm(action, trigger, related)
         _describe_alarm(valarm, action, spec, component, own_address)
+        if action == "EMAIL" and kept is None and "ATTENDEE" not in valarm:
+            raise Refused("email_alarm_needs_recipient")
         wanted.append(valarm)
     component.subcomponents = [*others, *wanted]
 
 
-def _alarm_key(valarm: Any) -> tuple[Any, ...] | None:
+def alarm_key(valarm: Any) -> tuple[Any, ...] | None:
     """Return what tells one alarm from another, None for one never written here."""
     action = str(valarm.get("ACTION", "")).upper()
     trigger = getattr(valarm.get("TRIGGER"), "dt", None)
@@ -732,8 +759,6 @@ def _describe_alarm(
         for recipient in recipients:
             address = vCalAddress(mailto(_one_line(recipient)))
             valarm.add("ATTENDEE", address, encode=False)
-    if "ATTENDEE" not in valarm:
-        raise Refused("email_alarm_needs_recipient")
 
 
 def _set_attachments(component: Any, attachments: list[Any]) -> None:

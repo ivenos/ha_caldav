@@ -6,6 +6,80 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- On SOGo, a calendar shared with you is listed once, as before 1.7.0, and its entities and settings are kept (#125).
+- On SOGo, changes to a series with changed dates reach the attendees, and every answer to one of its dates reaches the organizer. SOGo doesn't pass on an answer to the whole series once one of its dates has an answer of its own, so `respond_to_invitation` refuses it then.
+- On SOGo, a change to one date reaches the attendees when someone answered another date, and so does a new description of one date.
+- On SOGo, a change to a whole series that has changed dates is mailed to attendees outside the server, not only the changed dates.
+- On SOGo, changing only your reminders no longer replaces the ones of the attendees.
+- An attendee taken off one date of a series no longer keeps it when nobody else is invited to that date, on Nextcloud and Baikal.
+- A change to a whole series, such as a new title, other attendees or its cancellation, also reaches the dates someone only answered. A changed date keeps what differs from the series.
+- On Nextcloud and Baikal, setting one date of a series to `cancelled` with `update_event` cancels that date for the attendees. Baikal canceled the whole series for them, Nextcloud nothing. Attendees you invite later see it canceled too.
+- An answer to one date of a series reaches an organizer on Nextcloud or Baikal when another date is canceled.
+- On Nextcloud and Baikal, a change to one date of a series still reaches the attendees after one of them deleted the series.
+- On Nextcloud and Baikal, a whole-day series you were taken off one date of can be answered and changed again.
+- On SOGo, deleting one date of a series with changed dates you're invited to declines that date only.
+- On SOGo, a date of a whole-day series changed on SOGo's web page can be changed, answered and deleted from Home Assistant.
+- On SOGo, the web page no longer shows a date of a whole-day weekly series that was changed or deleted with "this and all future".
+- Changing "this and all future" events twice from the same date no longer overwrites the series split off the first time, and works more than twelve times along one series.
+- Saving "this and all future" again after an error no longer moves the series a second time. A date the series no longer has is refused, when deleting too. A date after the end of the series used to be accepted without saving anything.
+- The last date of a series can be moved to a later time with "this and all future" in `update_event`.
+- A new organizer given for "this and all future" is also set on the changed dates, which Nextcloud refused otherwise.
+- A series without a time zone keeps its deleted dates when it's moved into the hour that daylight saving time skips.
+- A repeating to-do from Nextcloud Tasks with a due time repeats by local time, so ticking it off no longer puts it on another day or an hour off.
+- A repeating to-do whose rule names its days, such as weekly on Monday, keeps its end and its deleted dates when its due date is moved to another day.
+- Changing the due date of a to-do moves a reminder set to that time along, as Apple Reminders sets it.
+- The due date of a to-do can be moved to before its start, and the start moves along as in Nextcloud Tasks. A to-do from Apple Reminders keeps start and due date the same.
+- Ticking off a repeating to-do no longer ticks off its next date as well when another app just ticked it off or the server took too long to answer, also when it has a start but no due date.
+- Ticking off a repeating to-do no longer moves a repeating subtask you ticked off before on by another date.
+- A repeating to-do can be moved to a date that was deleted from it before, or completed in Thunderbird, with or without a time.
+- A repeating to-do that ends on a certain day no longer gains a day when its due date gets a later time and then becomes whole-day.
+- A to-do from Nextcloud Tasks keeps the day it starts on when its due date becomes whole-day.
+- A repeating event or to-do from another app whose rule ends on a date without a time can still be changed on its last day.
+- `get_invitations` no longer returns canceled invitations.
+- `get_invitations`, `search_journals` and `search_events` with only a start or an end leave out whole-day entries of the day before and after in Home Assistant's time zone.
+- `get_calendar_shares` no longer lists the owner of a Nextcloud calendar that has a public link.
+- `export_ics` with a `uid` keeps the map location of an event from Apple Calendar intact.
+- `create_calendar` for journal entries is refused on SOGo, which made a calendar for events and to-dos instead.
+- `create_event` and `update_event` accept an empty `description` or `location`, as `search_events` returns it.
+- `import_ics` no longer hangs for hours when the server goes away in the middle of a large import, and says how many entries are left on the calendar. A text line that doesn't belong to any property is named as the reason.
+- `search_events` leaves out the placeholder Apple Calendar stores for "no reminder", which `update_event` and `create_event` refused.
+- When the server doesn't allow a change, the error says so. When an item changed on the server in the meantime, it says that saving again overwrites that change.
+- Ticking off a repeating to-do clears its box, and a "To-do item completed" trigger fires for it.
+- A new subtask from another app is listed after the sorted subtasks of its parent, not above them, and a sorted subtask always below its parent.
+- An item added to a to-do list soon after you dragged another one to the end is listed last, not above it.
+- Dragging an item in a to-do list no longer writes every item again after another app added a subtask, which took half a minute on a large list.
+- Moving a series whose dates from a certain one on were deleted or changed no longer loses its last date, or brings back a date cut off in Nextcloud Calendar.
+- Moving a monthly series with an end to another day no longer loses its last date, nor does giving a whole-day series with an end a time in a time zone west of UTC.
+- Moving a monthly series to another day or weekday keeps its deleted dates deleted and its changed dates changed.
+- On Nextcloud, the last date of a series with an end is shown and reminded of after you moved it to a later week.
+- On SOGo, a shared calendar keeps the name you give it, without the owner's address added.
+- On SOGo, "this and all future" in a shared calendar where you may add events but not change them is refused without adding the later dates twice.
+- A recurrence rule that can't be read, an attendee without an email address, several addresses in one entry or an address with a name such as `Bob <bob@example.com>` are refused with a clear error.
+- A login or error page from a proxy no longer removes the calendars of an account and their settings.
+- On Baikal, a calendar with a daily event older than about ten years is no longer unavailable.
+- A calendar or to-do list that becomes unavailable while the other one of the same calendar still works is named in the log.
+- After the database of Baikal is restored from a backup, changes show again.
+- A reminder that comes due the day after its event or later, such as "1 day after" or one snoozed past midnight, fires.
+- A reminder at a fixed time of a repeating event no longer comes twice when another reminder is due at the same moment.
+- On SOGo, moving an event with attendees no longer cancels it for them when the server refuses the move.
+- Unticking a calendar in the options while the server doesn't list another one, such as one shared with you, no longer removes that one too.
+- A user name with letters such as "ü" or "Ł" can log in to Baikal.
+- An account set up with the address of a single calendar keeps working after that calendar is deleted, and takes a new password then.
+- A redirect to the full address of the same server is followed on a domain with letters such as "ü".
+- A calendar of another account you unticked no longer comes back when you save the options while the server doesn't list it.
+- After a selected calendar was deleted on the server, ticking every calendar in the options includes calendars added later again.
+- Unticking a calendar in the options, or changing **Read-only**, no longer stops automations that start with an event on the account's other calendars.
+- When you get or lose the right to change a calendar shared with you, Home Assistant follows without a reload of the account.
+- On SOGo, a selected calendar you unsubscribe from and subscribe to again keeps its entities and settings.
+- Calendars someone no longer shares with you are removed even when the server couldn't say so at startup.
+- The calendars of an account are no longer reloaded when the server fails once to list the ones another account shares.
+
+### Added
+
+- SOGo is supported again (#125).
+
 ## [1.7.0] - 2026-12-23
 
 ### Security

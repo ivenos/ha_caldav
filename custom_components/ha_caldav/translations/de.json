@@ -11,7 +11,7 @@
           "verify_ssl": "SSL-Zertifikat prüfen"
         },
         "data_description": {
-          "url": "Die Adresse deines CalDAV-Servers. Bei den meisten Servern reicht der bloße Hostname.",
+          "url": "Die Adresse deines CalDAV-Servers. Bei den meisten Servern reicht der bloße Hostname. Ein Server ohne TLS braucht http:// davor.",
           "verify_ssl": "Ausgeschaltet kann sich jeder, der die Verbindung abfängt, als Server ausgeben und das Passwort mitlesen."
         },
         "sections": {
@@ -40,7 +40,7 @@
           "verify_ssl": "SSL-Zertifikat prüfen"
         },
         "data_description": {
-          "url": "Die Adresse deines CalDAV-Servers. Bei den meisten Servern reicht der bloße Hostname.",
+          "url": "Die Adresse deines CalDAV-Servers. Bei den meisten Servern reicht der bloße Hostname. Ein Server ohne TLS braucht http:// davor.",
           "password": "Leer lassen, um das bisherige zu behalten.",
           "verify_ssl": "Ausgeschaltet kann sich jeder, der die Verbindung abfängt, als Server ausgeben und das Passwort mitlesen."
         },
@@ -179,6 +179,9 @@
     "attendees_copied": {
       "message": "Der Termin hat Teilnehmer und lässt sich nur in einen anderen Kalender dieses Kontos verschieben, nicht kopieren."
     },
+    "attendees_not_moved": {
+      "message": "Der Server hat das Verschieben des Termins abgelehnt, und auf jedem anderen Weg würde er für die Teilnehmer abgesagt."
+    },
     "bad_recurrence_id": {
       "message": "{value} ist weder ein Datum noch ein Zeitpunkt."
     },
@@ -201,13 +204,16 @@
       "message": "Das Ende muss nach dem Start liegen."
     },
     "etag_conflict": {
-      "message": "Dieser Eintrag hat sich auf dem Server geändert, seit Home Assistant ihn zuletzt gelesen hat. Lade den Kalender neu und nimm die Änderung erneut vor."
+      "message": "Dieser Eintrag hat sich auf dem Server geändert, seit Home Assistant ihn zuletzt gelesen hat. Lade die Seite neu und nimm deine Änderung erneut vor. Speicherst du ohne Neuladen, überschreibst du die Änderung vom Server."
     },
     "invalid_auth": {
       "message": "Ungültige Authentifizierung"
     },
     "invalid_rrule": {
       "message": "Die Wiederholungsregel ist ungültig: {reason}"
+    },
+    "not_an_address": {
+      "message": "{value} ist keine E-Mail-Adresse."
     },
     "last_selected_calendar": {
       "message": "{name} ist der einzige eingebundene Kalender dieses Kontos. Binde in den Optionen zuerst einen weiteren ein."
@@ -247,6 +253,9 @@
     },
     "no_free_busy": {
       "message": "Dieser Server beherrscht kein CalDAV-Scheduling und kann daher nicht sagen, wann andere Personen belegt sind."
+    },
+    "series_too_long": {
+      "message": "Der Server kann das nicht ausführen, weil eine Serie im Kalender zu viele Termine hat."
     },
     "no_busy_query": {
       "message": "Dieser Server kann nicht sagen, wann dieser Kalender belegt ist."
@@ -317,6 +326,12 @@
     "server_error": {
       "message": "Der Aufruf an den CalDAV-Server ist fehlgeschlagen ({action}). Einzelheiten stehen im Log."
     },
+    "forbidden": {
+      "message": "Der CalDAV-Server erlaubt das nicht ({action})."
+    },
+    "import_incomplete": {
+      "message": "Der Server hat während des Imports nicht mehr geantwortet, und {count} der schon geschriebenen Einträge sind noch im Kalender. Lösche sie und importiere dann erneut."
+    },
     "uid_clash": {
       "message": "Bereits in diesem Kalender: {uids}"
     },
@@ -352,6 +367,12 @@
     },
     "no_journals": {
       "message": "{name} nimmt keine Journaleinträge auf."
+    },
+    "series_answer_not_passed_on": {
+      "message": "SOGo gibt eine Antwort auf die ganze Serie nicht mehr an den Organisator weiter, weil mindestens einer ihrer Termine eine eigene Antwort hat. Antworte auf die Termine einzeln oder auf die Serie in SOGo selbst."
+    },
+    "journals_not_offered": {
+      "message": "Dieser Server hat keine Kalender für Journaleinträge, {name} wurde deshalb nicht angelegt."
     },
     "no_events": {
       "message": "{name} nimmt keine Termine auf."
@@ -612,7 +633,7 @@
     },
     "update_event": {
       "name": "Termin ändern",
-      "description": "Ändert beliebige Eigenschaften eines Termins, auch solche, an die die Standard-Kalenderaktion nicht herankommt.",
+      "description": "Ändert beliebige Eigenschaften eines Termins, auch solche, an die die Standard-Kalenderaktion nicht herankommt. Ein leer übergebenes Feld wird geleert.",
       "fields": {
         "uid": {
           "name": "UID",
@@ -620,7 +641,7 @@
         },
         "recurrence_id": {
           "name": "Wiederholungs-ID",
-          "description": "Die einzelne Wiederholung einer Serie, die geändert werden soll."
+          "description": "Die einzelne Wiederholung einer Serie, die geändert werden soll. search_events mit Start und Ende gibt sie als recurrence_id zurück."
         },
         "recurrence_range": {
           "name": "Wiederholungsbereich",
@@ -720,7 +741,7 @@
         },
         "recurrence_id": {
           "name": "Wiederholungs-ID",
-          "description": "Die einzelne Wiederholung einer Serie, die gelöscht werden soll."
+          "description": "Die einzelne Wiederholung einer Serie, die gelöscht werden soll. search_events mit Start und Ende gibt sie als recurrence_id zurück."
         },
         "recurrence_range": {
           "name": "Wiederholungsbereich",
@@ -836,7 +857,7 @@
     },
     "update_todo": {
       "name": "Aufgabe ändern",
-      "description": "Ändert beliebige Eigenschaften einer Aufgabe, auch solche, an die die Standard-To-do-Aktion nicht herankommt. Ein leer angegebenes Feld wird geleert.",
+      "description": "Ändert beliebige Eigenschaften einer Aufgabe, auch solche, an die die Standard-To-do-Aktion nicht herankommt. Ein leer übergebenes Feld wird geleert.",
       "fields": {
         "item": {
           "name": "Name oder UID der Aufgabe",
@@ -1122,7 +1143,7 @@
         },
         "access": {
           "name": "Zugriff",
-          "description": "Ob das Konto nur lesen oder auch schreiben darf."
+          "description": "Ob das Konto nur lesen oder auch schreiben darf. Ohne Angabe nur lesen, auch wenn es vorher schreiben durfte."
         }
       }
     },
@@ -1150,7 +1171,7 @@
         },
         "recurrence_id": {
           "name": "Wiederholungs-ID",
-          "description": "Nur diese eine Wiederholung einer Serie beantworten."
+          "description": "Nur diese eine Wiederholung einer Serie beantworten. search_events mit Start und Ende gibt sie als recurrence_id zurück."
         },
         "response": {
           "name": "Antwort",

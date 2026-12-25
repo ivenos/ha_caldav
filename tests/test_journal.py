@@ -1,5 +1,6 @@
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 from caldav.lib.error import NotFoundError
 from caldav.lib.url import URL
@@ -188,25 +189,43 @@ def test_entries_are_read_with_the_dated_ones_first() -> None:
     assert calendar.search.call_args.kwargs == {"journal": True, **UNFILTERED}
 
 
-def test_a_window_is_handed_to_the_server() -> None:
+@pytest.mark.parametrize(
+    ("start", "end", "days"),
+    [
+        (10, 11, ["10"]),
+        (10, None, ["10", "11"]),
+        (None, 10, ["9"]),
+        (None, None, ["9", "10", "11"]),
+    ],
+)
+async def test_a_day_of_journal_entries_is_the_day_in_home_assistant(
+    hass: HomeAssistant, start: int | None, end: int | None, days: list[str]
+) -> None:
+    """A server counts the date of an entry as a day in UTC."""
+    await hass.config.async_set_time_zone("Europe/Berlin")
     calendar = Mock()
-    calendar.search.return_value = []
-    start, end = datetime(2026, 7, 1, tzinfo=UTC), datetime(2026, 8, 1, tzinfo=UTC)
+    entries = [
+        ENTRY.replace("note-1", str(day)).replace(
+            "DTSTART", f"DTSTART;VALUE=DATE:202703{day:02}\r\nX-WAS"
+        )
+        for day in (9, 10, 11)
+    ]
+    calendar.search.return_value = [stored(entry) for entry in entries]
+    zone = ZoneInfo("Europe/Berlin")
+    window = [day and datetime(2027, 3, day, tzinfo=zone) for day in (start, end)]
 
-    read_journals(calendar, start, end)
+    found = read_journals(calendar, *window)
 
-    assert calendar.search.call_args.kwargs == {
-        "journal": True,
-        "start": start,
-        "end": end,
-        **UNFILTERED,
-    }
+    assert [entry["uid"] for entry in found] == days
+    asked = calendar.search.call_args.kwargs
+    assert ("start" in asked, "end" in asked) == (start is not None, end is not None)
 
 
 def test_an_import_writes_a_journal_entry_too() -> None:
     calendar = dav_calendar()
     for lookup in ("event_by_uid", "todo_by_uid", "journal_by_uid"):
         getattr(calendar, lookup).side_effect = NotFoundError("nope")
+    calendar.search.return_value = []
 
     assert import_ics(calendar, ENTRY) == ["note-1"]
 

@@ -710,6 +710,54 @@ def test_an_occurrence_changed_elsewhere_is_shown_renamed_and_ticked_off(
     assert parts[0]["RRULE"]["COUNT"] == [2]
 
 
+def test_a_series_on_its_last_day_with_an_end_without_time_is_changed(
+    calendar,
+) -> None:
+    evening = "20271112T193000Z"
+    until = "RRULE:FREQ=WEEKLY;BYDAY=TU,FR;UNTIL=20271112"
+    calendar.save_todo(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//test//EN\r\n"
+        "BEGIN:VTODO\r\nUID:rt-last\r\nDTSTAMP:20270101T000000Z\r\n"
+        f"DUE:{evening}\r\n{until}\r\nSUMMARY:Bins\r\nEND:VTODO\r\n"
+        "END:VCALENDAR\r\n"
+    )
+
+    update_todo(calendar, "rt-last", {"summary": "Paper"}, as_shown=False)
+    renamed = stored_todos(calendar)["Paper"]
+    update_todo(calendar, "rt-last", {"status": "COMPLETED"}, as_shown=False)
+    ticked = stored_todos(calendar)["Paper"]
+    delete_todos(calendar, ["rt-last"], {})
+
+    assert renamed["status"] == "needs_action"
+    assert ticked["status"] == "completed"
+    assert not stored_todos(calendar)
+
+
+def test_an_event_on_its_last_day_with_an_end_without_time_is_changed(
+    calendar,
+) -> None:
+    body = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//test//EN\r\n"
+        "BEGIN:VEVENT\r\nUID:rt-last-event\r\nDTSTAMP:20270101T000000Z\r\n"
+        "DTSTART:20271112T193000Z\r\nDTEND:20271112T203000Z\r\n"
+        "RRULE:FREQ=DAILY;UNTIL=20271112\r\nSUMMARY:Choir\r\nEND:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    answer = calendar.client.put(
+        str(calendar.url.join("rt-last-event.ics")),
+        body,
+        {"Content-Type": "text/calendar; charset=utf-8"},
+    )
+    if answer.status not in (201, 204):
+        pytest.skip("server refuses a start with a time beside an end without one")
+
+    update_event(calendar, "rt-last-event", {"summary": "Concert"})
+    stored = object_by_uid(calendar, "rt-last-event").icalendar_component
+
+    assert str(stored["SUMMARY"]) == "Concert"
+    delete_event(calendar, "rt-last-event")
+
+
 def test_a_whole_day_series_given_a_time_keeps_an_occurrence_changed_elsewhere(
     calendar,
 ) -> None:
@@ -944,23 +992,24 @@ def test_reopening_a_todo_clears_the_stamp_on_the_server(calendar) -> None:
     assert "PERCENT-COMPLETE" not in component
 
 
+def _listed(calendar) -> list[str]:
+    from custom_components.ha_caldav.coordinator import sort_order
+
+    found = calendar.search(todo=True, include_completed=True)
+    vtodos = [resource.vobject_instance.vtodo for resource in found]
+    return [str(vtodo.uid.value) for vtodo in sorted(vtodos, key=sort_order)]
+
+
 def test_sort_order_survives_a_round_trip(calendar) -> None:
     from custom_components.ha_caldav.api import reorder_todos
 
     for summary in ("Live a", "Live b", "Live c"):
         create_todo(calendar, {"summary": summary})
-    by_summary = todos(calendar)
-    order = [by_summary[name].uid for name in ("Live c", "Live a", "Live b")]
+    first, second, last = _listed(calendar)
 
-    reorder_todos(calendar, order, order[0])
+    reorder_todos(calendar, [last, first, second], last)
 
-    from custom_components.ha_caldav.coordinator import sort_order
-
-    positions = {}
-    for resource in calendar.search(todo=True, include_completed=True):
-        vtodo = resource.vobject_instance.vtodo
-        positions[str(vtodo.summary.value)] = sort_order(vtodo)
-    assert positions["Live c"] < positions["Live a"] < positions["Live b"]
+    assert _listed(calendar) == [last, first, second]
 
 
 def test_an_event_with_alarms_and_attendees_is_accepted(calendar) -> None:
@@ -1215,25 +1264,17 @@ def test_a_todo_is_renamed_by_its_name_when_the_uid_search_is_refused(
     assert list(todos(calendar)) == ["Buy bread"]
 
 
-def test_moving_one_item_leaves_the_others_untouched(calendar) -> None:
+def test_moving_one_item_twice_leaves_the_others_in_order(calendar) -> None:
     from custom_components.ha_caldav.api import reorder_todos
 
     for summary in ("Live one", "Live two", "Live three"):
         create_todo(calendar, {"summary": summary})
-    by_summary = todos(calendar)
-    order = [by_summary[name].uid for name in ("Live one", "Live two", "Live three")]
-    reorder_todos(calendar, order, order[0])
+    first, second, last = _listed(calendar)
 
-    moved = [order[2], order[0], order[1]]
-    reorder_todos(calendar, moved, moved[0])
+    reorder_todos(calendar, [last, first, second], last)
+    reorder_todos(calendar, [first, last, second], last)
 
-    from custom_components.ha_caldav.coordinator import sort_order
-
-    positions = {}
-    for resource in calendar.search(todo=True, include_completed=True):
-        vtodo = resource.vobject_instance.vtodo
-        positions[str(vtodo.summary.value)] = sort_order(vtodo)
-    assert positions["Live three"] < positions["Live one"] < positions["Live two"]
+    assert _listed(calendar) == [first, last, second]
 
 
 OTHER = os.environ.get("CALDAV_OTHER_USERNAME", "")
@@ -1803,6 +1844,8 @@ def test_the_busy_times_of_an_account_come_back_from_the_outbox(calendar) -> Non
         calendar.client, RANGE_START, RANGE_END, [mail, "nobody@example.org"], addresses
     )
 
+    if busy[mail] is None:
+        missing("others_busy", "the server answers without naming the person by href")
     assert busy["nobody@example.org"] is None
     assert {
         "start": "2026-07-06T09:00:00+00:00",
@@ -1984,7 +2027,10 @@ def test_a_delegate_sees_the_calendars_of_the_account_it_acts_for(calendar) -> N
         missing("delegation", "server has no delegation")
     try:
         key = calendar_key(calendar.url)
-        [delegated] = [item for item in calendars if calendar_key(item.url) == key]
+        [delegated] = [
+            item for item in calendars if CALENDAR_NAME in display_name(item)
+        ]
+        assert calendar_key(delegated.url) == key
         assert display_name(delegated).startswith(f"{CALENDAR_NAME} ({USERNAME}")
         assert fetch_capabilities(other, delegations)[key].writable is True
         create_event(
@@ -2191,6 +2237,8 @@ def _invitee(calendar) -> tuple[list[str], str, object, list[str], str]:
     them = next((a for a in theirs if a.lower().startswith("mailto:")), None)
     if mail is None or them is None:
         missing("email", "an account has no email address to invite")
+    # SOGo creates the calendar of an account on its first visit, not on delivery.
+    other.principal().calendars()
     return own, mail, other, theirs, them
 
 
@@ -2403,6 +2451,9 @@ def test_an_import_leaves_an_object_stored_under_its_resource_name_alone(
     """A uid lookup cannot see an object whose resource is named after another uid."""
     from custom_components.ha_caldav.api import import_ics
 
+    if "/SOGo/" in (URL or ""):
+        pytest.skip("SOGo ignores If-None-Match and overwrites")
+
     assert _put_raw(calendar, "taken.ics", _raw("someone-else")) in (200, 201, 204)
 
     with pytest.raises(Refused, match="uid_clash"):
@@ -2481,6 +2532,10 @@ async def test_a_trigger_window_in_any_zone_finds_what_starts_in_it(
         True,
         timedelta(minutes=15),
     )
+    if "/SOGo/" in (URL or ""):
+        # SOGo stores a floating time in the zone of its own user.
+        windows = {at: expected - {"Floating"} for at, expected in windows.items()}
+
     found = {}
     for at, expected in windows.items():
         start = datetime(2026, 7, 8, *at, tzinfo=ZoneInfo(zone))
@@ -2549,3 +2604,39 @@ async def test_a_view_shows_what_another_client_did_since_the_last_one(
         [("Renamed on the phone", 11)],
         [],
     ]
+
+
+def test_the_last_date_of_a_series_is_found_where_it_was_moved_to(calendar) -> None:
+    from custom_components.ha_caldav.coordinator import search_events
+
+    uid = series(calendar)
+    start = datetime(2026, 8, 6, 9, 0, tzinfo=UTC)
+    end = datetime(2026, 8, 6, 10, 0, tzinfo=UTC)
+    update_event(
+        calendar,
+        uid,
+        {"dtstart": start, "dtend": end},
+        recurrence_id="2026-07-27 09:00:00+00:00",
+    )
+
+    [found] = search_events(calendar, start, end)
+    assert f"UID:{uid}" in found.data
+
+
+def test_a_daily_series_of_many_years_leaves_the_others_readable(calendar) -> None:
+    from custom_components.ha_caldav.coordinator import search_events
+
+    for summary, year, rrule in (("Pills", 2010, "FREQ=DAILY"), ("Dentist", 2026, "")):
+        create_event(
+            calendar,
+            {
+                "summary": summary,
+                "dtstart": datetime(year, 7, 6, 9, 0, tzinfo=UTC),
+                "dtend": datetime(year, 7, 6, 10, 0, tzinfo=UTC),
+                "rrule": rrule,
+            },
+        )
+
+    found = search_events(calendar, RANGE_START, RANGE_END)
+
+    assert any("SUMMARY:Dentist" in event.data for event in found)

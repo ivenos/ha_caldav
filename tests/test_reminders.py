@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock, patch
 
+from caldav.elements import dav
+from caldav.lib.error import ReportError
 from conftest import stored
 from homeassistant.const import (
     CONF_PASSWORD,
@@ -224,7 +226,7 @@ async def test_only_a_series_with_an_alarm_is_expanded_past_the_days_ahead(
     [
         ("TRIGGER:-P10D", timedelta(days=18, hours=28)),
         ("TRIGGER:-P60D", timedelta(days=35, hours=28)),
-        ("TRIGGER;VALUE=DATE-TIME:20260720T100000Z", timedelta(days=35, hours=28)),
+        ("TRIGGER;VALUE=DATE-TIME:20260720T100000Z", timedelta(days=42, hours=28)),
     ],
 )
 async def test_a_series_is_expanded_as_far_as_its_alarms_reach(
@@ -390,6 +392,130 @@ async def test_an_alarm_counted_from_the_end_fires_then(
     assert fired == []
 
     await _move_to(hass, freezer, NOW + timedelta(minutes=50))
+    assert len(fired) == 1
+
+
+@pytest.mark.parametrize(
+    ("dates", "trigger", "due"),
+    [
+        ("DTSTART:20260706T090000Z\nDTEND:20260706T100000Z", "TRIGGER:P1D", 25),
+        (
+            "DTSTART:20260707T050000Z\nDTEND:20260707T063000Z",
+            "TRIGGER;RELATED=END:PT1H",
+            23.5,
+        ),
+        (
+            "DTSTART:20260703T090000Z\nDTEND:20260703T100000Z\nRRULE:FREQ=DAILY;INTERVAL=3",
+            "TRIGGER:P1DT1H",
+            26,
+        ),
+        (
+            "DTSTART:20260707T050000Z\nDTEND:20260707T063000Z",
+            "TRIGGER;VALUE=DATE-TIME:20260707T073000Z",
+            23.5,
+        ),
+    ],
+    ids=["a_day_later", "past_midnight", "of_a_series", "at_a_fixed_time"],
+)
+async def test_an_alarm_after_the_day_of_its_event_fires(
+    hass: HomeAssistant, freezer, dates: str, trigger: str, due: float
+) -> None:
+    """Midnight in the test zone is 07:00 UTC."""
+    server = _server(f"{dates}\n{_alarm(trigger)}")
+    fired = await _setup(hass, server)
+
+    for hours in (15, 22, 23.25):
+        await _move_to(hass, freezer, NOW + timedelta(hours=hours))
+        await _poll(hass)
+    assert fired == []
+    await _move_to(hass, freezer, NOW + timedelta(hours=due))
+
+    assert len(fired) == 1
+
+
+async def test_an_alarm_at_a_fixed_time_names_the_occurrence_nearest_to_it(
+    hass: HomeAssistant, freezer
+) -> None:
+    calendar = _calendar(
+        events=[
+            _event(
+                "DTSTART:20260701T100000Z\nDTEND:20260701T110000Z\n"
+                "RRULE:FREQ=DAILY\n"
+                + _alarm("TRIGGER;VALUE=DATE-TIME:20260706T095600Z")
+            )
+        ]
+    )
+    fired = await _setup(hass, calendar)
+
+    await _move_to(hass, freezer, NOW + timedelta(hours=2))
+
+    (reminder,) = fired
+    assert datetime.fromisoformat(reminder.data["start"]) == datetime(
+        2026, 7, 6, 10, tzinfo=UTC
+    )
+
+
+@pytest.mark.parametrize(
+    ("dates", "at"),
+    [
+        ("DTSTART;VALUE=DATE:20260701\n", "20260706T130000Z"),
+        ("DTSTART:20260701T070000Z\nDTEND:20260701T210000Z\n", "20260706T200000Z"),
+        ("DTSTART:20260701T120000Z\nDURATION:P1D\n", "20260706T120000Z"),
+    ],
+    ids=["whole day", "until the evening", "end of one, start of the next"],
+)
+async def test_an_alarm_at_a_fixed_time_names_the_occurrence_it_falls_into(
+    hass: HomeAssistant, freezer, dates: str, at: str
+) -> None:
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    alarm = _alarm(f"TRIGGER;VALUE=DATE-TIME:{at}")
+    calendar = _calendar(events=[_event(f"{dates}RRULE:FREQ=DAILY\n{alarm}")])
+    fired = await _setup(hass, calendar)
+
+    await _move_to(hass, freezer, datetime.strptime(at, "%Y%m%dT%H%M%S%z"))
+
+    (reminder,) = fired
+    assert datetime.fromisoformat(reminder.data["start"]).day == 6
+
+
+async def test_an_alarm_at_a_fixed_time_beside_an_offset_due_then_fires_once(
+    hass: HomeAssistant, freezer
+) -> None:
+    calendar = _calendar(
+        events=[
+            _event(
+                "DTSTART:20260701T100000Z\nDTEND:20260701T110000Z\n"
+                "RRULE:FREQ=DAILY\n"
+                + _alarm("TRIGGER:-PT15M")
+                + "\n"
+                + _alarm("TRIGGER;VALUE=DATE-TIME:20260706T094500Z")
+            )
+        ]
+    )
+    fired = await _setup(hass, calendar)
+
+    await _move_to(hass, freezer, NOW + timedelta(minutes=105))
+
+    starts = [datetime.fromisoformat(each.data["start"]) for each in fired]
+    assert starts == [datetime(2026, 7, 6, 10, tzinfo=UTC)] * 2
+
+
+async def test_a_late_alarm_on_one_changed_occurrence_alone_fires(
+    hass: HomeAssistant, freezer
+) -> None:
+    dates = "DTSTART:20260705T150000Z\nDTEND:20260705T160000Z\n"
+    text = _event(
+        "DTSTART:20260704T150000Z\nDTEND:20260704T160000Z\nRRULE:FREQ=DAILY\n"
+    )
+    changed = _event(f"RECURRENCE-ID:20260705T150000Z\n{dates}{_alarm('TRIGGER:P1D')}")
+    override = changed.data[changed.data.index("BEGIN:VEVENT") :]
+    calendar = _calendar(
+        events=[stored(text.data.replace("END:VCALENDAR", override.rstrip()))]
+    )
+    fired = await _setup(hass, calendar)
+
+    await _move_to(hass, freezer, NOW + timedelta(hours=7))
+
     assert len(fired) == 1
 
 
@@ -848,3 +974,68 @@ async def test_a_repeat_without_a_delay_reminds_once(
     await _move_to(hass, freezer, datetime(2026, 7, 6, 9, 45, tzinfo=UTC))
 
     assert len(fired) == 1
+
+
+def _baikal(*events: Mock) -> Mock:
+    """A calendar on sabre, which refuses a window over one series that long."""
+    calendar = _calendar(events=events)
+    found = calendar.search.side_effect
+
+    def search(**kwargs):
+        if "start" in kwargs or "end" in kwargs:
+            raise ReportError(
+                "500 Internal Server Error <s:exception>"
+                "Sabre\\VObject\\Recur\\MaxInstancesExceededException</s:exception>"
+            )
+        return found(**kwargs)
+
+    calendar.search.side_effect = search
+    return calendar
+
+
+async def test_a_very_long_daily_series_leaves_a_calendar_on_baikal_readable(
+    hass: HomeAssistant, freezer
+) -> None:
+    calendar = _baikal(
+        _event("DTSTART:20160101T060000Z\nDURATION:PT15M\nRRULE:FREQ=DAILY", "pills"),
+        _event(
+            "DTSTART:20260706T090000Z\nDURATION:PT1H\n" + _alarm("TRIGGER:-PT15M"),
+            "dentist",
+        ),
+        _event("DTSTART:20260801T090000Z\nDURATION:PT1H", "later"),
+    )
+    fired = await _setup(hass, calendar)
+    entity = hass.data["entity_components"]["calendar"].get_entity("calendar.personal")
+
+    shown = await entity.async_get_events(hass, NOW, NOW + timedelta(days=1))
+    await _move_to(hass, freezer, datetime(2026, 7, 6, 8, 45, tzinfo=UTC))
+
+    assert hass.states.get("calendar.personal").state != STATE_UNAVAILABLE
+    assert {event.uid for event in shown} == {"pills", "dentist"}
+    assert [event.data["uid"] for event in fired] == ["dentist"]
+
+
+async def test_the_whole_calendar_is_read_with_etags_and_not_filtered_again() -> None:
+    from custom_components.ha_caldav.connection import UNFILTERED
+    from custom_components.ha_caldav.coordinator import search_events
+
+    calendar = _baikal(_event("DTSTART:20260706T090000Z\nDURATION:PT1H"))
+    props = [dav.GetEtag()]
+
+    search_events(calendar, NOW, None, props=props)
+
+    windowed, whole = (call.kwargs for call in calendar.search.call_args_list)
+    assert whole == {"event": True, "props": props, **UNFILTERED}
+    assert windowed == {**whole, "start": windowed["start"]}
+
+
+async def test_another_refused_search_is_not_asked_again(hass: HomeAssistant) -> None:
+    calendar = _calendar()
+    calendar.search.side_effect = ReportError("500 Internal Server Error")
+    await _setup(hass, calendar)
+
+    assert all(
+        "start" in call.kwargs
+        for call in calendar.search.call_args_list
+        if call.kwargs.get("event")
+    )

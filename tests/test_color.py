@@ -15,7 +15,7 @@ from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 import requests
 
 from custom_components.ha_caldav.calendar import COLOR_STATE
-from custom_components.ha_caldav.capability import Delegation
+from custom_components.ha_caldav.capability import CurrentUserPrivilegeSet, Delegation
 from custom_components.ha_caldav.color import (
     Collection,
     fetch_collections,
@@ -182,12 +182,15 @@ def test_fetch_collections_keeps_a_literal_percent_sequence() -> None:
     assert calendar_key("https://cloud.example.com/dav/a%2520b/") in collections
 
 
-def test_fetch_collections_asks_once_for_every_calendar() -> None:
+@pytest.mark.parametrize("rights", [True, False])
+def test_fetch_collections_asks_once_for_every_calendar(rights: bool) -> None:
     client = _client({"/dav/personal/": "#00679e"})
 
-    fetch_collections(client)
+    fetch_collections(client, rights=rights)
 
     home = client.principal.return_value.calendar_home_set
+    asked = [prop.tag for prop in home.get_properties.call_args.args[0]]
+    assert (CurrentUserPrivilegeSet.tag in asked) is rights
     assert home.get_properties.call_count == 1
     assert home.get_properties.call_args.kwargs["depth"] == 1
 

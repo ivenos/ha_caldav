@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from itertools import chain
 import logging
 import os
 from typing import Any
@@ -28,6 +29,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
+from homeassistant.helpers import entity_registry as er
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.selector import (
     NumberSelector,
@@ -40,7 +42,7 @@ from homeassistant.helpers.selector import (
 )
 import voluptuous as vol
 
-from .capability import account_calendars
+from .capability import Delegation, account_calendars
 from .connection import (
     UNREACHABLE,
     account_key,
@@ -50,6 +52,7 @@ from .connection import (
     display_name,
     distinctive,
     principal_key,
+    stored_principal,
     url_candidates,
     without_userinfo,
 )
@@ -68,6 +71,7 @@ from .const import (
     DEFAULT_TIMEOUT,
     DOMAIN,
 )
+from .coordinator import registered_key
 from .errors import NETWORK_ERRORS, rejected, without_tls
 from .options import account_settings, request_timeout
 
@@ -164,8 +168,11 @@ class HaCaldavConfigFlow(ConfigFlow, domain=DOMAIN):
             }
             if not cleaned.get(CONF_PASSWORD):
                 cleaned[CONF_PASSWORD] = entry.data[CONF_PASSWORD]
+            tested = cleaned
+            if cleaned[CONF_URL] == entry.data[CONF_URL]:
+                tested = {**cleaned, CONF_PRINCIPAL: entry.data.get(CONF_PRINCIPAL)}
             error, url, principal = await self.hass.async_add_executor_job(
-                _test_connection, cleaned, request_timeout(entry)
+                _test_connection, tested, request_timeout(entry)
             )
             if error is None:
                 unique_id = account_key(url, cleaned[CONF_USERNAME])
@@ -262,6 +269,8 @@ class HaCaldavOptionsFlow(OptionsFlowWithReload):
         """Initialize the options flow."""
         self._calendar: str | None = None
         self._choices: dict[str, str] | None = None
+        self._copies: set[str] = set()
+        self._complete = True
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -287,7 +296,14 @@ class HaCaldavOptionsFlow(OptionsFlowWithReload):
                 errors[CONF_CALENDARS] = "no_calendars"
             else:
                 return self.async_create_entry(
-                    data=_account_options(options, choices, user_input)
+                    data=_account_options(
+                        options,
+                        choices,
+                        user_input,
+                        self._known(),
+                        self._gone,
+                        self._complete,
+                    )
                 )
 
         fields: dict[Any, Any] = {}
@@ -392,6 +408,27 @@ class HaCaldavOptionsFlow(OptionsFlowWithReload):
             ),
         )
 
+    def _known(self) -> list[str]:
+        """Return the calendars loaded or with entities, as one left out at setup."""
+        registry = er.async_get(self.hass)
+        entry_id = self.config_entry.entry_id
+        keys = [
+            registered_key(entry_id, record.unique_id, record.domain)
+            for record in er.async_entries_for_config_entry(registry, entry_id)
+        ]
+        loaded = [calendar_key(item.calendar.url) for item in self._managed()]
+        return [
+            key
+            for key in dict.fromkeys([*loaded, *keys])
+            if key is not None and key not in self._copies
+        ]
+
+    def _gone(self, key: str) -> bool:
+        """Return whether the last color poll read the calendar's home without it."""
+        data = getattr(self.config_entry, "runtime_data", None)
+        found = data.colors.data if data is not None else None
+        return bool(found) and key.rpartition("/")[0] in found and key not in found
+
     def _managed(self) -> list[Any]:
         data = getattr(self.config_entry, "runtime_data", None)
         return list(data.calendars) if data is not None else []
@@ -407,9 +444,11 @@ class HaCaldavOptionsFlow(OptionsFlowWithReload):
         if data is None:
             return {}
         try:
-            self._choices = await self.hass.async_add_executor_job(
-                _calendar_choices, data.client
-            )
+            (
+                self._choices,
+                self._copies,
+                self._complete,
+            ) = await self.hass.async_add_executor_job(_calendar_choices, data.client)
         except Exception as err:  # noqa: BLE001
             # As broad as the setup path: the options have to stay reachable
             # while the server misbehaves.
@@ -464,25 +503,38 @@ def _selected_keys(options: Mapping[str, Any], choices: dict[str, str]) -> list[
 
 
 def _account_options(
-    options: Mapping[str, Any], choices: dict[str, str], user_input: Mapping[str, Any]
+    options: Mapping[str, Any],
+    choices: dict[str, str],
+    user_input: Mapping[str, Any],
+    known: list[str],
+    gone: Callable[[str], bool],
+    complete: bool,
 ) -> dict[str, Any]:
     """Return the options to store after the account step.
 
     The calendars field is absent while the server is unreachable. A calendar
     the server left out of this one listing must not read as deselected, and
-    ticking every calendar goes back to following the server.
+    ticking every calendar that isn't gone goes back to following the server.
+    A selection left as it was shown stays when the listing wasn't complete.
     """
     merged = {**options, **user_input}
     submitted = user_input.get(CONF_CALENDARS)
     if submitted is None:
         return merged
     names = set(choices.values())
+    stored = options.get(CONF_CALENDARS)
     unlisted = [
         item
-        for item in options.get(CONF_CALENDARS) or []
-        if item not in choices and item not in names
+        for item in stored or known
+        if item not in choices
+        and item not in names
+        and (item in known or "/" not in item)
     ]
-    if set(submitted) >= set(choices) and not unlisted:
+    untouched = set(submitted) == set(_selected_keys(options, choices))
+    held = stored and (
+        not all(gone(item) for item in unlisted) or (untouched and not complete)
+    )
+    if set(submitted) >= set(choices) and not held:
         del merged[CONF_CALENDARS]
     else:
         merged[CONF_CALENDARS] = [*submitted, *unlisted]
@@ -531,12 +583,23 @@ def _cleaned(user_input: Mapping[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def _calendar_choices(client: caldav.DAVClient) -> dict[str, str]:
-    """Return key -> display name for every calendar on the account."""
-    return {
-        calendar_key(calendar.url): display_name(calendar)
-        for calendar in account_calendars(client)[0]
+def _calendar_choices(
+    client: caldav.DAVClient,
+) -> tuple[dict[str, str], set[str], bool]:
+    """Return key -> display name for every calendar, and the keys of SOGo's copies.
+
+    Last, whether the server listed every delegated calendar too.
+    """
+    calendars, delegations = account_calendars(client)
+    choices = {
+        calendar_key(calendar.url): display_name(calendar) for calendar in calendars
     }
+    copies = {copy for item in delegations or [] for copy in item.copies}
+    return choices, copies, _all_listed(delegations)
+
+
+def _all_listed(delegations: list[Delegation] | None) -> bool:
+    return delegations is not None and all(item.listed for item in delegations)
 
 
 def _listing(
@@ -556,7 +619,7 @@ def _listing(
         return None
     finally:
         client.close()
-    if delegations is None or not all(item.listed for item in delegations):
+    if not _all_listed(delegations):
         return None
     return calendars
 
@@ -627,7 +690,11 @@ def _test_connection(
     kwargs = connection_kwargs(user_input, timeout)
     error = "cannot_connect"
     unexpected: Exception | None = None
-    for url in url_candidates(entered, kwargs):
+    candidates = chain(
+        url_candidates(entered, kwargs),
+        (url for url in stored_principal(user_input) if error != "invalid_auth"),
+    )
+    for url in candidates:
         candidate_error = "cannot_connect"
         unreachable = False
         client = build_client(

@@ -1,17 +1,23 @@
+from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
+from caldav.davclient import requests
 from caldav.elements import dav
-from caldav.lib.error import DAVError, NotFoundError
+from caldav.lib.error import AuthorizationError, DAVError, NotFoundError
 from caldav.lib.url import URL
-from conftest import written_through
+from conftest import propfind_answer, written_through
 from homeassistant.util import dt as dt_util
-from icalendar import Calendar as ICalendar, vRecur
+from icalendar import Calendar as ICalendar, Event as ICalEvent, vRecur
 import pytest
 import recurring_ical_events
 import vobject
 
+from custom_components.ha_caldav.capability import CurrentUserPrivilegeSet
 from custom_components.ha_caldav.coordinator import to_event
 from custom_components.ha_caldav.errors import Refused
 from custom_components.ha_caldav.recurrence import (
@@ -304,6 +310,9 @@ class FakeEvent:
         # out; a string is put through vcal.fix, which rewrites the object.
         self._instance = value
         self.data = value.to_ical().decode("utf-8")
+
+    def get_properties(self, *_args: object, **_kwargs: object) -> Mock:
+        return propfind_answer({self.url: {CurrentUserPrivilegeSet.tag: None}})
 
     def load(self) -> None:
         # caldav replaces the document before it records the etag.
@@ -1886,8 +1895,26 @@ END:VCALENDAR
 """
 
 
+DATE_PAST_THE_END = """BEGIN:VEVENT
+UID:ends-1
+DTSTAMP:20260101T000000Z
+RECURRENCE-ID:20260810T090000Z
+DTSTART:20260811T090000Z
+DTEND:20260811T100000Z
+SUMMARY:Standup
+END:VEVENT
+"""
+
+
+def _with_a_date_past_the_end() -> FakeCalendar:
+    end = "END:VCALENDAR"
+    return FakeCalendar(
+        ENDS_ON_CUT_SERIES.replace(end, f"{DATE_PAST_THE_END}{end}"),
+    )
+
+
 def test_a_cut_past_the_rules_own_end_leaves_until_alone() -> None:
-    calendar = FakeCalendar(ENDS_ON_CUT_SERIES)
+    calendar = _with_a_date_past_the_end()
 
     delete_event(
         calendar,
@@ -1896,8 +1923,44 @@ def test_a_cut_past_the_rules_own_end_leaves_until_alone() -> None:
         this_and_future=True,
     )
 
-    rrule = _master(calendar.event.stored())["RRULE"]
-    assert rrule["UNTIL"][0] == datetime(2026, 7, 20, 9, 0, tzinfo=UTC)
+    (series,) = calendar.event.stored().walk("VEVENT")
+    assert series["RRULE"]["UNTIL"][0] == datetime(2026, 7, 20, 9, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("day", ["2026-07-27", "2026-08-10"])
+@pytest.mark.parametrize("end", ["UNTIL=20260720T090000Z", "COUNT=3"])
+@pytest.mark.parametrize("delete", [False, True])
+def test_a_date_past_the_end_of_a_series_is_refused(
+    day: str, end: str, delete: bool
+) -> None:
+    ics = ENDS_ON_CUT_SERIES.replace("UNTIL=20260720T090000Z", end)
+    calendar = FakeCalendar(ics)
+    before = calendar.event.data
+
+    with pytest.raises(Refused) as raised:
+        if delete:
+            delete_event(calendar, "ends-1", f"{day} 09:00:00+00:00", True)
+        else:
+            changes = {"summary": "Later"}
+            update_event(calendar, "ends-1", changes, f"{day} 09:00:00+00:00", True)
+
+    assert raised.value.key == "occurrence_not_found"
+    assert (calendar.event.data, calendar.created) == (before, [])
+
+
+def test_a_changed_date_past_the_end_of_the_rule_starts_no_series() -> None:
+    calendar = _with_a_date_past_the_end()
+
+    with pytest.raises(Refused, match="occurrence_not_found"):
+        update_event(
+            calendar,
+            "ends-1",
+            {"summary": "Later"},
+            "2026-08-10 09:00:00+00:00",
+            True,
+        )
+
+    assert not calendar.created
 
 
 ENDS_ON_CUT_SERIES = """BEGIN:VCALENDAR
@@ -3065,7 +3128,7 @@ def test_a_dense_rule_is_refused_on_every_walk_it_needs(
 
 
 @pytest.mark.parametrize("this_and_future", [False, True])
-def test_deleting_from_a_dense_series_does_not_walk_it(this_and_future: bool) -> None:
+def test_dates_can_be_deleted_from_a_dense_series(this_and_future: bool) -> None:
     calendar = FakeCalendar(DENSE)
 
     delete_event(
@@ -3119,7 +3182,7 @@ def test_the_uid_of_a_split_all_day_series_does_not_move_with_the_zone(
         dt_util.set_default_time_zone(previous)
 
     tail = _only_vevent(calendar.created[0].data)
-    assert str(tail["UID"]) == "allday-1-20260709T000000"
+    assert str(tail["UID"]).startswith("allday-1-20260709T000000-")
 
 
 def test_a_split_tail_carries_the_uid_of_the_instant_it_starts_at() -> None:
@@ -3134,7 +3197,7 @@ def test_a_split_tail_carries_the_uid_of_the_instant_it_starts_at() -> None:
     )
 
     tail = _only_vevent(calendar.created[0].data)
-    assert str(tail["UID"]) == "timed-1-20260713T090000Z"
+    assert str(tail["UID"]).startswith("timed-1-20260713T090000Z-")
 
 
 def test_a_tail_whose_rule_does_not_produce_its_own_start_is_refused() -> None:
@@ -4291,6 +4354,7 @@ def test_a_new_organizer_for_the_series_reaches_its_exceptions() -> None:
 
     for vevent in calendar.event.stored().walk("VEVENT"):
         assert str(vevent["ORGANIZER"]) == "mailto:new@example.com"
+        assert int(vevent["SEQUENCE"]) == 1
 
 
 INVITED_SERIES = TIMED_SERIES.replace(
@@ -5092,7 +5156,8 @@ def test_another_time_zone_for_a_series_asks_the_others_again() -> None:
 def test_a_new_end_or_rule_asks_the_others_again_but_not_on_an_untouched_exception(
     data: dict,
 ) -> None:
-    calendar = FakeCalendar(ORGANIZED_SERIES.replace("20260803", "20260720"))
+    ics = ORGANIZED_SERIES.replace("20260803T12", "20260803T13")
+    calendar = FakeCalendar(ics.replace("20260803", "20260720"))
 
     update_event(calendar, "invite-1", data, addresses=ME)
 
@@ -6369,7 +6434,7 @@ def test_another_day_the_monthly_rule_does_not_give_is_refused_in_any_spelling(
     start = datetime(2026, 11, 3, 9, tzinfo=BERLIN)
     part = {}
     if later:
-        slot = "2026-12-07" if "MO" in stored else "2026-12-02"
+        slot = "2026-12-07" if "BYDAY" in stored else "2026-12-02"
         start = datetime(2026, 12, 9, 9, tzinfo=BERLIN)
         part = {"recurrence_id": f"{slot} 09:00:00+01:00", "this_and_future": True}
 
@@ -6982,3 +7047,1960 @@ def test_a_new_length_from_a_changed_first_occurrence_asks_its_attendees_again()
 
     [moved] = _overrides(calendar.event.stored())
     assert moved["ATTENDEE"].params["PARTSTAT"] == "NEEDS-ACTION"
+
+
+def test_a_later_split_at_the_same_date_leaves_the_series_split_off_before() -> None:
+    def split(ics: str, summary: str) -> str:
+        calendar = FakeCalendar(ics)
+        update_event(
+            calendar,
+            "timed-1",
+            {"summary": summary},
+            recurrence_id=SECOND_OCCURRENCE,
+            this_and_future=True,
+        )
+        return calendar.created[0].url
+
+    first = split(TIMED_SERIES, "Course B")
+    extended = TIMED_SERIES.replace("DTSTAMP:2026", "DTSTAMP:2027")
+
+    assert split(TIMED_SERIES, "Course B") == first
+    assert split(TIMED_SERIES, "Course C") == first
+    assert split(extended, "Course B") != first
+
+
+@pytest.mark.parametrize("mark", ["-20260601T090000Z", "-20260601T090000Z-0a1b2c3d"])
+def test_a_series_split_off_before_gets_a_uid_no_longer_than_that(mark: str) -> None:
+    calendar = FakeCalendar(TIMED_SERIES.replace("timed-1", f"timed-1{mark}"))
+
+    update_event(
+        calendar,
+        f"timed-1{mark}",
+        {"summary": "Course B"},
+        recurrence_id=SECOND_OCCURRENCE,
+        this_and_future=True,
+    )
+
+    (uid,) = _uids(calendar.created[0].stored())
+    assert uid.startswith("timed-1-20260713T090000Z-")
+    assert len(uid) == len("timed-1-20260713T090000Z-0a1b2c3d")
+
+
+def test_a_floating_series_moved_onto_a_gap_keeps_its_deleted_dates() -> None:
+    ny = ZoneInfo("America/New_York")
+    calendar = FakeCalendar(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n"
+        "BEGIN:VEVENT\r\nUID:float-1\r\nDTSTAMP:20260101T000000Z\r\n"
+        "DTSTART:20260308T000000\r\nDTEND:20260308T010000\r\n"
+        "RRULE:FREQ=WEEKLY;COUNT=12\r\nEXDATE:20260510T000000\r\n"
+        "SUMMARY:Backup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    previous = dt_util.get_default_time_zone()
+    dt_util.set_default_time_zone(ny)
+    try:
+        update_event(
+            calendar,
+            "float-1",
+            {
+                "dtstart": datetime(2026, 3, 8, 2, tzinfo=ny),
+                "dtend": datetime(2026, 3, 8, 3, tzinfo=ny),
+            },
+        )
+    finally:
+        dt_util.set_default_time_zone(previous)
+
+    assert _exdates(_master(calendar.event.stored())) == [datetime(2026, 5, 10, 2)]
+
+
+def test_an_all_day_series_drops_the_duration_of_a_timed_exception() -> None:
+    calendar = FakeCalendar(
+        TIMED_SERIES.replace(
+            "END:VCALENDAR",
+            "BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
+            "RECURRENCE-ID:20260713T090000Z\nDTSTART:20260713T110000Z\n"
+            "DURATION:PT1H\nSUMMARY:Later\nEND:VEVENT\nEND:VCALENDAR",
+        )
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {"dtstart": date(2026, 7, 6), "dtend": date(2026, 7, 7)},
+    )
+
+    (override,) = _overrides(calendar.event.stored())
+    assert "DURATION" not in override
+    assert override["DTEND"].dt == date(2026, 7, 14)
+
+
+def test_a_change_from_a_moved_first_date_on_is_a_new_version_of_that_date() -> None:
+    calendar = FakeCalendar(
+        ORGANIZED_SERIES.replace(
+            "RECURRENCE-ID:20260803T090000Z", "RECURRENCE-ID:20260706T090000Z"
+        ).replace("20260803T", "20260706T")
+    )
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"summary": "Renamed"},
+        recurrence_id="2026-07-06 09:00:00+00:00",
+        this_and_future=True,
+        addresses=ME,
+    )
+
+    first = next(
+        item
+        for item in _overrides(calendar.event.stored())
+        if item["RECURRENCE-ID"].dt == datetime(2026, 7, 6, 9, tzinfo=UTC)
+    )
+    assert int(first["SEQUENCE"]) == 1
+
+
+INVITED_WITH_EXCEPTION = ORGANIZED_SERIES.replace(
+    "ORGANIZER:mailto:me@", "ORGANIZER:mailto:boss@"
+)
+WITHOUT_ATTENDEES = "".join(
+    line
+    for line in ORGANIZED_SERIES.splitlines(keepends=True)
+    if not line.startswith(("ORGANIZER", "ATTENDEE"))
+)
+SOGO = "https://dav.test/SOGo/dav/me/Calendar/personal/invite-1.ics"
+MOVED_DATE = "2026-08-03 09:00:00+00:00"
+
+
+def _written(calendar: FakeCalendar, url: str) -> list[ICalendar]:
+    """Return every write of the stored event, on a server that checks its version."""
+    event, writes = calendar.event, []
+    event.url = url
+    held = event.data
+
+    def load() -> None:
+        event.icalendar_instance = ICalendar.from_ical(held)
+        event.props = {dav.GetEtag.tag: f'"{len(writes)}"'}
+
+    def put(_url, body, headers=None):
+        nonlocal held
+        if (headers or {}).get("If-Match") != f'"{len(writes)}"':
+            return SimpleNamespace(status=412)
+        held = body
+        writes.append(ICalendar.from_ical(body))
+        return SimpleNamespace(status=204)
+
+    event.load = load
+    event.client = SimpleNamespace(put=put, request=event.client.request)
+    load()
+    return writes
+
+
+@pytest.mark.parametrize(
+    ("url", "sequences"),
+    [(SOGO, [0, 1]), ("https://dav.test/cal/invite-1.ics", [1])],
+    ids=["sogo", "other"],
+)
+@pytest.mark.parametrize(
+    "change", ["rename", "delete_one", "delete_future", "change_future"]
+)
+def test_sogo_gets_a_change_to_a_series_with_exceptions_twice(
+    url: str, sequences: list[int], change: str
+) -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, url)
+
+    if change == "rename":
+        update_event(calendar, "invite-1", {"summary": "Renamed"}, addresses=ME)
+    elif change == "change_future":
+        update_event(
+            calendar,
+            "invite-1",
+            {"summary": "Renamed"},
+            recurrence_id="2026-08-10 09:00:00+00:00",
+            this_and_future=True,
+            addresses=ME,
+        )
+    else:
+        delete_event(
+            calendar,
+            "invite-1",
+            SECOND_OCCURRENCE,
+            this_and_future=change == "delete_future",
+            addresses=ME,
+        )
+
+    masters = [_master(write) for write in writes]
+    assert [int(master.get("SEQUENCE", 0)) for master in masters] == sequences
+
+
+@pytest.mark.parametrize(
+    ("ics", "data", "recurrence_id"),
+    [
+        (ORGANIZED_SERIES, {"summary": "Renamed"}, MOVED_DATE),
+        (ORGANIZED_SERIES, {"alarms": [10]}, None),
+        (INVITED_SERIES, {"summary": "Renamed"}, None),
+        (INVITED_WITH_EXCEPTION, {"summary": "Renamed"}, None),
+        (INVITED_WITH_EXCEPTION, {"description": "Notes"}, MOVED_DATE),
+        (ORGANIZED_SERIES, {"alarms": [10]}, MOVED_DATE),
+        (WITHOUT_ATTENDEES, {"summary": "Renamed"}, None),
+    ],
+    ids=[
+        "exception",
+        "alarm",
+        "no_exceptions",
+        "invited",
+        "invited_date",
+        "alarm_of_a_date",
+        "no_attendees",
+    ],
+)
+def test_sogo_gets_other_changes_once(
+    ics: str, data: dict, recurrence_id: str | None
+) -> None:
+    calendar = FakeCalendar(ics)
+    writes = _written(calendar, SOGO)
+    uid = next(iter(_uids(calendar.event.stored())))
+
+    update_event(calendar, uid, data, recurrence_id=recurrence_id, addresses=ME)
+
+    assert len(writes) == 1
+
+
+def test_an_invited_account_declines_a_changed_date_it_deletes_on_sogo() -> None:
+    calendar = FakeCalendar(INVITED_WITH_EXCEPTION)
+    writes = _written(calendar, SOGO)
+
+    delete_event(calendar, "invite-1", MOVED_DATE, addresses=ME)
+
+    (stored,) = writes
+    (override,) = _overrides(stored)
+    assert str(override["STATUS"]) == "CANCELLED"
+    assert _replies(override)["mailto:me@example.com"] == "DECLINED"
+    assert _replies(_master(stored))["mailto:me@example.com"] == "ACCEPTED"
+    assert _exdates(_master(stored)) == []
+
+
+def test_an_invited_account_declines_any_date_of_a_series_with_exceptions_on_sogo() -> (
+    None
+):
+    calendar = FakeCalendar(INVITED_WITH_EXCEPTION)
+    writes = _written(calendar, SOGO)
+
+    delete_event(calendar, "invite-1", SECOND_OCCURRENCE, addresses=ME)
+
+    (stored,) = writes
+    slot = datetime(2026, 7, 13, 9, tzinfo=UTC)
+    (deleted,) = [v for v in _overrides(stored) if v["RECURRENCE-ID"].dt == slot]
+    assert str(deleted["STATUS"]) == "CANCELLED"
+    assert _replies(deleted)["mailto:me@example.com"] == "DECLINED"
+    assert _exdates(_master(stored)) == []
+
+
+def test_an_account_invited_to_single_dates_declines_the_one_it_deletes_on_sogo() -> (
+    None
+):
+    head, exception = INVITED_WITH_EXCEPTION.split("END:VEVENT\n", 1)
+    preamble = head[: head.index("BEGIN:VEVENT")]
+    other = exception.replace("20260803T", "20260810T")
+    calendar = FakeCalendar(preamble + exception.replace("END:VCALENDAR\n", "") + other)
+    writes = _written(calendar, SOGO)
+
+    delete_event(calendar, "invite-1", MOVED_DATE, addresses=ME)
+    delete_event(calendar, "invite-1", "2026-08-10 09:00:00+00:00", addresses=ME)
+
+    (stored,) = writes
+    assert {
+        item["RECURRENCE-ID"].dt.day: _replies(item)["mailto:me@example.com"]
+        for item in _overrides(stored)
+    } == {3: "DECLINED", 10: "ACCEPTED"}
+    assert calendar.event.deleted
+
+
+def test_an_invited_account_removes_a_changed_date_it_deletes_elsewhere() -> None:
+    calendar = FakeCalendar(INVITED_WITH_EXCEPTION)
+    writes = _written(calendar, "https://dav.test/cal/invite-1.ics")
+
+    delete_event(calendar, "invite-1", MOVED_DATE, addresses=ME)
+
+    (stored,) = writes
+    assert _overrides(stored) == []
+    assert _exdates(_master(stored)) == [datetime(2026, 8, 3, 9, tzinfo=UTC)]
+
+
+def _day(slot: Any) -> str:
+    return f"{slot.dt:%m%d}" if slot else "series"
+
+
+def _sogo(ics: str) -> tuple[FakeCalendar, dict[str, str]]:
+    """Return an invited calendar that passes answers on as SOGo does, and those.
+
+    It compares from the last component up, takes the first changed exception,
+    and the series only without one. An answer loses its RSVP once stored, and
+    a write gets one wherever it is missing.
+    """
+    calendar = FakeCalendar(ics)
+    event, answers, version = calendar.event, {}, 0
+    event.url = SOGO
+    held = event.data
+
+    def load() -> None:
+        event.icalendar_instance = ICalendar.from_ical(held)
+        event.props = {dav.GetEtag.tag: f'"{version}"'}
+
+    def lines(component: Any) -> dict[str, Any]:
+        return {str(line): line for line in component["ATTENDEE"]}
+
+    def shown(component: Any) -> Any:
+        return [
+            (key, line.params["PARTSTAT"], line.params.get("RSVP", "").upper())
+            for key, line in sorted(lines(component).items())
+        ]
+
+    def put(_url, body, headers=None):
+        nonlocal held, version
+        if (headers or {}).get("If-Match") != f'"{version}"':
+            return SimpleNamespace(status=412)
+        old = {
+            _day(item.get("RECURRENCE-ID")): item
+            for item in ICalendar.from_ical(held).walk("VEVENT")
+        }
+        written = ICalendar.from_ical(body)
+        new = {_day(item.get("RECURRENCE-ID")): item for item in written.walk("VEVENT")}
+        for item in new.values():
+            for line in lines(item).values():
+                line.params.setdefault("RSVP", "TRUE")
+        changed = "series"
+        for day, item in reversed(new.items()):
+            if day != "series" and (day not in old or shown(old[day]) != shown(item)):
+                changed = day
+                break
+        me = lines(new[changed])["mailto:me@example.com"]
+        answers[changed] = str(me.params["PARTSTAT"])
+        del me.params["RSVP"]
+        held, version = written.to_ical().decode(), version + 1
+        return SimpleNamespace(status=204)
+
+    event.load = load
+    event.client = SimpleNamespace(put=put, request=event.client.request)
+    load()
+    return calendar, answers
+
+
+INVITED_ON_SOGO = INVITED_WITH_EXCEPTION.replace("PARTSTAT=", "RSVP=TRUE;PARTSTAT=")
+
+
+def test_sogo_gets_an_answer_for_the_series_and_for_each_exception() -> None:
+    head, exception = INVITED_ON_SOGO.split("END:VEVENT\n", 1)
+    exception = exception.replace("END:VCALENDAR\n", "")
+    later = exception.replace("20260803T", "20260810T")
+    calendar, answers = _sogo(f"{head}END:VEVENT\n{later}{exception}END:VCALENDAR\n")
+
+    respond_to_invitation(calendar, "invite-1", "TENTATIVE", ME)
+
+    assert answers == {
+        "series": "TENTATIVE",
+        "0803": "TENTATIVE",
+        "0810": "TENTATIVE",
+    }
+
+
+def test_sogo_gets_every_answer_to_single_dates_and_every_deletion() -> None:
+    calendar, answers = _sogo(INVITED_ON_SOGO)
+
+    for day, partstat in (
+        ("07-13", "DECLINED"),
+        ("07-20", "DECLINED"),
+        ("08-03", "TENTATIVE"),
+        ("07-13", "ACCEPTED"),
+    ):
+        respond_to_invitation(
+            calendar, "invite-1", partstat, ME, f"2026-{day} 09:00:00+00:00"
+        )
+        calendar.event.load()
+    given = dict(answers)
+    delete_event(calendar, "invite-1", "2026-07-20 09:00:00+00:00", addresses=ME)
+    calendar.event.load()
+    delete_event(calendar, "invite-1", "2026-07-27 09:00:00+00:00", addresses=ME)
+    calendar.event.load()
+    delete_event(calendar, "invite-1", SECOND_OCCURRENCE, addresses=ME)
+
+    assert given == {"0713": "ACCEPTED", "0720": "DECLINED", "0803": "TENTATIVE"}
+    assert answers == {**given, "0713": "DECLINED", "0727": "DECLINED"}
+
+
+def test_an_answer_to_a_series_sogo_would_not_pass_on_is_refused() -> None:
+    calendar, answers = _sogo(INVITED_ON_SOGO)
+    respond_to_invitation(calendar, "invite-1", "DECLINED", ME, SECOND_OCCURRENCE)
+    calendar.event.load()
+    given = dict(answers)
+
+    with pytest.raises(Refused, match="series_answer_not_passed_on"):
+        respond_to_invitation(calendar, "invite-1", "ACCEPTED", ME)
+
+    assert answers == given == {"0713": "DECLINED"}
+
+
+def test_an_answer_to_a_series_elsewhere_is_written_after_one_to_a_date() -> None:
+    calendar = FakeCalendar(INVITED_WITH_EXCEPTION)
+
+    respond_to_invitation(calendar, "invite-1", "DECLINED", ME, SECOND_OCCURRENCE)
+    respond_to_invitation(calendar, "invite-1", "TENTATIVE", ME)
+
+    assert {
+        _replies(item)["mailto:me@example.com"]
+        for item in calendar.event.stored().walk("VEVENT")
+    } == {"TENTATIVE"}
+
+
+# One date bob answered, which a server stores as a copy of the series.
+ANSWERED_DATE = (
+    ORGANIZED_SERIES.replace("Planning moved", "Planning")
+    .replace("20260803T11", "20260803T09")
+    .replace("20260803T12", "20260803T10")
+)
+
+
+@pytest.mark.parametrize(
+    ("data", "shown"),
+    [
+        ({"summary": "Review"}, {"SUMMARY": b"Review"}),
+        ({"location": "Room 2"}, {"LOCATION": b"Room 2"}),
+        ({"description": "Agenda"}, {"DESCRIPTION": b"Agenda"}),
+        ({"status": "CANCELLED"}, {"STATUS": b"CANCELLED"}),
+        ({"categories": ["Work"]}, {"CATEGORIES": b"Work"}),
+        (
+            {"dtend": datetime(2026, 7, 6, 10, 30, tzinfo=UTC)},
+            {"DTSTART": b"20260803T090000Z", "DTEND": b"20260803T103000Z"},
+        ),
+    ],
+    ids=["summary", "location", "description", "canceled", "categories", "end"],
+)
+@pytest.mark.parametrize("from_later_on", [False, True])
+def test_a_change_to_a_series_reaches_a_date_someone_only_answered(
+    data: dict, shown: dict, from_later_on: bool
+) -> None:
+    calendar = FakeCalendar(ANSWERED_DATE)
+    scope = {}
+    if from_later_on:
+        scope = {"recurrence_id": SECOND_OCCURRENCE, "this_and_future": True}
+        if "dtend" in data:
+            data = {
+                "dtstart": datetime(2026, 7, 13, 9, tzinfo=UTC),
+                "dtend": datetime(2026, 7, 13, 10, 30, tzinfo=UTC),
+            }
+
+    update_event(calendar, "invite-1", data, addresses=ME, **scope)
+
+    event = calendar.created[0] if from_later_on else calendar.event
+    (override,) = _overrides(event.stored())
+    assert {key: override[key].to_ical() for key in shown} == shown
+
+
+def test_a_change_to_a_series_leaves_what_a_date_has_of_its_own() -> None:
+    ics = ORGANIZED_SERIES.replace("20260803T12", "20260803T13").replace(
+        "SUMMARY:Planning moved", "SUMMARY:Planning moved\nLOCATION:Room 1"
+    )
+    calendar = FakeCalendar(ics)
+
+    update_event(
+        calendar,
+        "invite-1",
+        {
+            "summary": "Review",
+            "location": "Room 2",
+            "dtend": datetime(2026, 7, 6, 10, 30, tzinfo=UTC),
+        },
+        addresses=ME,
+    )
+
+    (override,) = _overrides(calendar.event.stored())
+    assert str(override["SUMMARY"]) == "Planning moved"
+    assert str(override["LOCATION"]) == "Room 1"
+    assert override["DTEND"].dt == datetime(2026, 8, 3, 13, tzinfo=UTC)
+    assert "SEQUENCE" not in override
+
+
+def test_canceling_a_series_cancels_a_date_with_a_status_of_its_own() -> None:
+    calendar = FakeCalendar(
+        ORGANIZED_SERIES.replace(
+            "SUMMARY:Planning moved", "SUMMARY:Planning moved\nSTATUS:TENTATIVE"
+        )
+    )
+
+    update_event(calendar, "invite-1", {"status": "CANCELLED"}, addresses=ME)
+
+    (override,) = _overrides(calendar.event.stored())
+    assert str(override["STATUS"]) == "CANCELLED"
+
+
+def test_the_guests_added_to_and_taken_off_a_series_are_on_its_changed_dates() -> None:
+    ics = ORGANIZED_SERIES.replace(
+        "SUMMARY:Planning moved",
+        "ATTENDEE;PARTSTAT=ACCEPTED:mailto:guest@example.com\nSUMMARY:Planning moved",
+    )
+    calendar = FakeCalendar(ics)
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"attendees": ["me@example.com", "carol@example.com"]},
+        addresses=ME,
+    )
+
+    (override,) = _overrides(calendar.event.stored())
+    assert _replies(override) == {
+        "mailto:me@example.com": "ACCEPTED",
+        "mailto:guest@example.com": "ACCEPTED",
+        "mailto:carol@example.com": "NEEDS-ACTION",
+    }
+    assert int(override["SEQUENCE"]) == 1
+
+
+def test_sogo_hears_of_a_guest_taken_off_a_series_after_its_changed_dates() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+
+    update_event(calendar, "invite-1", {"attendees": ["me@example.com"]}, addresses=ME)
+
+    me, bob = "mailto:me@example.com", "mailto:bob@example.com"
+    assert [set(_replies(_master(write))) for write in writes] == [{me, bob}, {me}]
+    assert [set(_replies(_overrides(write)[0])) for write in writes] == [{me}, {me}]
+
+
+def test_sogo_hears_of_the_last_guest_taken_off_a_series() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+
+    update_event(calendar, "invite-1", {"attendees": []}, addresses=ME)
+
+    first, second = (_master(write) for write in writes)
+    assert "mailto:bob@example.com" in _replies(first)
+    assert "ATTENDEE" not in second
+
+
+def test_a_guest_taken_off_one_date_stays_off_it_when_another_is_invited() -> None:
+    bob = "ATTENDEE;PARTSTAT=DECLINED:mailto:bob@example.com\n"
+    calendar = FakeCalendar(ORGANIZED_SERIES.replace(bob, ""))
+    everyone = ["me@example.com", "bob@example.com", "carol@example.com"]
+
+    update_event(calendar, "invite-1", {"attendees": everyone}, addresses=ME)
+
+    (override,) = _overrides(calendar.event.stored())
+    assert set(_replies(override)) == {
+        "mailto:me@example.com",
+        "mailto:carol@example.com",
+    }
+
+
+def test_a_longer_series_asks_again_on_a_date_it_makes_longer() -> None:
+    ics = ANSWERED_DATE.replace("DTEND:20260803T100000Z", "DURATION:PT1H")
+    calendar = FakeCalendar(ics)
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"dtend": datetime(2026, 7, 6, 10, 30, tzinfo=UTC)},
+        addresses=ME,
+    )
+
+    (override,) = _overrides(calendar.event.stored())
+    assert override["DTEND"].dt == datetime(2026, 8, 3, 10, 30, tzinfo=UTC)
+    assert "DURATION" not in override
+    assert _answers(override) == ASKED_AGAIN
+
+
+def test_a_date_with_a_reminder_of_its_own_keeps_it() -> None:
+    alarm = "BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:x\nTRIGGER:-PT1H\nEND:VALARM\n"
+    ics = ORGANIZED_SERIES.replace(
+        "SUMMARY:Planning moved\n", f"SUMMARY:Planning moved\n{alarm}"
+    )
+    calendar = FakeCalendar(ics)
+
+    update_event(calendar, "invite-1", {"alarms": [10]}, addresses=ME)
+
+    (override,) = _overrides(calendar.event.stored())
+    assert [each["TRIGGER"].dt for each in override.walk("VALARM")] == [
+        timedelta(hours=-1)
+    ]
+
+
+def test_a_new_reminder_of_a_series_is_on_its_changed_dates_too() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+
+    update_event(calendar, "invite-1", {"alarms": [10]}, addresses=ME)
+
+    (override,) = _overrides(calendar.event.stored())
+    (alarm,) = override.walk("VALARM")
+    assert alarm["TRIGGER"].dt == timedelta(minutes=-10)
+    assert "SEQUENCE" not in override
+
+
+def test_a_series_made_tentative_leaves_a_canceled_date_canceled() -> None:
+    calendar = FakeCalendar(
+        ORGANIZED_SERIES.replace(
+            "SUMMARY:Planning moved", "SUMMARY:Planning moved\nSTATUS:CANCELLED"
+        )
+    )
+
+    update_event(calendar, "invite-1", {"status": "TENTATIVE"}, addresses=ME)
+
+    (override,) = _overrides(calendar.event.stored())
+    assert str(override["STATUS"]) == "CANCELLED"
+
+
+def test_a_guest_of_one_date_invited_to_the_series_keeps_the_answer_to_it() -> None:
+    calendar = FakeCalendar(
+        ORGANIZED_SERIES.replace(
+            "SUMMARY:Planning moved",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:guest@example.com\n"
+            "SUMMARY:Planning moved",
+        )
+    )
+    everyone = ["me@example.com", "bob@example.com", "guest@example.com"]
+
+    update_event(calendar, "invite-1", {"attendees": everyone}, addresses=ME)
+
+    (override,) = _overrides(calendar.event.stored())
+    assert _replies(override)["mailto:guest@example.com"] == "ACCEPTED"
+
+
+def test_a_formatted_text_of_one_date_is_its_own() -> None:
+    formatted = 'DESCRIPTION;ALTREP="data:text/html,%3Cb%3EAgenda%3C%2Fb%3E":Agenda'
+    calendar = FakeCalendar(
+        ORGANIZED_SERIES.replace("SUMMARY:Planning\n", "DESCRIPTION:Agenda\n").replace(
+            "SUMMARY:Planning moved", formatted
+        )
+    )
+
+    update_event(calendar, "invite-1", {"description": "None yet"}, addresses=ME)
+
+    (override,) = _overrides(calendar.event.stored())
+    assert str(override["DESCRIPTION"]) == "Agenda"
+
+
+@pytest.mark.parametrize(
+    ("series", "exception"),
+    [
+        ("DESCRIPTION:Planning", "DESCRIPTION:Planning moved"),
+        ("DESCRIPTION:x\nUID:A1", "DESCRIPTION:x\nUID:B2"),
+        ("DESCRIPTION:x\nUID:A1\nACKNOWLEDGED:20260701T080000Z", "DESCRIPTION:x"),
+    ],
+    ids=["davx5", "apple", "apple_dismissed"],
+)
+def test_a_new_reminder_replaces_the_same_one_as_another_app_spells_it(
+    series: str, exception: str
+) -> None:
+    alarm = "BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\n{}\nEND:VALARM\nEND:VEVENT\n"
+    head, changed = ORGANIZED_SERIES.split("END:VEVENT\n", 1)
+    ics = head + alarm.format(series)
+    ics += changed.replace("END:VEVENT\n", alarm.format(exception))
+    calendar = FakeCalendar(ics)
+
+    update_event(calendar, "invite-1", {"alarms": [30]}, addresses=ME)
+
+    (override,) = _overrides(calendar.event.stored())
+    assert [each["TRIGGER"].dt for each in override.walk("VALARM")] == [
+        timedelta(minutes=-30)
+    ]
+
+
+def test_an_all_day_date_of_a_series_of_24_hours_keeps_its_length() -> None:
+    ics = (
+        ORGANIZED_SERIES.replace("DTEND:20260706T100000Z", "DTEND:20260707T090000Z")
+        .replace("DTSTART:20260803T110000Z", "DTSTART;VALUE=DATE:20260803")
+        .replace("DTEND:20260803T120000Z", "DTEND;VALUE=DATE:20260804")
+    )
+    calendar = FakeCalendar(ics)
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"dtend": datetime(2026, 7, 6, 21, tzinfo=UTC)},
+        addresses=ME,
+    )
+
+    (override,) = _overrides(calendar.event.stored())
+    assert override["DTEND"].dt == date(2026, 8, 4)
+
+
+def test_a_new_organizer_from_a_date_on_is_on_the_changed_dates_too() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"organizer": "new@example.com"},
+        SECOND_OCCURRENCE,
+        True,
+        addresses=ME,
+    )
+
+    tail = calendar.created[0].stored().walk("VEVENT")
+    assert [str(item["ORGANIZER"]) for item in tail] == ["mailto:new@example.com"] * 2
+
+
+@pytest.mark.parametrize("hours", [1, -1])
+def test_the_last_date_of_a_series_can_be_moved_with_all_that_follow(
+    hours: int,
+) -> None:
+    ics = TIMED_SERIES.replace("FREQ=WEEKLY", "FREQ=WEEKLY;UNTIL=20260720T090000Z")
+    calendar = FakeCalendar(ics)
+    start = datetime(2026, 7, 20, 9 + hours, tzinfo=UTC)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {"dtstart": start, "dtend": start + timedelta(hours=1)},
+        "2026-07-20 09:00:00+00:00",
+        True,
+    )
+
+    assert _master(calendar.created[0].stored())["DTSTART"].dt == start
+
+
+def _moved_series(hours: int) -> tuple[FakeCalendar, list[ICalendar], dict]:
+    """Return a series an edit from its first date on moved."""
+    calendar = FakeCalendar(TIMED_SERIES)
+    writes = _written(calendar, "https://dav.test/cal/timed-1.ics")
+    start = datetime(2026, 7, 6, 9 + hours, tzinfo=UTC)
+    data = {"dtstart": start, "dtend": start + timedelta(hours=1)}
+    update_event(calendar, "timed-1", data, "2026-07-06 09:00:00+00:00", True)
+    calendar.event.load()
+    return calendar, writes, data
+
+
+@pytest.mark.parametrize("hours", [1, -1])
+def test_an_edit_repeated_after_a_lost_answer_moves_a_series_once(hours: int) -> None:
+    calendar, writes, data = _moved_series(hours)
+
+    with pytest.raises(Refused) as raised:
+        update_event(calendar, "timed-1", data, "2026-07-06 09:00:00+00:00", True)
+
+    assert raised.value.key == "occurrence_not_found"
+    assert len(writes) == 1
+    assert not calendar.created
+
+
+@pytest.mark.parametrize("hours", [1, -1])
+def test_deleting_from_a_date_a_series_moved_off_is_refused(hours: int) -> None:
+    calendar, writes, _ = _moved_series(hours)
+
+    with pytest.raises(Refused) as raised:
+        delete_event(calendar, "timed-1", "2026-07-06 09:00:00+00:00", True)
+
+    assert raised.value.key == "occurrence_not_found"
+    assert len(writes) == 1
+    assert not calendar.event.deleted
+
+
+@pytest.mark.parametrize(
+    ("data", "last"),
+    [({"location": "Room 2"}, 3), ({"alarms": [10]}, 10)],
+    ids=["place", "own_reminder"],
+)
+def test_sogo_compares_the_date_an_organizer_changes_first(
+    data: dict, last: int
+) -> None:
+    head, exception = ORGANIZED_SERIES.split("END:VEVENT\n", 1)
+    later = exception.replace("20260803T", "20260810T")
+    exception = exception.replace("END:VCALENDAR\n", "")
+    calendar = FakeCalendar(f"{head}END:VEVENT\n{exception}{later}")
+    writes = _written(calendar, SOGO)
+
+    update_event(calendar, "invite-1", data, MOVED_DATE, addresses=ME)
+
+    (stored,) = writes
+    assert stored.walk("VEVENT")[-1]["RECURRENCE-ID"].dt.day == last
+
+
+@pytest.mark.parametrize("day", [SECOND_OCCURRENCE, MOVED_DATE])
+def test_sogo_hears_of_a_new_description_of_one_date_with_the_series(day: str) -> None:
+    """SOGo compares the time, title, place, status and guests of an exception."""
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+
+    update_event(calendar, "invite-1", {"description": "Slides"}, day, addresses=ME)
+
+    first, second = (_master(write) for write in writes)
+    assert "LAST-MODIFIED" not in first
+    assert "LAST-MODIFIED" in second
+    assert "SEQUENCE" not in second
+    changed = [
+        item
+        for item in _overrides(writes[1])
+        if str(item.get("DESCRIPTION")) == "Slides"
+    ]
+    assert [int(item["SEQUENCE"]) for item in changed] == [1]
+
+
+def test_sogo_hears_of_new_guests_of_one_date_in_one_write() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+    guests = ["bob@example.com", "carl@example.com"]
+
+    update_event(calendar, "invite-1", {"attendees": guests}, MOVED_DATE, addresses=ME)
+
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("before", [ORGANIZED_SERIES, "own"])
+def test_a_series_nobody_is_invited_to_any_more_lists_nobody_on_a_date(
+    before: str,
+) -> None:
+    own = "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\n"
+    if before == "own":
+        before = ORGANIZED_SERIES.replace(own, "")
+    calendar = FakeCalendar(before)
+
+    update_event(calendar, "invite-1", {"attendees": []}, MOVED_DATE, addresses=ME)
+    calendar = FakeCalendar(calendar.event.stored().to_ical().decode())
+    update_event(calendar, "invite-1", {"attendees": []}, addresses=ME)
+
+    vevents = calendar.event.stored().walk("VEVENT")
+    assert ["ATTENDEE" in item for item in vevents] == [False, False]
+
+
+def test_another_server_gets_a_new_description_of_one_date_once() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, "https://dav.test/cal/invite-1.ics")
+
+    update_event(
+        calendar, "invite-1", {"description": "Slides"}, MOVED_DATE, addresses=ME
+    )
+
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("day", [None, MOVED_DATE])
+def test_sogo_is_not_told_of_a_change_to_the_own_reminders(day: str | None) -> None:
+    """It passes on an event with a new time stamp, over the guests' own reminders."""
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+
+    update_event(calendar, "invite-1", {"alarms": [10]}, day, addresses=ME)
+
+    (stored,) = writes
+    for item in stored.walk("VEVENT"):
+        assert item["DTSTAMP"].dt == datetime(2026, 1, 1, tzinfo=UTC)
+        assert "LAST-MODIFIED" not in item
+
+
+@pytest.mark.parametrize("later_on", [False, True])
+def test_a_date_all_guests_were_taken_off_lists_its_organizer(later_on: bool) -> None:
+    """sabre passes over an exception without attendees, and they would keep it."""
+    bob = "ATTENDEE;PARTSTAT=DECLINED:mailto:bob@example.com\n"
+    calendar = FakeCalendar(ORGANIZED_SERIES.replace(bob, ""))
+    scope = (SECOND_OCCURRENCE, True) if later_on else (None, False)
+
+    update_event(
+        calendar, "invite-1", {"attendees": ["bob@example.com"]}, *scope, addresses=ME
+    )
+
+    event = calendar.created[0] if later_on else calendar.event
+    (override,) = _overrides(event.stored())
+    assert _replies(override) == {"mailto:me@example.com": "ACCEPTED"}
+
+
+@pytest.mark.parametrize(
+    ("url", "attendees"),
+    [
+        ("https://dav.test/cal/timed-1.ics", {"mailto:me@example.com": "ACCEPTED"}),
+        (SOGO, None),
+    ],
+    ids=["sabre", "sogo"],
+)
+def test_a_date_loses_its_last_guest(url: str, attendees: dict | None) -> None:
+    calendar = FakeCalendar(
+        UNORGANIZED_SERIES.replace(
+            "SUMMARY:", "ORGANIZER:mailto:me@example.com\nSUMMARY:"
+        )
+    )
+    writes = _written(calendar, url)
+
+    update_event(
+        calendar,
+        "timed-1",
+        {"attendees": []},
+        "2026-07-13 09:00:00+00:00",
+        addresses=ME,
+    )
+
+    (override,) = _overrides(writes[-1])
+    assert ("ATTENDEE" in override) is (attendees is not None)
+    if attendees:
+        assert _replies(override) == attendees
+
+
+def test_a_series_without_guests_lists_nobody_on_its_changed_dates() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+
+    update_event(calendar, "invite-1", {"attendees": []}, addresses=ME)
+
+    assert all("ATTENDEE" not in v for v in calendar.event.stored().walk("VEVENT"))
+
+
+# As SOGo 5.12.14 stores a whole-day series after one date changed on its web page.
+SOGO_WEB_SERIES = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Inverse inc./SOGo 5.12.14//EN
+BEGIN:VEVENT
+UID:days-1
+DTSTAMP:20260101T000000Z
+DTSTART;VALUE=DATE:20270607
+DTEND;VALUE=DATE:20270608
+RRULE:FREQ=WEEKLY;COUNT=5
+ORGANIZER:mailto:boss@example.com
+ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com
+SUMMARY:Trash
+END:VEVENT
+BEGIN:VEVENT
+UID:days-1
+DTSTAMP:20260101T000000Z
+RECURRENCE-ID:20270614T000000Z
+DTSTART;VALUE=DATE:20270615
+DTEND;VALUE=DATE:20270616
+ORGANIZER:mailto:boss@example.com
+ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com
+SUMMARY:Paper
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+@pytest.mark.usefixtures("berlin")
+@pytest.mark.parametrize("change", ["edit", "answer"])
+def test_a_whole_day_date_changed_on_sogos_web_page_is_changed_in_place(
+    change: str,
+) -> None:
+    calendar = FakeCalendar(SOGO_WEB_SERIES)
+    picked = "2027-06-14 00:00:00+00:00"
+
+    if change == "edit":
+        update_event(calendar, "days-1", {"summary": "Glass"}, picked)
+    else:
+        respond_to_invitation(calendar, "days-1", "ACCEPTED", ME, picked)
+
+    [changed] = _overrides(calendar.event.stored())
+    assert changed["RECURRENCE-ID"].dt == date(2027, 6, 14)
+    assert changed["DTSTART"].dt == date(2027, 6, 15)
+    assert str(changed["SUMMARY"]) == ("Glass" if change == "edit" else "Paper")
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_whole_day_date_changed_on_sogos_web_page_is_deleted() -> None:
+    calendar = FakeCalendar(SOGO_WEB_SERIES)
+
+    delete_event(calendar, "days-1", "2027-06-14 00:00:00+00:00")
+
+    assert _overrides(calendar.event.stored()) == []
+
+
+@pytest.mark.usefixtures("berlin")
+def test_an_exception_at_a_time_of_day_of_a_whole_day_series_keeps_its_name() -> None:
+    calendar = FakeCalendar(
+        SOGO_WEB_SERIES.replace("T000000Z\nDTSTART", "T080000Z\nDTSTART")
+    )
+
+    update_event(calendar, "days-1", {"summary": "Glass"}, "2027-06-21")
+
+    names = [item["RECURRENCE-ID"].dt for item in _overrides(calendar.event.stored())]
+    assert names == [datetime(2027, 6, 14, 8, tzinfo=UTC), date(2027, 6, 21)]
+
+
+@pytest.mark.parametrize(
+    ("rule", "picked", "until"),
+    [
+        ("FREQ=WEEKLY", "2027-06-21", date(2027, 6, 14)),
+        ("FREQ=WEEKLY;BYDAY=MO,TH", "2027-06-21", date(2027, 6, 17)),
+        ("FREQ=DAILY", "2027-06-21", date(2027, 6, 20)),
+        ("FREQ=MONTHLY", "2027-08-07", date(2027, 8, 6)),
+    ],
+)
+def test_a_whole_day_series_cut_short_ends_where_sogos_web_page_ends_it_too(
+    rule: str, picked: str, until: date
+) -> None:
+    calendar = FakeCalendar(ALL_DAY_FROM_JUNE.replace("FREQ=WEEKLY", rule))
+
+    delete_event(calendar, "days-2", picked, True)
+
+    assert _master(calendar.event.stored())["RRULE"]["UNTIL"] == [until]
+
+
+ALL_DAY_FROM_JUNE = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//test//test//EN
+BEGIN:VEVENT
+UID:days-2
+DTSTAMP:20260101T000000Z
+DTSTART;VALUE=DATE:20270607
+DTEND;VALUE=DATE:20270608
+RRULE:FREQ=WEEKLY
+SUMMARY:Trash
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+def test_new_reminders_on_a_date_without_guests_add_no_guest() -> None:
+    alone = ORGANIZED_SERIES.replace(
+        "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\n"
+        "ATTENDEE;PARTSTAT=DECLINED:mailto:bob@example.com\n",
+        "",
+    )
+    calendar = FakeCalendar(alone)
+
+    update_event(calendar, "invite-1", {"alarms": [10]}, MOVED_DATE, addresses=ME)
+
+    [moved] = _overrides(calendar.event.stored())
+    assert "ATTENDEE" not in moved
+    assert moved.walk("VALARM")
+
+
+def test_sogo_hears_of_a_canceled_date_in_one_write() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+
+    update_event(
+        calendar, "invite-1", {"status": "CANCELLED"}, MOVED_DATE, addresses=ME
+    )
+
+    [ical] = writes
+    assert _states(ical) == [(False, ""), (True, "CANCELLED")]
+
+
+def test_a_date_listing_only_its_organizer_keeps_that_line() -> None:
+    me = "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\n"
+    ics = ORGANIZED_SERIES.replace(
+        "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.com\n", ""
+    ).replace("ATTENDEE;PARTSTAT=DECLINED:mailto:bob@example.com\n", "")
+    calendar = FakeCalendar(ics.replace(me, "", 1))
+
+    update_event(calendar, "invite-1", {"summary": "New"}, addresses=ME)
+
+    [moved] = _overrides(calendar.event.stored())
+    assert "ATTENDEE" in moved
+
+
+def test_another_date_of_an_event_that_does_not_repeat_is_refused_as_such() -> None:
+    calendar = FakeCalendar(SINGLE_EVENT)
+    uid = str(_master(calendar.event.stored())["UID"])
+
+    with pytest.raises(Refused, match="not_recurring"):
+        update_event(
+            calendar, uid, {"summary": "New"}, "2026-08-03 09:00:00+00:00", True
+        )
+
+
+ALL_DAY_SERIES_OF_ME = (
+    "BEGIN:VEVENT".join(SOGO_WEB_SERIES.split("BEGIN:VEVENT")[:2]) + "END:VCALENDAR\n"
+)
+
+
+def _states(ical: ICalendar) -> list[tuple[bool, str]]:
+    return [
+        ("RECURRENCE-ID" in item, str(item.get("STATUS", "")))
+        for item in ical.walk("VEVENT")
+    ]
+
+
+@pytest.mark.parametrize("held", ["", "STATUS:TENTATIVE\n"])
+def test_a_canceled_date_leaves_the_status_of_the_series_last_for_sabre(
+    held: str,
+) -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES.replace("RRULE", f"{held}RRULE"))
+    writes = _written(calendar, "https://dav.test/cal/invite-1.ics")
+
+    update_event(
+        calendar, "invite-1", {"status": "CANCELLED"}, MOVED_DATE, addresses=ME
+    )
+
+    status = "TENTATIVE" if held else "CONFIRMED"
+    # Nextcloud takes the first cancellation back, so it is told twice.
+    assert [_states(ical) for ical in writes] == [
+        [(True, "CANCELLED"), (False, status)]
+    ] * 2
+    [first, second] = [_overrides(ical)[0] for ical in writes]
+    assert first["SEQUENCE"] == second["SEQUENCE"]
+
+
+@pytest.mark.parametrize("scope", [(), ("2026-07-06T09:00:00Z", True)])
+def test_sogo_adds_a_new_guest_of_a_series_to_its_exceptions_itself(
+    scope: tuple,
+) -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+    guests = ["bob@example.com", "ann@example.com"]
+
+    update_event(calendar, "invite-1", {"attendees": guests}, *scope, addresses=ME)
+
+    assert [_master(write).to_ical().count(b"ann@") for write in writes] == [0, 1]
+    assert not any(b"ann@" in _overrides(write)[0].to_ical() for write in writes)
+
+
+def test_a_new_guest_of_a_split_off_series_is_on_its_exceptions_on_sogo() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    _written(calendar, SOGO)
+    guests = ["bob@example.com", "ann@example.com"]
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"attendees": guests},
+        SECOND_OCCURRENCE,
+        True,
+        addresses=ME,
+    )
+
+    [tail] = calendar.created
+    invited = [_replies(item).keys() for item in tail.stored().walk("VEVENT")]
+    assert ["mailto:ann@example.com" in each for each in invited] == [True, True]
+
+
+CANCELED_DATE = ORGANIZED_SERIES.replace(
+    "RECURRENCE-ID", "STATUS:CANCELLED\nRECURRENCE-ID"
+)
+
+
+@pytest.mark.parametrize("url", [SOGO, "https://dav.test/cal/invite-1.ics"])
+def test_a_split_before_a_canceled_date_leaves_the_new_series_confirmed(
+    url: str,
+) -> None:
+    calendar = FakeCalendar(CANCELED_DATE)
+    _written(calendar, url)
+
+    update_event(
+        calendar, "invite-1", {"summary": "New"}, SECOND_OCCURRENCE, True, addresses=ME
+    )
+
+    [tail] = calendar.created
+    states = _states(tail.stored())
+    # SOGo takes the first component of a new object for the series.
+    assert states == (
+        [(False, ""), (True, "CANCELLED")]
+        if url == SOGO
+        else [(True, "CANCELLED"), (False, "CONFIRMED")]
+    )
+
+
+def test_a_moved_series_with_a_canceled_date_is_written_twice_for_nextcloud() -> None:
+    calendar = FakeCalendar(CANCELED_DATE)
+    writes = _written(calendar, "https://dav.test/cal/invite-1.ics")
+    start = _master(calendar.event.stored())["DTSTART"].dt + timedelta(hours=1)
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"dtstart": start, "dtend": start + timedelta(hours=1)},
+        addresses=ME,
+    )
+
+    [first, second] = [_master(write)["SEQUENCE"] for write in writes]
+    assert first == second
+
+
+@pytest.mark.parametrize(
+    ("series", "guests", "writes"),
+    [
+        (CANCELED_DATE, ["bob@example.com", "ann@example.com"], 2),
+        (CANCELED_DATE, [], 1),
+        (ORGANIZED_SERIES, ["bob@example.com", "ann@example.com"], 1),
+    ],
+)
+def test_a_guest_invited_after_a_date_was_canceled_learns_of_it_on_nextcloud(
+    series: str, guests: list[str], writes: int
+) -> None:
+    calendar = FakeCalendar(series)
+    written = _written(calendar, "https://dav.test/cal/invite-1.ics")
+
+    update_event(calendar, "invite-1", {"attendees": guests}, addresses=ME)
+
+    assert len(written) == writes
+
+
+def test_an_answer_names_its_date_in_the_zone_sabre_reads_it_in() -> None:
+    zoned = SOGO_WEB_SERIES.split("BEGIN:VEVENT")[0]
+    for lines in (
+        "RRULE:FREQ=WEEKLY;COUNT=5",
+        "RECURRENCE-ID:20270309T090000Z\nSTATUS:CANCELLED",
+        "RECURRENCE-ID;TZID=Europe/Berlin:20270316T100000",
+    ):
+        day = {"RR": "02", "RE": "09" if "0309" in lines else "16"}[lines[:2]]
+        zoned += (
+            f"BEGIN:VEVENT\nUID:invite-1\nDTSTAMP:20260101T000000Z\n{lines}\n"
+            f"DTSTART;TZID=Europe/Berlin:202703{day}T100000\nDURATION:PT1H\n"
+            "ORGANIZER:mailto:boss@example.com\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com\nEND:VEVENT\n"
+        )
+    calendar = FakeCalendar(zoned + "END:VCALENDAR\n")
+
+    respond_to_invitation(
+        calendar, "invite-1", "DECLINED", ME, "2027-03-16T10:00:00+01:00"
+    )
+
+    names = [
+        item["RECURRENCE-ID"].to_ical().decode() if "RECURRENCE-ID" in item else ""
+        for item in calendar.event.stored().walk("VEVENT")
+    ]
+    assert names == ["20270316T100000", "20270309T090000Z", ""]
+
+
+def test_a_canceled_date_of_an_own_series_leaves_the_series_alone() -> None:
+    calendar = FakeCalendar(TIMED_SERIES)
+    writes = _written(calendar, "https://dav.test/cal/timed-1.ics")
+
+    update_event(
+        calendar, "timed-1", {"status": "CANCELLED"}, SECOND_OCCURRENCE, addresses=ME
+    )
+
+    [ical] = writes
+    assert _states(ical) == [(False, ""), (True, "CANCELLED")]
+
+
+def test_an_answer_to_a_series_with_a_canceled_date_reaches_a_sabre_organizer() -> None:
+    canceled = SOGO_WEB_SERIES.replace("DTSTART", "STATUS:CANCELLED\nDTSTART").replace(
+        "STATUS:CANCELLED\nDTSTART", "DTSTART", 1
+    )
+    calendar = FakeCalendar(canceled)
+
+    respond_to_invitation(calendar, "days-1", "ACCEPTED", ME)
+
+    assert _states(calendar.event.stored())[-1] == (False, "CONFIRMED")
+
+
+@pytest.mark.parametrize("lines", ["EXDATE:20270614\n", "EXDATE:20270614\n" * 2])
+def test_dates_sabre_left_out_for_a_guest_go_back_as_dates(lines: str) -> None:
+    calendar = FakeCalendar(ALL_DAY_SERIES_OF_ME.replace("RRULE", f"{lines}RRULE"))
+
+    respond_to_invitation(calendar, "days-1", "ACCEPTED", ME)
+
+    written = calendar.event.stored().to_ical().decode()
+    assert "EXDATE;VALUE=DATE:20270614" in written
+    assert "EXDATE:" not in written
+
+
+def test_excluded_times_keep_their_kind() -> None:
+    calendar = FakeCalendar(
+        ORGANIZED_SERIES.replace("RRULE", "EXDATE:20260713T090000Z\nRRULE")
+    )
+
+    respond_to_invitation(calendar, "invite-1", "ACCEPTED", ME)
+
+    assert "EXDATE:20260713T090000Z" in calendar.event.stored().to_ical().decode()
+
+
+_NINE = datetime(2026, 6, 1, 9, tzinfo=BERLIN)
+_JUNE_1 = date(2026, 6, 1)
+
+
+def _mondays(start: datetime | date, until: str, days: str = "MO") -> FakeCalendar:
+    return _trash(start, f"FREQ=WEEKLY;BYDAY={days};UNTIL={until}")
+
+
+def _trash(start: datetime | date, rule: str) -> FakeCalendar:
+    timed = isinstance(start, datetime)
+    zone = f";TZID={start.tzinfo}" if timed and start.tzinfo else ""
+    begins = f"{zone}:{start:%Y%m%dT%H%M%S}" if timed else f";VALUE=DATE:{start:%Y%m%d}"
+    return FakeCalendar(
+        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//test//test//EN\nBEGIN:VEVENT\n"
+        f"UID:mondays\nDTSTAMP:20260101T000000Z\nDTSTART{begins}\n"
+        f"DURATION:{'PT1H' if timed else 'P1D'}\n"
+        f"RRULE:{rule}\nSUMMARY:Trash\n"
+        "END:VEVENT\nEND:VCALENDAR\n"
+    )
+
+
+def _days_of(calendar: FakeCalendar) -> list[str]:
+    documents = [calendar.event.stored(), *(made.stored() for made in calendar.created)]
+    return sorted(
+        f"{item['DTSTART'].dt:%m-%d}"
+        for document in documents
+        for item in recurring_ical_events.of(document).between(_JUNE_1, (2028,))
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "until", "moved", "sent", "days"),
+    [
+        # Nextcloud Calendar ends a series a second before the first date cut off.
+        (
+            _NINE,
+            "20260629T065959Z",
+            _NINE + timedelta(hours=1),
+            "BYDAY=MO;UNTIL=20260629T100000",
+            ["06-01", "06-08", "06-15", "06-22"],
+        ),
+        (
+            _NINE,
+            "20260629T065959Z",
+            _JUNE_1,
+            "BYDAY=MO;UNTIL=20260629",
+            ["06-01", "06-08", "06-15", "06-22"],
+        ),
+        (
+            _NINE,
+            "20260622T070000Z",
+            _NINE + timedelta(days=1),
+            "BYDAY=TU;UNTIL=20260622T090000",
+            ["06-02", "06-09", "06-16", "06-23"],
+        ),
+        (
+            _JUNE_1,
+            "20260622",
+            _JUNE_1 + timedelta(days=1),
+            "BYDAY=TU;UNTIL=20260622",
+            ["06-02", "06-09", "06-16", "06-23"],
+        ),
+        (
+            _JUNE_1,
+            "20260628",
+            _JUNE_1 + timedelta(days=1),
+            "BYDAY=TU;UNTIL=20260628",
+            ["06-02", "06-09", "06-16", "06-23"],
+        ),
+        (
+            _NINE,
+            "20260622T070000Z",
+            _JUNE_1 + timedelta(days=1),
+            "BYDAY=TU;UNTIL=20260622",
+            ["06-02", "06-09", "06-16", "06-23"],
+        ),
+        # Several weekdays stay the same ones.
+        (
+            _NINE,
+            "20260615T070000Z",
+            _NINE + timedelta(days=1, hours=1),
+            "BYDAY=MO,TU;UNTIL=20260615T100000",
+            ["06-02", "06-08", "06-09", "06-15"],
+        ),
+        (
+            _NINE,
+            "20260615T070000Z",
+            _JUNE_1 + timedelta(days=1),
+            "BYDAY=MO,TU;UNTIL=20260615",
+            ["06-02", "06-08", "06-09", "06-15"],
+        ),
+        (
+            _JUNE_1,
+            "20260615",
+            _JUNE_1 + timedelta(days=1),
+            "BYDAY=MO,TU;UNTIL=20260615",
+            ["06-02", "06-08", "06-09", "06-15"],
+        ),
+        # Another end or another rule is meant as it was entered.
+        (
+            _NINE,
+            "20260629T065959Z",
+            _NINE + timedelta(hours=1),
+            "BYDAY=MO;UNTIL=20260615T100000",
+            ["06-01", "06-08", "06-15"],
+        ),
+        (
+            _NINE,
+            "20260629T065959Z",
+            _NINE + timedelta(hours=1),
+            "INTERVAL=2;BYDAY=MO;UNTIL=20260629T100000",
+            ["06-01", "06-15", "06-29"],
+        ),
+        (
+            _JUNE_1,
+            "20260629",
+            _JUNE_1 + timedelta(days=1),
+            "BYDAY=TU;UNTIL=20260615",
+            ["06-02", "06-09"],
+        ),
+    ],
+)
+def test_a_series_moved_in_the_editor_keeps_its_last_date(
+    berlin,
+    start: datetime | date,
+    until: str,
+    moved: datetime | date,
+    sent: str,
+    days: list[str],
+) -> None:
+    calendar = _mondays(start, until, "MO,TU" if "MO,TU" in sent else "MO")
+    length = timedelta(hours=1) if isinstance(moved, datetime) else timedelta(days=1)
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "summary": "Trash",
+            "dtstart": moved,
+            "dtend": moved + length,
+            "rrule": f"FREQ=WEEKLY;{sent}",
+        },
+        from_editor=True,
+    )
+
+    assert _days_of(calendar) == days
+
+
+@pytest.mark.parametrize(
+    ("first", "rule", "moved", "sent", "days"),
+    [
+        (
+            _NINE,
+            "BYMONTHDAY=1;UNTIL=20260901T070000Z",
+            _NINE + timedelta(days=1),
+            "UNTIL=20260901T090000",
+            ["06-02", "07-02", "08-02", "09-02"],
+        ),
+        (
+            _NINE,
+            "BYDAY=1MO;UNTIL=20260907T070000Z",
+            _NINE + timedelta(days=1),
+            "BYDAY=+1TU;UNTIL=20260907T090000",
+            ["06-02", "07-07", "08-04", "09-01"],
+        ),
+        (
+            date(2026, 7, 31),
+            "BYMONTHDAY=31;UNTIL=20261130",
+            date(2026, 7, 30),
+            "BYMONTHDAY=30;UNTIL=20261130",
+            ["07-30", "08-30", "09-30", "10-30"],
+        ),
+        (
+            date(2026, 6, 30),
+            "BYMONTHDAY=30;UNTIL=20260930",
+            date(2026, 7, 1),
+            "BYMONTHDAY=1;UNTIL=20260930",
+            ["07-01", "08-01", "09-01", "10-01"],
+        ),
+        (
+            _NINE,
+            "BYMONTHDAY=1;UNTIL=20260901T070000Z",
+            _NINE + timedelta(days=1),
+            "UNTIL=20260801T090000",
+            ["06-02", "07-02"],
+        ),
+        (
+            date(2026, 12, 31),
+            "BYMONTHDAY=31;UNTIL=20270331",
+            date(2027, 1, 1),
+            "BYMONTHDAY=1;UNTIL=20270331",
+            ["01-01", "02-01", "03-01", "04-01"],
+        ),
+        (
+            _NINE,
+            "BYMONTHDAY=1;UNTIL=20260901T070000Z",
+            _NINE,
+            "BYDAY=+1MO;UNTIL=20260901T090000",
+            ["06-01", "07-06", "08-03"],
+        ),
+    ],
+    ids=[
+        "day",
+        "weekday",
+        "from the 31st",
+        "into the next month",
+        "new end",
+        "into the next year",
+        "another kind of day",
+    ],
+)
+def test_a_monthly_series_moved_to_another_day_reaches_its_last_month(
+    berlin,
+    first: datetime | date,
+    rule: str,
+    moved: datetime | date,
+    sent: str,
+    days: list[str],
+) -> None:
+    calendar = _trash(first, f"FREQ=MONTHLY;{rule}")
+    length = timedelta(hours=1) if isinstance(moved, datetime) else timedelta(days=1)
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": moved,
+            "dtend": moved + length,
+            "rrule": f"FREQ=MONTHLY;{sent}",
+        },
+        from_editor=True,
+    )
+
+    assert _days_of(calendar) == days
+
+
+def test_a_monthly_series_from_another_time_zone_moved_a_day_keeps_its_last_date(
+    berlin,
+) -> None:
+    start = datetime(2026, 6, 1, 9, tzinfo=ZoneInfo("America/New_York"))
+    calendar = _trash(start, "FREQ=MONTHLY;BYMONTHDAY=1;UNTIL=20260901T130000Z")
+    shown = start.astimezone(ZoneInfo("Europe/Berlin")) + timedelta(days=1)
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": shown,
+            "dtend": shown + timedelta(hours=1),
+            "rrule": "FREQ=MONTHLY;UNTIL=20260901T150000",
+        },
+        from_editor=True,
+    )
+
+    assert _days_of(calendar) == ["06-02", "07-02", "08-02", "09-02"]
+    rule = _master(calendar.event.stored())["RRULE"]
+    assert rule["UNTIL"] == [datetime(2026, 9, 2, 13, tzinfo=UTC)]
+
+
+def _failing(calendar: FakeCalendar, writes: list[ICalendar], times: int) -> None:
+    """Have the server go away after the first write, for a number of requests."""
+    put, left = calendar.event.client.put, [None] * times
+
+    def flaky(*args: object, **kwargs: object) -> Any:
+        if writes and left:
+            left.pop()
+            raise requests.ConnectionError("gone")
+        return put(*args, **kwargs)
+
+    calendar.event.client.put = flaky
+
+
+def test_a_moved_series_is_finished_on_sogo_after_a_lost_connection() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+    _failing(calendar, writes, 1)
+    start = _master(calendar.event.stored())["DTSTART"].dt + timedelta(hours=1)
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"dtstart": start, "dtend": start + timedelta(hours=1)},
+        addresses=ME,
+    )
+
+    assert [_master(write)["DTSTART"].dt == start for write in writes] == [False, True]
+
+
+def test_sogo_hears_of_the_end_of_a_series_after_its_changed_dates_went() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+
+    update_event(
+        calendar, "invite-1", {"summary": "New"}, SECOND_OCCURRENCE, True, addresses=ME
+    )
+
+    assert [
+        ("UNTIL" in _master(write)["RRULE"], len(_overrides(write))) for write in writes
+    ] == [(False, 0), (True, 0)]
+
+
+def test_a_split_that_fails_on_sogo_keeps_the_changed_dates() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+    _failing(calendar, writes, 2)
+    fetch = calendar.event_by_uid
+
+    def fetch_anew(uid: str) -> FakeEvent:
+        calendar.event.load()
+        return fetch(uid)
+
+    calendar.event_by_uid = fetch_anew
+
+    with pytest.raises(requests.ConnectionError):
+        update_event(
+            calendar,
+            "invite-1",
+            {"location": "Hall"},
+            "2026-07-27T09:00:00+00:00",
+            True,
+            addresses=ME,
+        )
+
+    [tail] = calendar.created
+    assert [item["SUMMARY"] for item in _overrides(tail.stored())] == ["Planning moved"]
+    assert not tail.deleted
+
+
+@pytest.mark.parametrize(
+    ("kept", "sequence"), [(0, "SEQUENCE:7\n"), (1, "SEQUENCE:7\n"), (0, "")]
+)
+def test_a_change_to_a_date_sabre_stored_twice_leaves_it_once(
+    kept: int, sequence: str
+) -> None:
+    [first, exception] = ORGANIZED_SERIES.split("BEGIN:VEVENT")[1:]
+    exception = exception.replace("END:VCALENDAR\n", "")
+    doubles = [exception, exception]
+    doubles[kept] = exception.replace("UID:", f"{sequence}LOCATION:Hall\nUID:", 1)
+    head = ORGANIZED_SERIES.split("BEGIN:VEVENT")[0]
+    parts = [head, first, *doubles]
+    calendar = FakeCalendar("BEGIN:VEVENT".join(parts) + "END:VCALENDAR\n")
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"summary": "Final"},
+        "2026-08-03T09:00:00+00:00",
+        addresses=ME,
+    )
+
+    [left] = _overrides(calendar.event.stored())
+    assert (left["SUMMARY"], left["LOCATION"]) == ("Final", "Hall")
+
+
+@pytest.mark.parametrize(("granted", "made"), [("read", 0), ("write-content", 1)])
+def test_a_split_the_account_may_not_finish_on_sogo_adds_nothing(
+    granted: str, made: int
+) -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    _written(calendar, SOGO)
+    answer = propfind_answer({SOGO: {CurrentUserPrivilegeSet.tag: None}})
+    [rights] = answer.tree.iter(CurrentUserPrivilegeSet.tag)
+    ET.SubElement(ET.SubElement(rights, "{DAV:}privilege"), f"{{DAV:}}{granted}")
+    calendar.event.get_properties = Mock(return_value=answer)
+
+    with suppress(AuthorizationError):
+        update_event(
+            calendar,
+            "invite-1",
+            {"summary": "New"},
+            SECOND_OCCURRENCE,
+            True,
+            addresses=ME,
+        )
+
+    assert len(calendar.created) == made
+
+
+@pytest.mark.parametrize(
+    ("home", "start", "until", "moved", "sent", "days"),
+    [
+        (
+            "America/New_York",
+            datetime(2026, 6, 30, 20),
+            "20261001T000000Z",
+            datetime(2026, 6, 27, 20),
+            "BYMONTHDAY=27;UNTIL=20260930T200000",
+            ["06-27", "07-27", "08-27", "09-27"],
+        ),
+        (
+            "Europe/Berlin",
+            datetime(2026, 7, 1, 0, 30),
+            "20260930T223000Z",
+            datetime(2026, 7, 5, 0, 30),
+            "BYMONTHDAY=5;UNTIL=20261001T003000",
+            ["07-05", "08-05", "09-05", "10-05"],
+        ),
+    ],
+    ids=["evening west of UTC", "after midnight east of UTC"],
+)
+def test_a_monthly_series_in_another_month_by_utc_keeps_its_last_date(
+    home: str,
+    start: datetime,
+    until: str,
+    moved: datetime,
+    sent: str,
+    days: list[str],
+) -> None:
+    previous, zone = dt_util.get_default_time_zone(), ZoneInfo(home)
+    dt_util.set_default_time_zone(zone)
+    try:
+        start, moved = start.replace(tzinfo=zone), moved.replace(tzinfo=zone)
+        calendar = _trash(start, f"FREQ=MONTHLY;BYMONTHDAY={start.day};UNTIL={until}")
+        update_event(
+            calendar,
+            "mondays",
+            {
+                "dtstart": moved,
+                "dtend": moved + timedelta(hours=1),
+                "rrule": f"FREQ=MONTHLY;{sent}",
+            },
+            start.isoformat(),
+            True,
+            from_editor=True,
+        )
+        assert _days_of(calendar) == days
+    finally:
+        dt_util.set_default_time_zone(previous)
+
+
+@pytest.mark.parametrize("onward", [False, True])
+@pytest.mark.parametrize(
+    ("start", "rule", "moved", "days"),
+    [
+        (
+            date(2026, 6, 30),
+            "FREQ=MONTHLY;UNTIL=20261030",
+            date(2026, 7, 1),
+            ["07-01", "08-01", "09-01", "10-01", "11-01"],
+        ),
+        (
+            date(2026, 6, 15),
+            "FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=20260815",
+            date(2026, 7, 15),
+            ["07-15", "08-15", "09-15"],
+        ),
+        (
+            _NINE,
+            "FREQ=MONTHLY;UNTIL=20260901T070000Z",
+            _NINE + timedelta(days=30),
+            ["07-01", "08-01", "09-01", "10-01"],
+        ),
+    ],
+    ids=["into the next month", "by one month", "by one month, timed"],
+)
+def test_a_monthly_series_moved_across_a_month_keeps_its_last_date(
+    berlin,
+    start: datetime | date,
+    rule: str,
+    moved: datetime | date,
+    days: list[str],
+    onward: bool,
+) -> None:
+    calendar = _trash(start, rule)
+    length = timedelta(hours=1) if isinstance(moved, datetime) else timedelta(days=1)
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": moved,
+            "dtend": moved + length,
+            "rrule": rule.replace("070000Z", "090000"),
+        },
+        start.isoformat() if onward else None,
+        onward,
+        from_editor=True,
+    )
+
+    assert _days_of(calendar) == days
+
+
+@pytest.mark.parametrize("onward", [False, True])
+def test_a_monthly_series_moved_by_an_action_keeps_its_last_date(
+    berlin, onward: bool
+) -> None:
+    calendar = _trash(date(2026, 6, 30), "FREQ=MONTHLY;UNTIL=20261030")
+    moved = date(2026, 7, 1)
+
+    update_event(
+        calendar,
+        "mondays",
+        {"dtstart": moved, "dtend": moved + timedelta(days=1)},
+        "2026-06-30" if onward else None,
+        onward,
+    )
+
+    assert _days_of(calendar) == ["07-01", "08-01", "09-01", "10-01", "11-01"]
+    assert _master(calendar.event.stored())["RRULE"]["UNTIL"] == [date(2026, 11, 1)]
+
+
+def test_a_deleted_date_of_a_whole_day_series_follows_it_into_the_next_month(
+    berlin,
+) -> None:
+    ics = _trash(date(2026, 6, 30), "FREQ=MONTHLY;COUNT=4").event.data
+    calendar = FakeCalendar(
+        ics.replace("SUMMARY", "EXDATE;VALUE=DATE:20260730\nSUMMARY")
+    )
+    moved = date(2026, 7, 1)
+
+    update_event(
+        calendar, "mondays", {"dtstart": moved, "dtend": moved + timedelta(days=1)}
+    )
+
+    assert _days_of(calendar) == ["07-01", "09-01", "10-01"]
+    [gone] = _master(calendar.event.stored())["EXDATE"].dts
+    assert gone.dt == date(2026, 8, 1)
+
+
+def test_a_deleted_date_of_a_series_on_two_days_a_month_stays_deleted(berlin) -> None:
+    ics = _trash(_NINE, "FREQ=MONTHLY;COUNT=5;BYMONTHDAY=1,15").event.data
+    calendar = FakeCalendar(
+        ics.replace("SUMMARY", "EXDATE;TZID=Europe/Berlin:20260701T090000\nSUMMARY")
+    )
+    moved = _NINE + timedelta(hours=1)
+
+    update_event(
+        calendar, "mondays", {"dtstart": moved, "dtend": moved + timedelta(hours=1)}
+    )
+
+    assert _days_of(calendar) == ["06-01", "06-15", "07-15", "08-01"]
+
+
+def test_a_monthly_series_moved_off_the_day_of_its_rule_is_refused(berlin) -> None:
+    calendar = _trash(date(2026, 6, 15), "FREQ=MONTHLY;BYMONTHDAY=15;COUNT=3")
+    moved = date(2026, 6, 10)
+
+    with pytest.raises(Refused, match="rrule_mismatch"):
+        update_event(
+            calendar, "mondays", {"dtstart": moved, "dtend": moved + timedelta(days=1)}
+        )
+
+
+@pytest.mark.parametrize("onward", [False, True])
+def test_exceptions_follow_a_monthly_series_to_another_weekday(
+    berlin, onward: bool
+) -> None:
+    second_tuesday = datetime(2026, 6, 9, 9, tzinfo=ZoneInfo("Europe/Berlin"))
+    calendar = _trash(second_tuesday, "FREQ=MONTHLY;COUNT=4;BYDAY=2TU")
+    ical = calendar.event.stored()
+    master = _master(ical)
+    master.add("EXDATE", datetime(2026, 7, 14, 7, tzinfo=UTC))
+    other = ICalEvent.from_ical(master.to_ical())
+    for key in ("RRULE", "EXDATE", "DTSTART", "DTEND", "SUMMARY"):
+        other.pop(key, None)
+    other.add("RECURRENCE-ID", datetime(2026, 8, 11, 7, tzinfo=UTC))
+    other.add("DTSTART", datetime(2026, 8, 11, 9, tzinfo=UTC))
+    other.add("SUMMARY", "Other")
+    ical.add_component(other)
+    calendar = FakeCalendar(ical.to_ical().decode())
+    moved = second_tuesday + timedelta(days=2)
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": moved,
+            "dtend": moved + timedelta(hours=1),
+            "rrule": "FREQ=MONTHLY;COUNT=4;BYDAY=+2TH",
+        },
+        second_tuesday.isoformat() if onward else None,
+        onward,
+        from_editor=True,
+    )
+
+    stored = calendar.event.stored()
+    assert _days_of(calendar) == ["06-11", "08-13", "09-10"]
+    [other] = _overrides(stored)
+    assert other["RECURRENCE-ID"].to_ical() == b"20260813T070000Z"
+    assert other["DTSTART"].dt == datetime(2026, 8, 13, 9, tzinfo=UTC)
+
+
+def test_another_weekday_does_not_carry_a_weekly_series_past_its_end(berlin) -> None:
+    calendar = _mondays(_NINE, "20260615T070000Z")
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": _NINE,
+            "dtend": _NINE + timedelta(hours=1),
+            "rrule": "FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20260615T090000",
+        },
+        from_editor=True,
+    )
+
+    assert _days_of(calendar) == ["06-01", "06-03", "06-08", "06-10", "06-15"]
+
+
+@pytest.mark.parametrize(
+    "missing", ["2031-01-01T10:00:00+00:00", "2026-07-13T10:00:00+00:00"]
+)
+def test_a_date_the_series_does_not_have_is_not_deleted(missing: str) -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+
+    with pytest.raises(Refused, match="occurrence_not_found"):
+        delete_event(calendar, "invite-1", missing)
+
+
+def test_a_canceled_date_can_be_deleted() -> None:
+    calendar = FakeCalendar(CANCELED_DATE)
+    [canceled] = _overrides(calendar.event.stored())
+    named = canceled["RECURRENCE-ID"].dt.isoformat()
+
+    delete_event(calendar, "invite-1", named, addresses=ME)
+
+    assert not _overrides(calendar.event.stored())
+
+
+def test_a_date_deleted_before_can_be_deleted_again() -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+
+    for _ in range(2):
+        delete_event(calendar, "invite-1", SECOND_OCCURRENCE)
+
+    assert calendar.event.stored().to_ical().count(b"EXDATE") == 1
+
+
+@pytest.mark.parametrize("until", ["20260621T180000Z", "20260622T180000Z"])
+def test_a_whole_day_series_given_a_time_keeps_its_last_date_west_of_utc(
+    until: str,
+) -> None:
+    previous, zone = dt_util.get_default_time_zone(), ZoneInfo("America/New_York")
+    dt_util.set_default_time_zone(zone)
+    try:
+        calendar = _mondays(_JUNE_1, "20260622")
+        start = datetime(2026, 6, 1, 14, tzinfo=zone)
+        update_event(
+            calendar,
+            "mondays",
+            {
+                "dtstart": start,
+                "dtend": start + timedelta(hours=1),
+                "rrule": f"FREQ=WEEKLY;BYDAY=MO;UNTIL={until}",
+            },
+            from_editor=True,
+        )
+        assert _days_of(calendar) == ["06-01", "06-08", "06-15", "06-22"]
+    finally:
+        dt_util.set_default_time_zone(previous)
+
+
+def test_a_floating_series_cut_off_at_midnight_gains_no_date(berlin) -> None:
+    calendar = _mondays(_NINE.replace(tzinfo=None), "20260628T235959")
+    start = _NINE + timedelta(hours=1)
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": start,
+            "dtend": start + timedelta(hours=1),
+            "rrule": "FREQ=WEEKLY;BYDAY=MO;UNTIL=20260629T080000Z",
+        },
+        from_editor=True,
+    )
+
+    assert _days_of(calendar) == ["06-01", "06-08", "06-15", "06-22"]
+
+
+def test_the_end_of_a_whole_day_series_is_read_as_the_editor_shows_it() -> None:
+    previous = dt_util.get_default_time_zone()
+    dt_util.set_default_time_zone(ZoneInfo("America/New_York"))
+    try:
+        calendar = _mondays(_JUNE_1, "20260622")
+        update_event(
+            calendar,
+            "mondays",
+            {
+                "dtstart": date(2026, 6, 2),
+                "dtend": date(2026, 6, 3),
+                "rrule": "FREQ=WEEKLY;BYDAY=TU;UNTIL=20260621",
+            },
+            from_editor=True,
+        )
+    finally:
+        dt_util.set_default_time_zone(previous)
+
+    assert _days_of(calendar) == ["06-02", "06-09", "06-16", "06-23"]
+
+
+@pytest.mark.parametrize("first", [None, "2026-06-15T09:00:00+02:00"])
+def test_a_series_made_whole_day_gains_no_date_at_its_end(
+    berlin, first: str | None
+) -> None:
+    calendar = _mondays(_NINE, "20260629T065959Z")
+    day = date(2026, 6, 15) if first else _JUNE_1
+
+    update_event(
+        calendar,
+        "mondays",
+        {"dtstart": day, "dtend": day + timedelta(days=1)},
+        first,
+        first is not None,
+    )
+
+    assert _days_of(calendar) == ["06-01", "06-08", "06-15", "06-22"]
+
+
+def test_a_changed_date_at_midnight_utc_keeps_its_time(berlin) -> None:
+    calendar = FakeCalendar(
+        ORGANIZED_SERIES.replace("T090000Z", "T000000Z").replace("T100000Z", "T010000Z")
+    )
+
+    update_event(calendar, "invite-1", {"summary": "Plan"}, addresses=ME)
+
+    [override] = _overrides(calendar.event.stored())
+    assert override["RECURRENCE-ID"].dt == datetime(2026, 8, 3, tzinfo=UTC)

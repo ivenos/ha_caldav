@@ -214,11 +214,12 @@ def test_a_start_and_due_of_different_kinds_sent_together_are_still_refused() ->
         )
 
 
-def test_a_whole_day_start_past_a_due_given_an_earlier_time_is_still_refused() -> None:
-    vtodo = _written("DTSTART;VALUE=DATE:20260707", "DUE;VALUE=DATE:20260707")
+def test_a_whole_day_start_past_a_due_given_an_earlier_time_moves_along() -> None:
+    vtodo = _written("DTSTART;VALUE=DATE:20260707", "DUE;VALUE=DATE:20260708")
 
-    with pytest.raises(Refused, match="due_before_start"):
-        apply_fields(vtodo, {"due": datetime(2026, 7, 6, 23, 0, tzinfo=UTC)})
+    apply_fields(vtodo, {"due": datetime(2026, 7, 6, 23, 0, tzinfo=UTC)})
+
+    assert vtodo["DTSTART"].dt == datetime(2026, 7, 5, 0, 0, tzinfo=UTC)
 
 
 def test_a_start_after_the_due_date_is_refused() -> None:
@@ -228,11 +229,19 @@ def test_a_start_after_the_due_date_is_refused() -> None:
         apply_fields(vtodo, {"start": date(2026, 7, 11)})
 
 
-def test_a_refused_due_date_names_the_start_home_assistant_does_not_show() -> None:
+def test_a_first_due_date_before_the_start_moves_the_start_there() -> None:
     vtodo = _written("DTSTART;VALUE=DATE:20260710")
 
+    apply_fields(vtodo, {"due": date(2026, 7, 9)})
+
+    assert vtodo["DTSTART"].dt == date(2026, 7, 9)
+
+
+def test_a_refused_due_date_names_the_start() -> None:
+    vtodo = _written()
+
     with pytest.raises(Refused) as refusal:
-        apply_fields(vtodo, {"due": date(2026, 7, 9)})
+        apply_fields(vtodo, {"start": date(2026, 7, 10), "due": date(2026, 7, 9)})
 
     assert refusal.value.key == "due_before_start"
     assert refusal.value.placeholders == {"start": "2026-07-10"}
@@ -401,3 +410,15 @@ def test_completing_a_completed_item_again_keeps_when_it_was_done() -> None:
     set_status(vtodo, "COMPLETED")
 
     assert vtodo["COMPLETED"].dt == datetime(2026, 7, 1, 8, 0, tzinfo=UTC)
+
+
+def test_a_reminder_before_the_due_date_counts_from_it_beside_one_at_a_fixed_time() -> (
+    None
+):
+    vtodo = _written("DUE:20260710T120000Z")
+    fixed = datetime(2026, 7, 9, 8, 0, tzinfo=UTC)
+
+    apply_fields(vtodo, {"alarms": [{"at": fixed}, {"minutes_before": 30}]})
+
+    _, before = [alarm["TRIGGER"] for alarm in vtodo.walk("VALARM")]
+    assert before.params["RELATED"] == "END"

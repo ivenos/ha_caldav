@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
@@ -40,11 +40,13 @@ from icalendar import (
     vUri,
 )
 
-from .connection import display_name
+from .capability import fetch_capabilities
+from .connection import UNFILTERED, calendar_key, display_name, on_sogo
 from .const import (
     ATTR_ALARMS,
     ATTR_PARENT_UID,
     ATTR_PERCENT_COMPLETE,
+    COMPONENT_JOURNAL,
     EVENT_ATTRIBUTES,
     SORT_ORDER_EPOCH,
     SORT_ORDER_PROPERTY,
@@ -59,6 +61,7 @@ from .extras import (
     date_values,
     exact_due,
     framed_rule,
+    holders,
     mailto,
     move_onto_rule,
     parse_rule,
@@ -73,6 +76,7 @@ from .task import (
     apply_fields,
     check_movable,
     closed,
+    counted_in,
     counts_from,
     names_slot,
     parent_uid,
@@ -133,14 +137,26 @@ def _filtered(calendar: caldav.Calendar, uid: str, todo: bool | None) -> Any:
 
     One kind at a time, as _scan explains.
     """
-    if todo is not None:
-        return calendar.todo_by_uid(uid) if todo else calendar.event_by_uid(uid)
-    for lookup in (calendar.event_by_uid, calendar.todo_by_uid):
-        try:
-            return lookup(uid)
-        except NotFoundError:
-            continue
-    return calendar.journal_by_uid(uid)
+    if todo is None:
+        kinds = ("event", "todo", "journal")
+    else:
+        kinds = ("todo",) if todo else ("event",)
+    for kind in kinds:
+        with suppress(NotFoundError):
+            return getattr(calendar, f"{kind}_by_uid")(uid)
+    # caldav 3 leaves out a series whose rule gives no date, as after its end.
+    for kind in kinds if UNFILTERED else ():
+        items = calendar.search(
+            **{kind: True},
+            uid=uid,
+            include_completed=True,
+            props=[dav.GetEtag()],
+            **UNFILTERED,
+        )
+        for item, found in _with_uids(items):
+            if found == uid:
+                return item
+    raise NotFoundError(f"{uid} not found on server")
 
 
 _KINDS = {"VEVENT": caldav.Event, "VTODO": caldav.Todo, "VJOURNAL": caldav.Journal}
@@ -193,7 +209,11 @@ def _scan(calendar: caldav.Calendar, todo: bool | None) -> Iterator[tuple[Any, s
             if todo
             else calendar.search(event=True, **tagged)
         )
-    for item in found:
+    yield from _with_uids(found)
+
+
+def _with_uids(items: Iterable[Any]) -> Iterator[tuple[Any, str]]:
+    for item in items:
         try:
             component = item.icalendar_component
         except Exception as err:  # noqa: BLE001
@@ -246,7 +266,7 @@ def create_event(
     vevent = next(iter(instance.walk("VEVENT")))
     if (recur := vevent.get("RRULE")) is not None:
         replace(vevent, "rrule", framed_rule(recur, vevent["DTSTART"].dt))
-        move_onto_rule(vevent, vevent["RRULE"])
+        move_onto_rule(vevent, vevent["RRULE"], vevent["DTSTART"].dt)
         check_rule(vevent["RRULE"], vevent["DTSTART"].dt)
     if extras:
         apply_extras(vevent, extras, own_address)
@@ -357,7 +377,10 @@ def update_todo(
         for component in todo.icalendar_instance.walk("VTODO")
         if component is not vtodo and "RECURRENCE-ID" in component
     ]
-    apply_fields(shown, data, own_address, as_shown, exceptions=exceptions)
+    for replaced in apply_fields(
+        shown, data, own_address, as_shown, exceptions=exceptions
+    ):
+        todo.icalendar_instance.subcomponents.remove(replaced)
     closing = closing or (closed(shown) and not was_closed)
     reopening = was_closed and not closed(shown)
     if (closing or reopening) and closed(vtodo) != closed(shown):
@@ -387,6 +410,7 @@ def update_todo(
                 spared,
                 moved_on,
                 listed,
+                _date_of(vtodo) if rolled else None,
             )
         elif reopening and parent in tree.parents:
             above = [parent, *tree.ancestors(parent)]
@@ -444,7 +468,7 @@ def _start_excluded(vtodo: Any, done: Collection[Any] = ()) -> bool:
     anchor_key = "DTSTART" if "DTSTART" in vtodo else "DUE"
     if closed(vtodo) or "RRULE" not in vtodo or anchor_key not in vtodo:
         return False
-    anchor = vtodo[anchor_key].dt
+    anchor = counted_in(vtodo[anchor_key].dt)
     start = as_datetime(anchor)
     try:
         check_expandable(vtodo["RRULE"], anchor)
@@ -466,7 +490,7 @@ def first_slot(vtodo: Any, done: Collection[Any] = ()) -> datetime | None:
     """
     if not _start_excluded(vtodo, done):
         return None
-    anchor = vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt
+    anchor = counted_in(vtodo["DTSTART" if "DTSTART" in vtodo else "DUE"].dt)
     start = as_datetime(anchor)
     try:
         rule = rule_from(vtodo["RRULE"], anchor)
@@ -478,12 +502,13 @@ def first_slot(vtodo: Any, done: Collection[Any] = ()) -> datetime | None:
 def _moved_elsewhere(
     resource: Any, vtodo: Any, shown: Any, listed: tuple[str | None, Any] | None
 ) -> bool:
-    etag, due = listed or (None, None)
+    etag, date_listed = listed or (None, None)
     held = resource.props.get(dav.GetEtag.tag)
-    if None in (etag, due, held) or "RRULE" not in vtodo or "DUE" not in shown:
+    key = "DUE" if "DUE" in shown else "DTSTART"
+    if None in (etag, date_listed, held) or "RRULE" not in vtodo or key not in shown:
         return False
     return _comparable_etag(held) != _comparable_etag(etag) and (
-        to_utc(shown["DUE"].dt) > to_utc(due)
+        to_utc(shown[key].dt) > to_utc(date_listed)
     )
 
 
@@ -560,11 +585,12 @@ def _close_below(
     spared: Collection[str] = (),
     moved_on: set[str] | None = None,
     listed: Mapping[str, tuple[str | None, Any]] | None = None,
+    onward: Any = None,
 ) -> None:
     """Close the open subtasks of an item, and theirs, the deepest first.
 
     What sits below a subtask that was closed already, or spared, is left as
-    it is.
+    it is. So is a repeating one already on the date its parent moves onward to.
     """
     kept: set[str] = set()
     open_ones = []
@@ -576,6 +602,12 @@ def _close_below(
             or each in spared
             or closed(shown)
             or _moved_elsewhere(resource, vtodo, shown, (listed or {}).get(each))
+            or (
+                onward is not None
+                and "RRULE" in vtodo
+                and (date_shown := _date_of(shown)) is not None
+                and to_utc(date_shown) >= to_utc(onward)
+            )
         ):
             kept.add(each)
         else:
@@ -590,6 +622,10 @@ def _close_below(
         _save_todo(resource, tag)
         if rolled and moved_on is not None:
             moved_on.add(each)
+
+
+def _date_of(vtodo: Any) -> Any:
+    return next((vtodo[key].dt for key in ("DUE", "DTSTART") if key in vtodo), None)
 
 
 def _reopen(
@@ -642,8 +678,8 @@ def _save_todo(todo: Any, tag: str | None, quiet: bool = False) -> None:
 def reorder_todos(calendar: caldav.Calendar, uids: list[str], moved: str) -> None:
     """Write the given order onto the items, moved being the one dragged.
 
-    It gets a number between its new neighbors; renumbering everything would
-    be a PUT per item.
+    It gets a number between its new neighbors, as does a subtask without one;
+    renumbering everything would be a PUT per item.
     """
     by_uid = {uid: item for item, uid in _scan(calendar, todo=True)}
     # An item deleted between the drag and this write is nothing to order.
@@ -653,11 +689,10 @@ def reorder_todos(calendar: caldav.Calendar, uids: list[str], moved: str) -> Non
     positions = {uid: _sort_position(vtodo_of(by_uid[uid])) for uid in known}
     if _ascending([positions[uid] for uid in known]):
         return
-    if (
-        _ascending([positions[uid] for uid in known if uid != moved])
-        and (place := _between(known, positions, moved)) is not None
-    ):
-        _write_position(by_uid[moved], place)
+    missing = {uid for uid in known if uid == moved or positions[uid] is None}
+    if (places := _places(known, positions, missing)) is not None:
+        for uid, place in places.items():
+            _write_position(by_uid[uid], place)
         return
     # Numbered with room between them, so the next drag has somewhere to land.
     for index, uid in enumerate(known):
@@ -676,19 +711,45 @@ def _ascending(positions: list[float | None]) -> bool:
     return all(low < high for low, high in pairwise(positions))
 
 
-def _between(
-    wanted: list[str], positions: dict[str, float | None], moved: str
-) -> int | None:
-    """Return a whole number strictly between the moved item's new neighbors."""
-    index = wanted.index(moved)
-    low = int(positions[wanted[index - 1]]) if index else None
-    high = int(positions[wanted[index + 1]]) if index + 1 < len(wanted) else None
-    if low is None:
-        return 0 if high is None else high - _SORT_GAP
+def _places(
+    wanted: list[str], positions: dict[str, float | None], missing: set[str]
+) -> dict[str, int] | None:
+    """Return a whole number for each missing item, between its new neighbors.
+
+    None where the others are out of order or leave no room.
+    """
+    held = [positions[uid] for uid in wanted if uid not in missing]
+    if any(low > high for low, high in pairwise(held)):
+        return None
+    places: dict[str, int] = {}
+    low: int | None = None
+    waiting: list[str] = []
+    for uid in [*wanted, None]:
+        if uid in missing:
+            waiting.append(uid)
+            continue
+        high = None if uid is None else int(positions[uid])
+        if (numbers := _spread(len(waiting), low, high)) is None:
+            return None
+        places.update(zip(waiting, numbers, strict=True))
+        low, waiting = high, []
+    return places
+
+
+def _spread(count: int, low: int | None, high: int | None) -> list[int] | None:
+    """Return whole numbers strictly between two others, None without room."""
     if high is None:
-        return low + _SORT_GAP
-    place = (low + high) // 2
-    return place if low < place < high else None
+        low = -_SORT_GAP if low is None else low
+        # A to-do without a number sorts by the second it was created in.
+        now = int(dt_util.utcnow().timestamp()) - SORT_ORDER_EPOCH
+        step = min(_SORT_GAP, max((now - low) // (count + 1), 1))
+    elif low is None:
+        low, step = high - (count + 1) * _SORT_GAP, _SORT_GAP
+    else:
+        step = (high - low) // (count + 1)
+    if count and step < 1:
+        return None
+    return [low + index * step for index in range(1, count + 1)]
 
 
 def _write_position(todo: Any, position: int) -> None:
@@ -782,8 +843,7 @@ def move_todo(
                 quiet=True,
             )
     except Exception:
-        for copy in copies.values():
-            _undo(copy, quiet=True)
+        _undo_all(copies.values())
         raise
     if keep_original:
         return
@@ -969,6 +1029,9 @@ def move_event(
         raise Refused("uid_clash", uids=uid)
     if not keep_original and _moved(event, target, tag):
         return
+    # SOGo reads the DELETE of the original as a cancellation to every attendee.
+    if on_sogo(event) and any("ATTENDEE" in vevent for vevent in vevents):
+        raise Refused("attendees_not_moved")
     copy = _save_new(target, as_written(instance), as_todo=False, quiet=True)
     if keep_original:
         return
@@ -1012,6 +1075,28 @@ def _undo(resource: Any, quiet: bool = False) -> None:
         delete_resource(resource, quiet=quiet)
     except Exception as err:  # noqa: BLE001
         _LOGGER.warning("Could not undo a half-finished write: %s", err)
+
+
+def _undo_all(resources: Collection[Any]) -> int:
+    """Remove what a failed call wrote, giving up once the server is gone.
+
+    Return how much of it may be left.
+    """
+    kept = 0
+    for left, resource in zip(range(len(resources), 0, -1), resources, strict=True):
+        try:
+            delete_resource(resource, quiet=True)
+        except requests.RequestException as err:
+            _LOGGER.warning(
+                "Could not undo a half-finished write, %d items may be left: %s",
+                left,
+                err,
+            )
+            return kept + left
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Could not undo a half-finished write: %s", err)
+            kept += 1
+    return kept
 
 
 def _save_new(
@@ -1151,6 +1236,11 @@ def as_written(component: Any) -> Any:
             continue
         fixed = [_uri(value) if _misread(value) else value for value in values]
         component[name] = fixed if isinstance(held, list) else fixed[0]
+    held = component.get("EXDATE", [])
+    for line in held if isinstance(held, list) else [held]:
+        # sabre leaves VALUE=DATE out for a guest and refuses such a line itself.
+        if not any(isinstance(item.dt, datetime) for item in holders(line)):
+            line.params["VALUE"] = "DATE"
     for sub in component.subcomponents:
         as_written(sub)
     return component
@@ -1187,7 +1277,7 @@ def import_ics(
     """Write every event, to-do and journal entry in a document to the calendar.
 
     Components sharing a uid are one resource (RFC 4791). A uid already on
-    the calendar aborts the whole import. Nobody the document names is invited.
+    the calendar aborts the whole import. Only SOGo invites who the document names.
     """
     if not ics.strip():
         raise Refused("document_empty")
@@ -1238,10 +1328,10 @@ def import_ics(
                     quiet=True,
                 )
             )
-    except Exception:
+    except Exception as err:
         # Objects left behind would be refused as clashes on the retry.
-        for stored in written:
-            _undo(stored, quiet=True)
+        if left := _undo_all(written):
+            raise Refused("import_incomplete", count=str(left)) from err
         raise
     return list(groups)
 
@@ -1249,10 +1339,11 @@ def import_ics(
 def _unreadable(document: ICalCalendar) -> list[str]:
     """Return the properties icalendar could not parse and left out.
 
-    It records them on the component rather than raising.
+    It records them on the component rather than raising, a line that is no
+    property at all without a name.
     """
     return sorted(
-        {name for component in document.walk() for name, _ in component.errors}
+        {name or why for component in document.walk() for name, why in component.errors}
     )
 
 
@@ -1288,9 +1379,8 @@ def _scanned(calendar: caldav.Calendar, wanted: set[str]) -> set[str]:
 def export_ics(calendar: caldav.Calendar, uid: str | None) -> str:
     """Return one object, or the whole calendar, as an iCalendar document."""
     if uid is not None:
-        body = str(object_by_uid(calendar, uid, todo=None).data)
-        # caldav normalizes what it read to LF; RFC 5545 3.1 wants CRLF.
-        return body.replace("\r\n", "\n").replace("\n", "\r\n")
+        document = object_by_uid(calendar, uid, todo=None).icalendar_instance
+        return as_written(document).to_ical(sorted=False).decode("utf-8")
     components: list[Any] = []
     zones: dict[str, Any] = {}
     for item in (
@@ -1440,12 +1530,28 @@ def set_calendar_name(calendar: caldav.Calendar, name: str) -> None:
 def create_calendar(
     client: caldav.DAVClient, name: str, components: list[str] | None
 ) -> caldav.Calendar:
-    """Create a calendar collection on the account."""
-    return client.principal().make_calendar(
+    """Create a calendar collection on the account.
+
+    SOGo makes one for events and to-dos whatever the request names.
+    """
+    created = client.principal().make_calendar(
         name=name,
         cal_id=str(uuid4()),
         supported_calendar_component_set=components or None,
     )
+    if COMPONENT_JOURNAL in (components or ()):
+        try:
+            held = fetch_capabilities(client).get(calendar_key(created.url))
+        except NETWORK_ERRORS as err:
+            _LOGGER.debug("Not checking what %s holds: %s", name, err)
+            return created
+        if held is not None and not held.supports_journals:
+            try:
+                delete_calendar(created)
+            except NETWORK_ERRORS as err:
+                _LOGGER.warning("Could not remove the calendar %s: %s", name, err)
+            raise Refused("journals_not_offered", name=name)
+    return created
 
 
 def delete_calendar(calendar: caldav.Calendar) -> None:
@@ -1469,7 +1575,7 @@ def _roll_todo(vtodo: Any, document: Any) -> bool:
     anchor_key = counts_from(vtodo, exceptions)
     if anchor_key not in vtodo:
         return False
-    anchor = vtodo[anchor_key].dt
+    anchor = counted_in(vtodo[anchor_key].dt)
     start = as_datetime(anchor)
     zone = anchor.tzinfo if isinstance(anchor, datetime) else None
     rrule = vtodo["RRULE"]
@@ -1485,6 +1591,9 @@ def _roll_todo(vtodo: Any, document: Any) -> bool:
         return False
     if recur is None:
         return False
+    until = recur.get("UNTIL")
+    if until and not isinstance(until[0], datetime):
+        recur = framed_rule(recur, anchor)
     delta = _wall_delta(start, following)
     span = {key: vtodo[key].dt for key in ("DTSTART", "DUE") if key in vtodo}
     for key, value in span.items():

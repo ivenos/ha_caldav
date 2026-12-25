@@ -13,13 +13,17 @@ fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/.." && pwd)"
 name="ha-caldav-live-$server"
+database="$name-db"
+proxy="$name-proxy"
+network="$name-net"
 username="admin"
 password='TestPass!2026'
 other=""
 expect=""
 
 cleanup() {
-  docker rm -fv "$name" >/dev/null 2>&1 || true
+  docker rm -fv "$name" "$database" "$proxy" >/dev/null 2>&1 || true
+  docker network rm "$network" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
@@ -153,8 +157,106 @@ PHP
   expect="scheduling,busy,journal,sharing,share_email,delegation"
   ;;
 
+sogo)
+  # mailcow publishes no latest tag.
+  if [[ $tag == latest ]]; then
+    token=$(curl -fsS --retry 3 --max-time 30 "https://ghcr.io/token?scope=repository:mailcow/sogo:pull" | jq -r .token)
+    tag=$(curl -fsS --retry 3 --max-time 30 -H "Authorization: Bearer $token" \
+      "https://ghcr.io/v2/mailcow/sogo/tags/list?n=1000" |
+      jq -r '.tags[] | select(test("^[0-9]+[.][0-9]+[.][0-9]+-[0-9]+$"))' | sort -V | tail -n 1)
+    [[ -n $tag ]] || {
+      echo "::error::could not resolve the newest SOGo image"
+      exit 1
+    }
+  fi
+  docker network create "$network" >/dev/null
+  docker run -d --name "$database" --network "$network" \
+    -e MARIADB_RANDOM_ROOT_PASSWORD=yes \
+    -e MARIADB_DATABASE=sogo \
+    -e MARIADB_USER=sogo \
+    -e MARIADB_PASSWORD="$password" \
+    mariadb:11 >/dev/null
+  # Over tcp: the entrypoint's temporary server listens on the socket before the account exists.
+  sql=(docker exec -e MYSQL_PWD="$password" "$database" mariadb -h 127.0.0.1 -usogo sogo -e)
+  echo -n "Waiting for the sogo database"
+  for _ in $(seq 1 60); do
+    if "${sql[@]}" "SELECT 1" >/dev/null 2>&1; then
+      echo " - ready"
+      break
+    fi
+    echo -n "."
+    sleep 2
+  done
+  "${sql[@]}" "SELECT 1" >/dev/null 2>&1 || {
+    echo "::error::the sogo database did not come up"
+    docker logs --tail 50 "$database"
+    exit 1
+  }
+  # SOGo's sql user source expects this table and these column names but never creates them.
+  other="other"
+  "${sql[@]}" "
+      CREATE TABLE sogo_users (
+        c_uid varchar(64) PRIMARY KEY,
+        c_name varchar(64) NOT NULL,
+        c_password varchar(64) NOT NULL,
+        c_cn varchar(128),
+        mail varchar(128));
+      INSERT INTO sogo_users VALUES
+        ('$username', '$username', MD5('$password'), '$username', '$username@example.com'),
+        ('$other', '$other', MD5('$password'), '$other', '$other@example.com');"
+  source="mysql://sogo:$password@$database:3306/sogo"
+  # Mail is off, or SOGo contacts IMAP and SMTP on every write.
+  config="{
+    SOGoProfileURL = \"$source/sogo_user_profile\";
+    OCSFolderInfoURL = \"$source/sogo_folder_info\";
+    OCSSessionsFolderURL = \"$source/sogo_sessions_folder\";
+    SOGoUserSources = ({
+      type = sql;
+      id = directory;
+      viewURL = \"$source/sogo_users\";
+      canAuthenticate = YES;
+      isAddressBook = YES;
+      userPasswordAlgorithm = md5;
+    });
+    SOGoTimeZone = UTC;
+    SOGoLanguage = English;
+    SOGoMailDomain = \"example.com\";
+    SOGoEnableEMailAlarms = NO;
+    SOGoAppointmentSendEMailNotifications = NO;
+    SOGoACLsSendEMailNotifications = NO;
+    SOGoFoldersSendEMailNotifications = NO;
+    WOWorkersCount = 3;
+  }"
+  # The image's own entrypoint waits for the other containers of mailcow.
+  docker run -d --name "$name" --network "$network" \
+    -e CONFIG="$config" --entrypoint sh "ghcr.io/mailcow/sogo:$tag" -c \
+    'mkdir -p /etc/sogo && printenv CONFIG > /etc/sogo/sogo.conf &&
+      exec gosu sogo sogod -WONoDetach YES -WOLogFile - -WOPort 0.0.0.0:20000 -WOPidFile /tmp/sogo.pid' >/dev/null
+  # SOGo closes a connection after an error without saying so, which the web server in front of it hides.
+  docker run -d --name "$proxy" --network "$network" -p 127.0.0.1:8084:80 nginx:1-alpine sh -c \
+    "echo 'server { listen 80; client_max_body_size 0; location / { proxy_pass http://$name:20000; proxy_set_header Host \$http_host; } }' \
+      > /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'" >/dev/null
+  url="http://localhost:8084/SOGo/dav/"
+  echo -n "Waiting for sogo to accept the seeded account"
+  for _ in $(seq 1 40); do
+    if curl -fsS --max-time 10 -o /dev/null -u "$username:$password" \
+      -X PROPFIND -H "Depth: 0" "$url" 2>/dev/null; then
+      echo " - ready"
+      break
+    fi
+    echo -n "."
+    sleep 3
+  done
+  curl -fsS --max-time 10 -o /dev/null -u "$username:$password" -X PROPFIND -H "Depth: 0" "$url" || {
+    echo "::error::sogo did not accept the seeded account"
+    docker logs --tail 50 "$name"
+    exit 1
+  }
+  expect="scheduling,email,delivery,delegation"
+  ;;
+
 *)
-  echo "unknown server: $server (known: baikal, nextcloud, radicale)"
+  echo "unknown server: $server (known: baikal, nextcloud, radicale, sogo)"
   exit 2
   ;;
 esac

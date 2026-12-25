@@ -11,7 +11,7 @@
           "verify_ssl": "Verifica il certificato SSL"
         },
         "data_description": {
-          "url": "L'indirizzo del tuo server CalDAV. Sulla maggior parte dei server basta il nome host.",
+          "url": "L'indirizzo del tuo server CalDAV. Sulla maggior parte dei server basta il nome host. Un server senza TLS richiede http:// davanti.",
           "verify_ssl": "Disattivato, chiunque intercetti la connessione può fingersi il server e leggere la password."
         },
         "sections": {
@@ -40,7 +40,7 @@
           "verify_ssl": "Verifica il certificato SSL"
         },
         "data_description": {
-          "url": "L'indirizzo del tuo server CalDAV. Sulla maggior parte dei server basta il nome host.",
+          "url": "L'indirizzo del tuo server CalDAV. Sulla maggior parte dei server basta il nome host. Un server senza TLS richiede http:// davanti.",
           "password": "Lascia vuoto per mantenere quella attuale.",
           "verify_ssl": "Disattivato, chiunque intercetti la connessione può fingersi il server e leggere la password."
         },
@@ -179,6 +179,9 @@
     "attendees_copied": {
       "message": "L'evento ha dei partecipanti, quindi può solo essere spostato in un altro calendario di questo account, non copiato."
     },
+    "attendees_not_moved": {
+      "message": "Il server ha rifiutato di spostare l'evento, e spostarlo in altro modo lo annullerebbe per i partecipanti."
+    },
     "bad_recurrence_id": {
       "message": "{value} non è una data né una data con ora."
     },
@@ -201,13 +204,16 @@
       "message": "La fine deve essere successiva all'inizio."
     },
     "etag_conflict": {
-      "message": "Questo elemento è cambiato sul server dall'ultima lettura di Home Assistant. Ricarica il calendario e ripeti la modifica."
+      "message": "Questo elemento è cambiato sul server dall'ultima lettura di Home Assistant. Ricarica la pagina e ripeti la modifica. Se salvi senza ricaricare, sovrascrivi quella del server."
     },
     "invalid_auth": {
       "message": "Autenticazione non valida"
     },
     "invalid_rrule": {
       "message": "La regola di ricorrenza non è valida: {reason}"
+    },
+    "not_an_address": {
+      "message": "{value} non è un indirizzo e-mail."
     },
     "last_selected_calendar": {
       "message": "{name} è l'unico calendario incluso per questo account. Includine prima un altro nelle opzioni."
@@ -247,6 +253,9 @@
     },
     "no_free_busy": {
       "message": "Questo server non gestisce la pianificazione CalDAV, quindi non può dire quando altre persone sono occupate."
+    },
+    "series_too_long": {
+      "message": "Il server non può farlo perché una serie del calendario ha troppe date."
     },
     "no_busy_query": {
       "message": "Questo server non può dire quando questo calendario è occupato."
@@ -317,6 +326,12 @@
     "server_error": {
       "message": "La chiamata al server CalDAV non è riuscita ({action}). I dettagli sono nel log."
     },
+    "forbidden": {
+      "message": "Il server CalDAV non lo consente ({action})."
+    },
+    "import_incomplete": {
+      "message": "Il server ha smesso di rispondere durante l'importazione e {count} delle voci già scritte sono ancora nel calendario. Eliminale e poi ripeti l'importazione."
+    },
     "uid_clash": {
       "message": "Già in questo calendario: {uids}"
     },
@@ -352,6 +367,12 @@
     },
     "no_journals": {
       "message": "{name} non accetta voci di diario."
+    },
+    "series_answer_not_passed_on": {
+      "message": "SOGo non inoltra più all'organizzatore una risposta all'intera serie, perché almeno una delle sue date ha una risposta propria. Rispondi alle date una per una, oppure alla serie in SOGo stesso."
+    },
+    "journals_not_offered": {
+      "message": "Questo server non ha calendari per le voci di diario, quindi {name} non è stato creato."
     },
     "no_events": {
       "message": "{name} non accetta eventi."
@@ -612,7 +633,7 @@
     },
     "update_event": {
       "name": "Modifica evento",
-      "description": "Cambia qualsiasi proprietà di un evento, comprese quelle fuori dalla portata dell'azione standard del calendario.",
+      "description": "Cambia qualsiasi proprietà di un evento, comprese quelle fuori dalla portata dell'azione standard del calendario. Un campo indicato vuoto viene cancellato.",
       "fields": {
         "uid": {
           "name": "UID",
@@ -620,7 +641,7 @@
         },
         "recurrence_id": {
           "name": "ID ricorrenza",
-          "description": "La singola occorrenza da modificare, in una serie ricorrente."
+          "description": "La singola occorrenza da modificare, in una serie ricorrente. search_events con inizio e fine la restituisce come recurrence_id."
         },
         "recurrence_range": {
           "name": "Ambito della ricorrenza",
@@ -720,7 +741,7 @@
         },
         "recurrence_id": {
           "name": "ID ricorrenza",
-          "description": "La singola occorrenza da eliminare, in una serie ricorrente."
+          "description": "La singola occorrenza da eliminare, in una serie ricorrente. search_events con inizio e fine la restituisce come recurrence_id."
         },
         "recurrence_range": {
           "name": "Ambito della ricorrenza",
@@ -1122,7 +1143,7 @@
         },
         "access": {
           "name": "Accesso",
-          "description": "Se l'account può solo leggere o anche scrivere."
+          "description": "Se l'account può solo leggere o anche scrivere. Se omesso, solo lettura, anche se prima poteva scrivere."
         }
       }
     },
@@ -1150,7 +1171,7 @@
         },
         "recurrence_id": {
           "name": "ID ricorrenza",
-          "description": "Rispondere solo a questa occorrenza di una serie ricorrente."
+          "description": "Rispondere solo a questa occorrenza di una serie ricorrente. search_events con inizio e fine la restituisce come recurrence_id."
         },
         "response": {
           "name": "Risposta",

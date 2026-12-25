@@ -63,10 +63,14 @@ def _require_owned(calendar: caldav.Calendar, props: dict[str, Any]) -> None:
 
 def read_shares(calendar: caldav.Calendar) -> list[dict[str, Any]]:
     """Return who a calendar is shared with, its owner left out."""
-    dialect, invite, _ = _invite(calendar)
+    dialect, invite, props = _invite(calendar)
+    owner = href_in(props.get(dav.Owner.tag))
     shares = []
     for sharee in invite:
         href = sharee.findtext(dav.Href.tag) or ""
+        # Nextcloud lists the owner of a calendar with a public link.
+        if owner is not None and _same(href, owner):
+            continue
         if dialect == _OC:
             writes = sharee.find(f"{{{_OC}}}access/{{{_OC}}}read-write") is not None
             access: str | None = "read_write" if writes else "read"

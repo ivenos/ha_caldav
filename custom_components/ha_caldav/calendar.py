@@ -72,18 +72,21 @@ class HaCaldavCalendarEntity(HaCaldavEntity, CalendarEntity):
         super().__init__(managed)
         self.runtime_data = data
         self.colors = data.colors
-        self._attr_supported_features = (
-            CalendarEntityFeature.CREATE_EVENT
-            | CalendarEntityFeature.UPDATE_EVENT
-            | CalendarEntityFeature.DELETE_EVENT
-            if managed.writable and managed.capability.supports_events
-            else CalendarEntityFeature(0)
-        )
+        self._attr_supported_features = self._features(managed.writable)
         self._color_key = calendar_key(managed.calendar.url)
         self._attr_initial_color = self._server_color()
         self._written_color: str | None = None
         self._picked = False
         self._attr_unique_id = calendar_unique_id(entry.entry_id, managed.calendar.url)
+
+    def _features(self, writable: bool) -> CalendarEntityFeature:
+        if not writable or not self.managed.capability.supports_events:
+            return CalendarEntityFeature(0)
+        return (
+            CalendarEntityFeature.CREATE_EVENT
+            | CalendarEntityFeature.UPDATE_EVENT
+            | CalendarEntityFeature.DELETE_EVENT
+        )
 
     def get_initial_entity_options(self) -> er.EntityOptionsType | None:
         """Give a newly registered entity the server color, recorded as ours.
@@ -101,6 +104,7 @@ class HaCaldavCalendarEntity(HaCaldavEntity, CalendarEntity):
             self._written_color = entry.options.get(CALENDAR_DOMAIN, {}).get("color")
         await super().async_added_to_hass()
         self.async_on_remove(self.colors.async_add_listener(self._async_sync_color))
+        self.async_on_remove(self.colors.async_add_listener(self._async_note_rights))
         self._async_sync_color()
 
     @callback
@@ -117,6 +121,22 @@ class HaCaldavCalendarEntity(HaCaldavEntity, CalendarEntity):
             er.async_get(self.hass).async_update_entity_options(
                 self.entity_id, COLOR_STATE, {**state, "override": True}
             )
+
+    @callback
+    def _async_note_rights(self) -> None:
+        """Take over changed rights before the account reloads for them.
+
+        Core's calendar triggers stop for good when the registry changes while
+        an entity is being added, as it would with the new features.
+        """
+        found = (self.colors.data or {}).get(self._color_key)
+        writable = self.managed.capability.writable
+        if found is not None and found.writable is not None:
+            writable = found.writable
+        features = self._features(writable and not self.managed.read_only)
+        if features != self.supported_features:
+            self._attr_supported_features = features
+            self.async_write_ha_state()
 
     @callback
     def _async_sync_color(self) -> None:

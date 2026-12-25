@@ -8,13 +8,15 @@ them floating, a zoned one puts them in UTC.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import suppress
 from copy import deepcopy
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
-from itertools import islice
+from hashlib import sha256
+from itertools import islice, takewhile
 import logging
+import re
 from typing import Any
 
 import caldav
@@ -23,9 +25,11 @@ from homeassistant.util import dt as dt_util
 from icalendar import (
     Calendar as ICalCalendar,
     Event as ICalEvent,
+    vCalAddress,
     vDDDLists,
     vDDDTypes,
     vRecur,
+    vText,
 )
 
 from .api import (
@@ -40,9 +44,12 @@ from .api import (
     stamp,
     zoned_document,
 )
+from .capability import may_change
+from .connection import on_sogo
 from .const import ATTR_ORGANIZER, ATTR_TIME_ZONE
 from .errors import NETWORK_ERRORS, WRITE_ERRORS, Refused
 from .extras import (
+    alarm_key,
     apply_extras,
     as_datetime,
     check_rule,
@@ -90,6 +97,9 @@ def update_event(
     dav_event = object_by_uid(calendar, uid)
     tag = held_etag(dav_event, expected_etag)
     ical = dav_event.icalendar_instance
+    _name_days(ical)
+    _drop_doubles(ical)
+    held = ical.to_ical()
     master = _master(ical)
     # Aligned once: to_utc reads a bare date as local midnight and an aware
     # id as its own instant.
@@ -99,7 +109,7 @@ def update_event(
         else _align(master, parse_recurrence_id(recurrence_id))
     )
     if this_and_future and occurrence is not None:
-        if _deleted(ical, master, occurrence):
+        if _gone(ical, master, occurrence):
             raise Refused("occurrence_not_found", recurrence_id=recurrence_id)
         _back_on_its_slot(ical, master, occurrence, data)
         if "dtend" in data and "dtstart" not in data:
@@ -108,13 +118,23 @@ def update_event(
         slot = _slot(ical, master, occurrence, data)
         data = _editor_rule(master, data, slot, occurrence)
     quiet = only_personal(data)
-    save = partial(_save, dav_event, ical, addresses=addresses, tag=tag, quiet=quiet)
+    sogo = on_sogo(dav_event)
+    repeat = sogo and bool(_overrides(ical))
+    save = partial(
+        _save,
+        dav_event,
+        ical,
+        addresses=addresses,
+        tag=tag,
+        quiet=quiet,
+        repeat=repeat,
+    )
 
     if occurrence is None:
         if data.get("rrule") and "RECURRENCE-ID" in master:
             # No series head here; a rule on a detached instance is inert.
             raise Refused("not_recurring")
-        _update_series(ical, master, data, own_address, save, addresses)
+        _update_series(ical, master, data, own_address, save, addresses, sogo=sogo)
         return
 
     if this_and_future and "RECURRENCE-ID" in master:
@@ -123,12 +143,15 @@ def update_event(
     if not this_and_future:
         _check_kept(ical, master)
         target = _exception(ical, master, occurrence, recurrence_id)
-        before = _timing(target)
+        before, compared = _timing(target), _compared(target)
         _apply(target, _without_rrule(data), own_address)
         if _timing(target) != before:
             _ask_again(ical, target, addresses)
         _share_organizer(ical, target)
-        save(target)
+        # Nextcloud follows the cancellation of a new exception with a request
+        # that takes it back.
+        unseen = _compared(target) == compared if sogo else _is_canceled(target)
+        save(target, repeat=unseen)
         return
 
     first = _first_shown(ical, master, occurrence)
@@ -147,6 +170,7 @@ def update_event(
         start = master["DTSTART"].dt
         head = start if first or to_utc(occurrence) < to_utc(start) else occurrence
         split = _override(ical, occurrence)
+        revised = []
         if split is not None and _rule_rewritten(master, data) and not data["rrule"]:
             data = {**_shown_span(split), **data}
         else:
@@ -156,10 +180,10 @@ def update_event(
                 _apply(split, own, own_address)
                 if _timing(split) != before:
                     _ask_again(ical, split, addresses)
-                stamp(split, addresses, quiet)
+                revised.append(split)
             shown = occurrence if split is None else split["DTSTART"].dt
             data = _rebased(master, data, head, shown)
-        _update_series(ical, master, data, own_address, save, addresses)
+        _update_series(ical, master, data, own_address, save, addresses, revised, sogo)
         return
 
     if "RRULE" not in master:
@@ -175,28 +199,30 @@ def update_event(
         raise Refused("event_exclusion_rule_not_kept")
 
     if not _has_occurrences_from(master, occurrence):
-        return
+        raise Refused("occurrence_not_found", recurrence_id=recurrence_id)
 
     # RFC 4791 allows one UID per object; a derived UID lets a retry overwrite
     # the tail instead of duplicating it.
-    tail = save_document(
-        calendar,
-        _tail_document(ical, master, data, occurrence, own_address, addresses, quiet),
-        as_todo=False,
-        overwrite=True,
-        quiet=quiet,
+    document = _tail_document(
+        ical, master, data, occurrence, held, own_address, addresses, quiet
     )
+    if not sogo:
+        _put_series_last(document)
+    elif not may_change(dav_event):
+        raise caldav.error.AuthorizationError(str(dav_event.url))
+    tail = save_document(calendar, document, as_todo=False, overwrite=True, quiet=quiet)
+    before, dropped = deepcopy(master), []
     try:
         _cap_series(master, occurrence)
-        _drop_overrides(ical, master, occurrence, from_occurrence=True)
+        dropped = _drop_overrides(ical, master, occurrence, from_occurrence=True)
         # Nextcloud refuses an object left with no instance at all.
         if _series_empty(master) and not _overrides(ical):
             delete_resource(dav_event, tag)
         else:
-            _save(dav_event, ical, master, addresses, tag, quiet)
+            _save(dav_event, ical, master, addresses, tag, quiet, repeat, before=before)
     except WRITE_ERRORS:
         # The server may have committed the cap before the timeout.
-        if _head_uncapped(calendar, uid, occurrence):
+        if _head_untouched(calendar, uid, occurrence, dropped):
             _discard(tail)
         else:
             _LOGGER.warning(
@@ -211,8 +237,10 @@ def _update_series(
     master: Any,
     data: dict[str, Any],
     own_address: str | None,
-    save: Callable[[Any], None],
+    save: Callable[..., None],
     addresses: list[str] | None = None,
+    revised: Collection[Any] = (),
+    sogo: bool = False,
 ) -> None:
     """Apply an edit to every occurrence of a series and save it."""
     # As written, not as an instant: to_utc reads a bare date as local midnight.
@@ -220,17 +248,18 @@ def _update_series(
     old_timing = _timing(master)
     old_rule = master.get("RRULE")
     old_text = _rule_string(master)
+    before, revised = deepcopy(master), list(revised)
     _apply(master, data, own_address)
     recur = master.get("RRULE")
     if recur is not None and (
         old_rule is None or rule_parts(recur) != rule_parts(old_rule)
     ):
-        move_onto_rule(master, recur)
+        move_onto_rule(master, recur, master["DTSTART"].dt)
     if ATTR_ORGANIZER in data:
         for override in _overrides(ical):
             if override is not master:
                 apply_extras(override, {ATTR_ORGANIZER: data[ATTR_ORGANIZER]})
-                stamp(override, addresses)
+                revised.append(override)
     else:
         _share_organizer(ical, master)
     new_start = master["DTSTART"].dt
@@ -243,7 +272,7 @@ def _update_series(
         # A rule left as it was ends where it did relative to the series; one
         # at the end of time stays there.
         with suppress(OverflowError):
-            recur["UNTIL"] = [move(recur["UNTIL"][0])]
+            recur["UNTIL"] = [_end_along(recur, old_start, new_start, move)]
             if _frame(new_start) != _frame(old_start):
                 replace(master, "rrule", framed_rule(recur, new_start))
     if (
@@ -273,7 +302,7 @@ def _update_series(
                     if override is not master:
                         _shift_override(override, move, master, old_start)
                         _ask_again(ical, override, addresses)
-                        stamp(override, addresses)
+                        revised.append(override)
                 _shift_dates(master, move)
             if rule_changed or stays:
                 for override in _fitted(master, _overrides(ical), stays):
@@ -281,7 +310,123 @@ def _update_series(
                         ical.subcomponents.remove(override)
     if start_moved or rule_changed or _timing(master) != old_timing:
         _ask_again(ical, master, addresses)
-    save(master)
+    for override in _overrides(ical):
+        if override is master:
+            continue
+        timing = _timing(override)
+        if _follow_series(override, before, master, sogo):
+            revised.append(override)
+        if _timing(override) != timing:
+            _ask_again(ical, override, addresses)
+    # A moved exception is a new one to Nextcloud, as in update_event, and so is
+    # any to a new guest.
+    invited = _attendees(master).keys() - _attendees(before).keys()
+    unseen = {"repeat": True} if (move or invited) and _canceled(ical) else {}
+    save(master, revised=revised, before=before, **unseen)
+
+
+_OWN = frozenset(
+    {
+        *_RECURRING,
+        "RECURRENCE-ID",
+        "UID",
+        "DTSTART",
+        "DTEND",
+        "DURATION",
+        "DTSTAMP",
+        "CREATED",
+        "LAST-MODIFIED",
+        "SEQUENCE",
+        "ORGANIZER",
+        "ATTENDEE",
+        "REQUEST-STATUS",
+    }
+)
+
+
+def _follow_series(override: Any, before: Any, series: Any, sogo: bool = False) -> bool:
+    """Give an exception what an edit changed on its series and it had the same.
+
+    An answer to one date makes a server store an exception that differs from
+    the series in nothing else.
+    """
+    held = override.to_ical()
+    for key in (before.keys() | series.keys()) - _OWN:
+        new = _lines(series, key)
+        if new == _lines(before, key):
+            continue
+        canceled = key == "STATUS" and _is_canceled(series)
+        if canceled or _lines(override, key) == _lines(before, key):
+            override.pop(key, None)
+            if key in series:
+                override[key] = deepcopy(series[key])
+    _follow_attendees(override, before, series, sogo)
+    old, new = _alarms(before), _alarms(series)
+    if new != old and _reminders(override) == _reminders(before):
+        override.subcomponents = [
+            part for part in override.subcomponents if part.name != "VALARM"
+        ] + deepcopy([part for part in series.subcomponents if part.name == "VALARM"])
+    length = _length(series)
+    if (
+        length != _length(before)
+        and _length(override) == _length(before)
+        and _all_day(override["DTSTART"].dt) == _all_day(before["DTSTART"].dt)
+    ):
+        replace(override, "duration", None)
+        _set_time(override, "dtend", override["DTSTART"].dt + length)
+    return override.to_ical() != held
+
+
+def _follow_attendees(override: Any, before: Any, series: Any, sogo: bool) -> None:
+    """Invite to an exception, or uninvite from it, whom an edit did on its series.
+
+    SOGo adds who is new to the series to its exceptions itself, listed or not.
+    """
+    old, new, own = (_attendees(item) for item in (before, series, override))
+    kept = {
+        address: line
+        for address, line in own.items()
+        if address in new or address not in old
+    }
+    added = {
+        address: deepcopy(line)
+        for address, line in new.items()
+        if address not in old and address not in own and not sogo
+    }
+    organizer = comparable_address(str(override.get("ORGANIZER", "")))
+    if old and not new and kept.keys() == {organizer}:
+        kept = {}
+    if added or len(kept) != len(own):
+        override.pop("ATTENDEE", None)
+        for line in (*kept.values(), *added.values()):
+            override.add("ATTENDEE", line, encode=False)
+
+
+def _attendees(component: Any) -> dict[str, Any]:
+    held = component.get("ATTENDEE")
+    lines = held if isinstance(held, list) else [] if held is None else [held]
+    return {comparable_address(str(line)): line for line in lines}
+
+
+def _lines(component: Any, key: str) -> list[tuple[bytes, dict[str, Any]]]:
+    held = component.get(key)
+    values = held if isinstance(held, list) else [] if held is None else [held]
+    return [
+        (value.to_ical(), dict(getattr(value, "params", {}) or {})) for value in values
+    ]
+
+
+def _alarms(component: Any) -> list[bytes]:
+    return [part.to_ical() for part in component.subcomponents if part.name == "VALARM"]
+
+
+def _reminders(component: Any) -> list[str]:
+    """Return the alarms as Home Assistant shows them.
+
+    Apple gives each one a UID of its own, DAVx5 the title of its event.
+    """
+    alarms = (part for part in component.subcomponents if part.name == "VALARM")
+    return sorted(str(key) for part in alarms if (key := alarm_key(part)) is not None)
 
 
 def _canceled(ical: Any) -> set[datetime]:
@@ -292,12 +437,23 @@ def _canceled(ical: Any) -> set[datetime]:
     }
 
 
-def _deleted(ical: Any, master: Any, occurrence: datetime | date) -> bool:
-    """Return whether another app deleted the occurrence since the dialog showed it."""
+def _gone(ical: Any, master: Any, occurrence: datetime | date) -> bool:
+    """Return whether a series lost the occurrence since it was read.
+
+    Another app deleted it, or a write whose answer got lost moved the series,
+    and to repeat that one would move it once more.
+    """
     if (override := _override(ical, occurrence)) is not None:
         return _is_canceled(override)
+    if _excluded(master, occurrence):
+        return True
     target = to_utc(occurrence)
-    return any(to_utc(value) == target for value in date_values(master, "EXDATE"))
+    if any(to_utc(start_of(value)) == target for value in date_values(master, "RDATE")):
+        return False
+    try:
+        return master.get("RRULE") is not None and not _has_slot(master, occurrence)
+    except Refused:
+        return False
 
 
 def _is_canceled(item: Any) -> bool:
@@ -486,7 +642,23 @@ def _editor_rule(
     shown, own = _local(start), _in_zone_of(slot, held)
     until = new.get("UNTIL", [None])[0]
     old = held if occurrence is None else occurrence
-    if _all_day(slot) and not _all_day(held) and isinstance(until, datetime):
+    if (
+        stored is not None
+        and (
+            _another_day_of_month(stored, new)
+            or (
+                to_utc(slot) != to_utc(old)
+                and rule_parts(new)
+                in (rule_parts(stored), rule_parts(_unchanged(stored, shown)))
+            )
+        )
+        and (end := _end_moved(master, until, old, slot)) is not None
+    ):
+        if _part(stored, "FREQ") == "MONTHLY":
+            end = _end_in_month(stored, held, old, new, own) or end
+        new["UNTIL"] = [end]
+        data = {**data, "rrule": new.to_ical().decode("utf-8")}
+    elif _all_day(slot) and not _all_day(held) and isinstance(until, datetime):
         # The switch to all-day leaves the UNTIL of the times it had.
         day = _wall_at(held, until).date()
         new["UNTIL"] = [day + (_day_shown(old) - _wall_at(held, old).date())]
@@ -538,6 +710,111 @@ def _editor_rule(
     else:
         return data
     return {**data, "rrule": fixed.to_ical().decode("utf-8")}
+
+
+def _end_moved(
+    master: Any, until: Any, old: datetime | date, slot: datetime | date
+) -> datetime | date | None:
+    """Return the end of a series moved along with its start.
+
+    None unless the edit left the end at the day the editor shows for it. That
+    day may be the first one cut off: Nextcloud Calendar ends a series a second
+    before it. A rule for several weekdays keeps them, so only the time of its
+    end moves.
+    """
+    held, ends = master["DTSTART"].dt, master["RRULE"].get("UNTIL")
+    if not ends or until is None:
+        return None
+    end, days = until_frame(held, ends[0]), _day_shown(slot) - _day_shown(old)
+    stays = days if len(master["RRULE"].get("BYDAY", [])) > 1 else timedelta(0)
+    if _all_day(held):
+        end = end.date() if isinstance(end, datetime) else end
+        # rrule.js reads a date as midnight UTC.
+        shown = {end, _day_shown(datetime.combine(end, time.min, UTC))}
+        if _day_shown(until) not in shown:
+            return None
+        return end + days - stays
+    shown = {_day_shown(end)}
+    if isinstance(end, datetime) and end.tzinfo is None:
+        # It reads a floating end as UTC too.
+        shown.add(_day_shown(end.replace(tzinfo=UTC)))
+    if _day_shown(until) not in shown:
+        return None
+    if (last := _last_date(master["RRULE"], held)) is None:
+        return None
+    if _all_day(slot):
+        return _day_shown(last) + days - stays
+    move = _wall(master, slot) - _wall(master, old) - stays
+    return shifted(last, move, _zone(master))
+
+
+def _another_day_of_month(stored: Any, new: Any) -> bool:
+    """Return whether two monthly rules name their day alike, but another one."""
+    return (
+        _part(stored, "FREQ") == _part(new, "FREQ") == "MONTHLY"
+        and ("BYDAY" in stored) == ("BYDAY" in new)
+        and rule_parts(stored) != rule_parts(new)
+    )
+
+
+def _end_in_month(
+    stored: Any,
+    held: datetime | date,
+    old: datetime | date,
+    new: Any,
+    start: datetime | date,
+) -> datetime | date | None:
+    """Return the end that has a monthly rule reach the month the stored one did."""
+    dates = list(islice(rule_from(stored, held), _MAX_OCCURRENCES))
+    if not 0 < len(dates) < _MAX_OCCURRENCES:
+        return None
+    last, first, old = dates[-1], as_datetime(start), _wall_at(held, old)
+    months = (last.year + first.year - old.year) * 12 + last.month + first.month
+    year, month = divmod(months - old.month, 12)
+    limit = datetime(year, month + 1, 1, tzinfo=first.tzinfo)
+    last = max(takewhile(limit.__gt__, rule_from(_endless(new), start)), default=None)
+    return last if last is None or last.tzinfo is None else to_utc(last)
+
+
+def _end_along(
+    rule: Any,
+    old_start: datetime | date,
+    new_start: datetime | date,
+    move: Callable[[Any], Any],
+) -> datetime | date:
+    """Return the end of a rule that keeps its parts while its start moves.
+
+    From the last date itself once the series becomes whole-day, as the UNTIL
+    may be a second before the first date cut off.
+    """
+    if _part(rule, "FREQ") == "MONTHLY":
+        end = _end_in_month(rule, old_start, old_start, rule, new_start)
+        if end is not None:
+            return end.date() if _all_day(new_start) else end
+    if isinstance(old_start, datetime) and not isinstance(new_start, datetime):
+        return move(_last_date(rule, old_start) or rule["UNTIL"][0])
+    return move(rule["UNTIL"][0])
+
+
+def _last_date(rule: Any, start: datetime | date) -> datetime | None:
+    """Return the last date a rule with an end gives a timed series.
+
+    None where that takes too long to tell or there is none.
+    """
+    if not _by_the_day(rule):
+        return None
+    dates = list(islice(rule_from(rule, start), _MAX_OCCURRENCES))
+    if not 0 < len(dates) < _MAX_OCCURRENCES:
+        return None
+    last = dates[-1]
+    return last if last.tzinfo is None else to_utc(last)
+
+
+def _by_the_day(rule: Any) -> bool:
+    """Return whether a rule gives one date a day at most, walked quickly."""
+    return _part(rule, "FREQ") in _COARSE and not any(
+        key in rule for key in ("BYHOUR", "BYMINUTE", "BYSECOND")
+    )
 
 
 def _days_crossed(
@@ -731,15 +1008,18 @@ def delete_event(
         return
 
     ical = dav_event.icalendar_instance
+    _name_days(ical)
+    _drop_doubles(ical)
     master = _master(ical)
     occurrence = _align(master, parse_recurrence_id(recurrence_id))
+    repeat = on_sogo(dav_event) and bool(_overrides(ical))
 
     if this_and_future:
         if "RECURRENCE-ID" in master and len(ical.walk("VEVENT")) > 1:
             # No series head, so which instance stands in for it is the
             # order the server listed them in.
             raise Refused("not_recurring")
-        if _deleted(ical, master, occurrence):
+        if _gone(ical, master, occurrence):
             raise Refused("occurrence_not_found", recurrence_id=recurrence_id)
         if to_utc(occurrence) <= to_utc(master["DTSTART"].dt) or _first_shown(
             ical, master, occurrence
@@ -749,6 +1029,7 @@ def delete_event(
             delete_resource(dav_event, tag)
             return
     _check_kept(ical, master)
+    before = deepcopy(master)
     if this_and_future:
         if any(organized_elsewhere(item, addresses) for item in ical.walk("VEVENT")):
             raise Refused("invitation_shortened")
@@ -758,9 +1039,14 @@ def delete_event(
         target = _override(ical, occurrence)
         if target is None:
             raise Refused("occurrence_not_found", recurrence_id=recurrence_id)
-        remaining = [v for v in _overrides(ical) if v is not target]
+        remaining = [
+            v for v in _overrides(ical) if v is not target and not _is_canceled(v)
+        ]
         if not remaining:
             delete_resource(dav_event, tag)
+            return
+        if repeat and organized_elsewhere(target, addresses):
+            _decline(dav_event, ical, target, addresses, tag)
             return
         ical.subcomponents.remove(target)
         _save(dav_event, ical, None, addresses, tag)
@@ -768,13 +1054,42 @@ def delete_event(
     else:
         if "RRULE" not in master:
             raise Refused("not_recurring")
+        if repeat and organized_elsewhere(master, addresses):
+            target = _exception(ical, master, occurrence, recurrence_id)
+            _decline(dav_event, ical, target, addresses, tag)
+            return
+        if (
+            _override(ical, occurrence) is None
+            and not _excluded(master, occurrence)
+            and _gone(ical, master, occurrence)
+        ):
+            raise Refused("occurrence_not_found", recurrence_id=recurrence_id)
         _add_exdate(master, occurrence)
         _drop_overrides(ical, master, occurrence, from_occurrence=False)
         if _series_empty(master) and not _overrides(ical):
             delete_resource(dav_event, tag)
             return
 
-    _save(dav_event, ical, master, addresses, tag)
+    _save(dav_event, ical, master, addresses, tag, repeat=repeat, before=before)
+
+
+def _decline(
+    dav_event: caldav.Event,
+    ical: Any,
+    target: Any,
+    addresses: list[str] | None,
+    tag: str | None,
+) -> None:
+    """Hide one date from an invited account and decline it.
+
+    In a series with exceptions SOGo passes on no excluded date, and answers a
+    removed exception with a 403 or for the other dates.
+    """
+    _answer([target], "DECLINED", addresses or [])
+    replace(target, "status", "CANCELLED")
+    _put_last(ical, target)
+    dav_event.icalendar_instance = as_written(ical)
+    put_resource(dav_event, tag)
 
 
 def respond_to_invitation(
@@ -788,32 +1103,106 @@ def respond_to_invitation(
     event = object_by_uid(calendar, uid)
     tag = held_etag(event, None)
     instance = event.icalendar_instance
-    wanted = {comparable_address(address) for address in addresses}
     components = instance.walk("VEVENT")
     if recurrence_id is not None:
+        _name_days(instance)
         master = _master(instance)
         if _ranged(instance):
             raise Refused("event_ranged_change_not_kept")
         occurrence = _align(master, parse_recurrence_id(recurrence_id))
-        if _override(instance, occurrence) is None and not _invited(master, wanted):
+        if _override(instance, occurrence) is None and not _invited(master, addresses):
             raise Refused("not_an_attendee")
         components = [_exception(instance, master, occurrence, recurrence_id)]
-    changed = False
-    for component in components:
-        for attendee in _invited(component, wanted):
-            attendee.params["PARTSTAT"] = partstat
-            # An RFC 6638 server relays the reply only once RSVP is off.
-            attendee.params["RSVP"] = "FALSE"
-            changed = True
-    if not changed:
+    components = [item for item in components if _invited(item, addresses)]
+    if not components:
         raise Refused("not_an_attendee")
+    sogo = on_sogo(event)
+    if (
+        sogo
+        and any("RECURRENCE-ID" not in item for item in components)
+        and any(_answered(item) for item in _overrides(instance))
+    ):
+        raise Refused("series_answer_not_passed_on")
+    if len(components) > 1 and sogo:
+        # SOGo passes on one answer per write, and one to an exception first.
+        for slot in sorted(_slot_key(item) for item in components):
+            event.load()
+            instance = event.icalendar_instance
+            (answered,) = [v for v in instance.walk("VEVENT") if _slot_key(v) == slot]
+            _answer([answered], partstat, addresses)
+            _put_last(instance, answered)
+            event.icalendar_instance = as_written(instance)
+            put_resource(event, held_etag(event, None))
+        return
+    _answer(components, partstat, addresses)
+    if sogo:
+        _put_last(instance, components[0])
+    else:
+        _put_series_last(instance)
     # The document, not its text, which caldav would run through vcal.fix.
     event.icalendar_instance = as_written(instance)
     put_resource(event, tag)
 
 
-def _invited(component: Any, wanted: set[str]) -> list[Any]:
+def _put_last(ical: Any, component: Any) -> None:
+    """Put an exception last, the first SOGo compares and the only one it passes on."""
+    if "RECURRENCE-ID" in component:
+        others = [part for part in ical.subcomponents if part is not component]
+        ical.subcomponents = [*others, component]
+
+
+def _put_series_last(ical: Any) -> None:
+    """Put a series with a canceled date last, with a status of its own.
+
+    sabre takes the last STATUS of an object for that of the whole series.
+    """
+    master = _master(ical)
+    if (
+        "RECURRENCE-ID" in master
+        or not any(_is_canceled(item) for item in _overrides(ical))
+        or not any("ATTENDEE" in item for item in ical.walk("VEVENT"))
+    ):
+        return
+    if "STATUS" not in master:
+        master.add("STATUS", "CONFIRMED")
+    others = [part for part in ical.subcomponents if part is not master]
+    # It also reads every RECURRENCE-ID in the zone of the first.
+    others.sort(key=_named_in_utc)
+    ical.subcomponents = [*others, master]
+
+
+def _named_in_utc(component: Any) -> bool:
+    name = component.get("RECURRENCE-ID")
+    return name is not None and name.to_ical().endswith(b"Z")
+
+
+def _answered(component: Any) -> bool:
+    """Return whether SOGo takes an exception for changed on every write.
+
+    It removes RSVP from who answered and adds it to each write before comparing.
+    """
+    return any(not line.params.get("RSVP") for line in _attendees(component).values())
+
+
+def _slot_key(component: Any) -> str:
+    """Return the slot of an exception, or an empty text for the series itself."""
+    if "RECURRENCE-ID" not in component:
+        return ""
+    return to_utc(component["RECURRENCE-ID"].dt).isoformat()
+
+
+def _answer(components: list[Any], partstat: str, addresses: list[str]) -> None:
+    """Set the participation status of these addresses."""
+    for component in components:
+        for attendee in _invited(component, addresses):
+            attendee.params["PARTSTAT"] = partstat
+            # An RFC 6638 server relays the reply only once RSVP is off.
+            attendee.params["RSVP"] = "FALSE"
+
+
+def _invited(component: Any, addresses: list[str]) -> list[Any]:
     """Return the attendee lines of a component that name one of these addresses."""
+    wanted = {comparable_address(address) for address in addresses}
     attendees = component.get("ATTENDEE")
     if attendees is None:
         return []
@@ -877,6 +1266,40 @@ def _dated(vevent: Any) -> Any:
 def _rule_string(master: Any) -> str | None:
     rrule = master.get("RRULE")
     return rrule.to_ical().decode("utf-8") if rrule is not None else None
+
+
+def _name_days(ical: Any) -> None:
+    """Name the exceptions of a whole-day series by their day.
+
+    SOGo's web interface names them by midnight UTC.
+    """
+    start = _master(ical).get("DTSTART")
+    if start is None or isinstance(start.dt, datetime):
+        return
+    for item in _overrides(ical):
+        slot = item["RECURRENCE-ID"].dt
+        if isinstance(slot, datetime) and slot.time() == time.min:
+            replace(item, "recurrence-id", slot.date())
+
+
+def _drop_doubles(ical: Any) -> None:
+    """Keep one exception for each date, the newest and of those the first.
+
+    sabre writes them twice when a guest deletes a series, reads the last one and
+    answers in the first.
+    """
+    kept: dict[datetime, Any] = {}
+    for item in _overrides(ical):
+        slot = to_utc(item["RECURRENCE-ID"].dt)
+        held = kept.setdefault(slot, item)
+        if int(item.get("SEQUENCE", 0)) > int(held.get("SEQUENCE", 0)):
+            kept[slot] = item
+    ones = {id(item) for item in kept.values()}
+    ical.subcomponents = [
+        part
+        for part in ical.subcomponents
+        if "RECURRENCE-ID" not in part or id(part) in ones
+    ]
 
 
 def _overrides(ical: Any) -> list[Any]:
@@ -985,15 +1408,17 @@ def _drop_overrides(
     occurrence: datetime | date,
     from_occurrence: bool,
     all_overrides: bool = False,
-) -> None:
+) -> list[Any]:
     """Remove overrides, but never the component _master() returned."""
-    target = to_utc(occurrence)
+    target, dropped = to_utc(occurrence), []
     for vevent in _overrides(ical):
         if vevent is master:
             continue
         moment = to_utc(vevent["RECURRENCE-ID"].dt)
         if all_overrides or (moment >= target if from_occurrence else moment == target):
             ical.subcomponents.remove(vevent)
+            dropped.append(vevent)
+    return dropped
 
 
 def _align(master: Any, occurrence: datetime | date) -> datetime | date:
@@ -1019,18 +1444,18 @@ def _align(master: Any, occurrence: datetime | date) -> datetime | date:
 def _add_exdate(master: Any, occurrence: datetime | date) -> None:
     """Cancel an occurrence, once. A retry must not append a second line."""
     aligned = _align(master, occurrence)
-    target = to_utc(aligned)
-    if any(to_utc(value) == target for value in date_values(master, "EXDATE")):
-        return
-    master.add("EXDATE", vDDDTypes(aligned))
+    if not _excluded(master, aligned):
+        master.add("EXDATE", vDDDTypes(aligned))
+
+
+def _excluded(master: Any, occurrence: datetime | date) -> bool:
+    target = to_utc(occurrence)
+    return any(to_utc(value) == target for value in date_values(master, "EXDATE"))
 
 
 def _is_occurrence(master: Any, occurrence: datetime | date) -> bool:
-    target = to_utc(occurrence)
     # An excluded slot is not one; an override there would stay hidden.
-    if any(to_utc(value) == target for value in date_values(master, "EXDATE")):
-        return False
-    return _has_slot(master, occurrence)
+    return not _excluded(master, occurrence) and _has_slot(master, occurrence)
 
 
 def _has_slot(master: Any, moment: datetime | date) -> bool:
@@ -1066,6 +1491,7 @@ def _tail_document(
     master: Any,
     data: dict[str, Any],
     occurrence: datetime | date,
+    held: bytes,
     own_address: str | None = None,
     addresses: list[str] | None = None,
     quiet: bool = False,
@@ -1075,6 +1501,7 @@ def _tail_document(
     The document, not its text, which caldav would run through vcal.fix. Only
     the series moves: a VTODO sharing the resource keeps its uid there.
     """
+    uid = _tail_uid(str(master["UID"]), occurrence, held)
     source = ICalCalendar.from_ical(ical.to_ical())
     vevent = _master(source)
     target = to_utc(_align(master, occurrence))
@@ -1093,6 +1520,7 @@ def _tail_document(
     if not quiet:
         _ask_again(source, vevent, addresses)
     _anchor_at(vevent, master, occurrence)
+    before = deepcopy(vevent)
     slot = vevent["DTSTART"].dt
     _apply(
         vevent,
@@ -1102,7 +1530,7 @@ def _tail_document(
     kept = _tail_rrule(master, occurrence)
     wanted = _wanted_rule(master, data, kept) if rewritten and not removed else None
     if wanted is not None and not _same_parts(kept, wanted):
-        move_onto_rule(vevent, wanted)
+        move_onto_rule(vevent, wanted, vevent["DTSTART"].dt)
     move, stays = _exception_mover(vevent, kept, slot, wanted or kept)
     replaced = removed or (
         rewritten and not _same_rule(kept, slot, wanted, vevent["DTSTART"].dt, move)
@@ -1114,7 +1542,6 @@ def _tail_document(
     ]
     if split is not None and any(override is split for override in carried):
         _apply(split, own, own_address)
-    uid = _tail_uid(str(master["UID"]), occurrence)
     now = dt_util.utcnow()
     for component in (vevent, *carried):
         replace(component, "uid", uid)
@@ -1132,26 +1559,30 @@ def _tail_document(
     )
     if replaced and not removed:
         check_rule(vevent["RRULE"], start)
-    if not _self_anchored(vevent):
-        raise Refused("rrule_mismatch")
     if move:
         _shift_dates(vevent, move)
         # A rule given in the editor's spelling carries its own end.
         recur = vevent.get("RRULE")
-        if wanted is None and recur is not None and (until := recur.get("UNTIL")):
-            recur["UNTIL"] = [move(until[0])]
+        if wanted is None and recur is not None and recur.get("UNTIL"):
+            recur["UNTIL"] = [_end_along(recur, slot, start, move)]
             if _frame(start) != _frame(slot):
                 replace(vevent, "rrule", framed_rule(recur, start))
         for override in carried:
             _shift_override(override, move, vevent, slot)
+    if not _self_anchored(vevent):
+        raise Refused("rrule_mismatch")
     if stays or (replaced and not removed):
         gone = _fitted(vevent, carried, stays)
         carried = [item for item in carried if not any(item is one for one in gone)]
-    for override in carried if not quiet else ():
-        _ask_again(source, override, addresses)
+    for override in carried:
+        if ATTR_ORGANIZER in data:
+            apply_extras(override, {ATTR_ORGANIZER: data[ATTR_ORGANIZER]})
+        _follow_series(override, before, vevent)
+        _keep_a_guest(vevent, override)
+        if not quiet:
+            _ask_again(source, override, addresses)
     zones = [sub for sub in source.subcomponents if sub.name == "VTIMEZONE"]
-    # Master first: caldav reads the first non-timezone component, and a
-    # RECURRENCE-ID there sends it looking for a uid that does not exist yet.
+    # SOGo takes the first component of a new object for the series.
     source.subcomponents = [*zones, vevent, *carried]
     _share_organizer(source, vevent)
     return zoned_document(source)
@@ -1213,13 +1644,16 @@ def _shift_override(
     )
     slot = override["RECURRENCE-ID"].dt
     days = _day_shown(move(slot)) - _day_shown(slot)
+    off = _wall(master, move(slot)) - _wall(master, slot) if not reframed else None
     for key in ("RECURRENCE-ID", "DTSTART", "DTEND"):
         if key in override:
             value = override[key].dt
             if whole_days and key != "RECURRENCE-ID":
                 moved = _day_shown(value) + days
-            else:
+            elif key == "RECURRENCE-ID" or reframed:
                 moved = move(value)
+            else:
+                moved = shifted(value, off, _zone(master))
             params = override[key].params
             del override[key]
             override.add(key, moved)
@@ -1236,16 +1670,21 @@ def _shift_override(
             override.add("DTEND", override["DTSTART"].dt + length)
 
 
-def _tail_uid(uid: str, occurrence: datetime | date) -> str:
-    """Return the uid of the series split off at an occurrence.
+_SPLIT_OFF = re.compile(r"(-\d{8}T\d{6}Z?(-[0-9a-f]{8})?)+$")
 
-    Off the value as written, so a retry derives the same uid in every zone.
+
+def _tail_uid(uid: str, occurrence: datetime | date, held: bytes) -> str:
+    """Return the uid of the series an edit splits off at an occurrence.
+
+    Off the value and the object as stored, so a retry derives the same uid in
+    every zone, and a later split at the same occurrence one of its own. The
+    mark of an earlier split goes: servers take 255 characters at most.
     """
     if isinstance(occurrence, datetime) and occurrence.tzinfo is not None:
         stamp = occurrence.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
     else:
         stamp = as_datetime(occurrence).strftime("%Y%m%dT%H%M%S")
-    return f"{uid}-{stamp}"
+    return f"{_SPLIT_OFF.sub('', uid)}-{stamp}-{sha256(held).hexdigest()[:8]}"
 
 
 def _tail_rrule(master: Any, occurrence: datetime | date) -> vRecur | None:
@@ -1357,12 +1796,51 @@ def _exception_mover(
         or not _first_is(new, start)
         or _days_follow(old, old_start, new, start, move)
     ):
-        return move, False
+        return _month_mover(old, old_start, new, start, move), False
     zone = old_start.tzinfo if isinstance(old_start, datetime) else None
     stay = _mover(master, shifted(old_start, days, zone))
     if _days_stay(old, old_start, new, start, stay):
         return stay, True
-    return move, False
+    return _month_mover(old, old_start, new, start, move), False
+
+
+def _month_mover(
+    old: Any,
+    old_start: datetime | date,
+    new: Any,
+    start: datetime | date,
+    move: Callable[[Any], Any] | None,
+) -> Callable[[Any], Any] | None:
+    """Return how the dates of a monthly rule follow it to another day, by month."""
+    if (
+        move is None
+        or old is None
+        or new is None
+        or not _part(old, "FREQ") == _part(new, "FREQ") == "MONTHLY"
+        or not _first_is(new, start)
+    ):
+        return move
+    slots = list(islice(rule_from(_endless(old), old_start), _COMPARED))
+    given = list(islice(rule_from(_endless(new), start), _COMPARED))
+    by_month = {_month(slot): slot for slot in given}
+    if len(by_month) < len(given) or len({*map(_month, slots)}) < len(slots):
+        return move
+    later = _month(as_datetime(start)) - _month(as_datetime(old_start))
+    pairs = {to_utc(slot): by_month.get(_month(slot) + later) for slot in slots}
+
+    def moved(value: Any) -> Any:
+        if (found := pairs.get(to_utc(value))) is None:
+            return move(value)
+        if not isinstance(start, datetime):
+            return found.date()
+        zone = getattr(value, "tzinfo", None)
+        return found.astimezone(zone) if zone and found.tzinfo else found
+
+    return moved
+
+
+def _month(value: datetime) -> int:
+    return value.year * 12 + value.month
 
 
 def _wall(master: Any, value: datetime | date) -> datetime:
@@ -1378,7 +1856,7 @@ def _wall_at(dtstart: datetime | date, value: datetime | date) -> datetime:
     if not isinstance(value, datetime):
         return datetime.combine(value, time.min)
     zone = dtstart.tzinfo or dt_util.get_default_time_zone()
-    if str(value.tzinfo) == str(zone):
+    if value.tzinfo is None or str(value.tzinfo) == str(zone):
         # Straight off the value: a spring-forward hour comes back an hour
         # later from a trip through UTC.
         return value.replace(tzinfo=None)
@@ -1401,14 +1879,21 @@ def _has_occurrences_from(master: Any, occurrence: datetime | date) -> bool:
     return master.get("RRULE") is not None and not _ends_before(master, occurrence)
 
 
-def _head_uncapped(
-    calendar: caldav.Calendar, uid: str, occurrence: datetime | date
+def _head_untouched(
+    calendar: caldav.Calendar,
+    uid: str,
+    occurrence: datetime | date,
+    dropped: list[Any],
 ) -> bool:
+    """Return whether a series still has its later dates, the changed ones included."""
     try:
         ical = object_by_uid(calendar, uid).icalendar_instance
     except NETWORK_ERRORS:
         return False
-    return _has_occurrences_from(_master(ical), occurrence)
+    held = {_slot_key(item) for item in _overrides(ical)}
+    return held.issuperset(map(_slot_key, dropped)) and _has_occurrences_from(
+        _master(ical), occurrence
+    )
 
 
 def _discard(tail: Any) -> None:
@@ -1506,18 +1991,20 @@ def _until(master: Any, occurrence: datetime | date) -> datetime | date:
     with the start time.
     """
     aligned = _align(master, occurrence)
-    if not isinstance(aligned, datetime):
-        return aligned - timedelta(days=1)
     recur = master["RRULE"]
     kept = None
-    # Walked from DTSTART, which only a rule of a day or more does quickly.
-    if str((recur.get("FREQ") or [""])[0]).upper() in _COARSE and not any(
-        key in recur for key in ("BYHOUR", "BYMINUTE", "BYSECOND")
-    ):
+    # Walked from DTSTART.
+    if _by_the_day(recur):
         try:
-            kept = rule_from(recur, master["DTSTART"].dt).before(aligned)
+            kept = rule_from(recur, master["DTSTART"].dt).before(as_datetime(aligned))
         except TypeError, ValueError:
             kept = None
+    if not isinstance(aligned, datetime):
+        # SOGo's web interface shows a weekly event on the day after its UNTIL
+        # too, and drops the last date of a monthly one that is the UNTIL.
+        if kept is not None and recur["FREQ"] == ["WEEKLY"]:
+            return kept.date()
+        return aligned - timedelta(days=1)
     if kept is None:
         return aligned - timedelta(seconds=1)
     return to_utc(kept) if kept.tzinfo is not None else kept
@@ -1676,14 +2163,97 @@ def _save(
     addresses: list[str] | None = None,
     tag: str | None = None,
     quiet: bool = False,
+    repeat: bool = False,
+    revised: Collection[Any] = (),
+    before: Any | None = None,
 ) -> None:
     """Write the object back over the version read, marking what the edit revised.
 
     A quiet edit is a personal one, no new version and announced to no one.
+    Repeated on SOGo, which passes on one component per write, an exception
+    before the series, and not every change to an exception, and for a canceled
+    date. An edited series goes there as it was before with the first write: SOGo
+    mails the guests only about what the write it is passed on with changes.
     """
-    if touched is not None:
-        stamp(touched, addresses, quiet)
+    sogo = on_sogo(dav_event)
+    # SOGo passes on a series with a new time stamp whatever else changed.
+    if touched is not None and not (quiet and sogo):
+        for item in {id(part): part for part in (*revised, touched)}.values():
+            stamp(item, addresses, quiet)
+            if not (sogo or quiet):
+                _keep_a_guest(_master(ical), item)
+    if touched is not None and sogo and not quiet:
+        _put_last(ical, touched)
+    if not sogo:
+        _put_series_last(ical)
+    vevents = ical.walk("VEVENT")
+    again = (
+        repeat
+        and not quiet
+        and touched is not None
+        and any("ATTENDEE" in item for item in (*vevents, before or {}))
+        and not any(organized_elsewhere(item, addresses) for item in vevents)
+    )
+    held_back = again and sogo and before is not None
+    if held_back:
+        _replace_part(ical, touched, before)
     # An edit can introduce a TZID the object never defined. The document,
     # not its text, which caldav would run through vcal.fix.
     dav_event.icalendar_instance = zoned_document(ical)
     put_resource(dav_event, tag, quiet=quiet)
+    if not again:
+        return
+    held = touched if held_back else None
+    finish = partial(_save_rest, dav_event, held, addresses)
+    try:
+        finish()
+    except (*WRITE_ERRORS, Refused):
+        # Half of the edit is on the server.
+        finish()
+
+
+def _save_rest(
+    dav_event: caldav.Event,
+    held_back: Any | None,
+    addresses: list[str] | None,
+) -> None:
+    """Write the object a second time, with what the first write left out."""
+    dav_event.load()
+    stored = dav_event.icalendar_instance
+    series = _master(stored)
+    if held_back is None:
+        stamp(series, addresses, personal=True)
+    else:
+        _replace_part(stored, series, held_back)
+    _save(dav_event, stored, None, addresses, held_etag(dav_event, None))
+
+
+def _keep_a_guest(series: Any, component: Any) -> None:
+    """List the organizer on an exception nobody else is invited to.
+
+    sabre passes over one without attendees, and who was taken off that date
+    would keep it.
+    """
+    organizer = component.get("ORGANIZER")
+    if (
+        "RECURRENCE-ID" in component
+        and "ATTENDEE" not in component
+        and organizer is not None
+        and "ATTENDEE" in series
+    ):
+        address = vCalAddress(str(organizer))
+        address.params["PARTSTAT"] = vText("ACCEPTED")
+        component.add("ATTENDEE", address, encode=False)
+
+
+def _compared(component: Any) -> tuple[Any, ...]:
+    """Return what SOGo compares of an exception to tell whether to pass it on."""
+    return (
+        _timing(component),
+        [_lines(component, key) for key in ("SUMMARY", "LOCATION", "STATUS")],
+        [_lines(component, key) for key in ("ORGANIZER", "ATTENDEE")],
+    )
+
+
+def _replace_part(ical: Any, old: Any, new: Any) -> None:
+    ical.subcomponents = [new if part is old else part for part in ical.subcomponents]

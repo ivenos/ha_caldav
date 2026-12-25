@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 from homeassistant.components.todo import (
     TodoItem,
+    TodoItemStatus,
     TodoListEntity,
     TodoListEntityFeature,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -41,10 +43,22 @@ async def async_setup_entry(
     )
 
 
+_DATES = frozenset({"due", "start", "rrule"})
+
+
+class _Listing(NamedTuple):
+    """What the list showed when a call came."""
+
+    epoch: int
+    seen: dict[str, tuple[Any, Any]]
+    etags: dict[str, str]
+
+
 class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
     """The VTODO items of a CalDAV calendar."""
 
     _half = "todos"
+    _done: frozenset[str] = frozenset()
 
     def __init__(
         self,
@@ -67,24 +81,36 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
         )
         self._attr_unique_id = todo_unique_id(entry.entry_id, managed.calendar.url)
         self._moved_past: dict[str, tuple[int, tuple[tuple[Any, Any], ...]]] = {}
+        self._dated: dict[str, int] = {}
 
     @property
     def todo_items(self) -> list[TodoItem] | None:
         """Return the to-do items."""
-        return self.coordinator.data.todos if self.coordinator.data else None
+        if (data := self.coordinator.data) is None:
+            return None
+        return [
+            replace(item, status=TodoItemStatus.COMPLETED)
+            if item.uid in self._done
+            else item
+            for item in data.todos
+        ]
 
     @property
     def _own_address(self) -> str | None:
         return self.addresses[0] if self.addresses else None
 
-    def _listing(self) -> tuple[int, dict[str, tuple[Any, Any]]]:
+    def _listing(self) -> _Listing:
         if (data := self.coordinator.data) is None:
-            return 0, {}
-        return data.todos_epoch, {
-            each.uid: (each.due, data.todo_slots.get(each.uid))
-            for each in data.todos
-            if each.uid
-        }
+            return _Listing(0, {}, {})
+        return _Listing(
+            data.todos_epoch,
+            {
+                each.uid: (each.due, data.todo_slots.get(each.uid))
+                for each in data.todos
+                if each.uid
+            },
+            data.todo_etags,
+        )
 
     def every_etag(self) -> tuple[str, tuple[str, ...]]:
         """Return what a write that reaches subtasks and parents makes stale."""
@@ -142,11 +168,12 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
                 item.uid,
                 data,
                 listing,
-                self.coordinator.todo_etags.get(item.uid or ""),
+                held_to_list=True,
                 as_shown=held is None,
             ),
             "update",
             forget=self.every_etag(),
+            written=self._show_done,
         )
 
     async def async_update_full_item(self, uid: str, data: dict[str, Any]) -> None:
@@ -156,27 +183,34 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
         """
         listing = self._listing()
         await self.async_write(
-            lambda: self._update(uid, data, listing, None, self._own_address),
+            lambda: self._update(uid, data, listing, own_address=self._own_address),
             "update",
             forget=self.every_etag(),
+            written=self._show_done,
         )
 
     def _update(
         self,
         uid: str,
         data: dict[str, Any],
-        listing: tuple[int, dict[str, tuple[Any, Any]]],
-        expected_etag: str | None,
+        listing: _Listing,
+        held_to_list: bool = False,
         own_address: str | None = None,
         as_shown: bool = False,
-    ) -> None:
+    ) -> set[str]:
         """Run update_todo under the write lock, from the listing the caller saw.
 
+        Returns the repeating items it moved on to their next date.
+
         A tick from a listing read before a write moved on the occurrence it
-        shows would otherwise complete the next one too.
+        shows would otherwise complete the next one too. So would one of an item
+        another app moved on since that listing, unless this entity gave it a
+        new date in between.
         """
-        epoch, seen = listing
-        listed = self._listing()[1]
+        epoch, seen, etags = listing
+        listed = self._listing().seen
+        current = self.coordinator.todo_etags
+        redated = {each for each, written in self._dated.items() if epoch <= written}
         spared = {
             each
             for each, (written, past) in self._moved_past.items()
@@ -190,17 +224,22 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
                 self.calendar,
                 uid,
                 data,
-                expected_etag,
+                current.get(uid) if held_to_list else None,
                 own_address=own_address,
                 as_shown=as_shown,
                 addresses=self.addresses,
                 spared=spared,
                 moved_on=moved,
                 listed={
-                    each: (self.coordinator.todo_etags.get(each), due)
-                    for each, (due, _) in seen.items()
+                    each: (
+                        (current if each in redated else etags).get(each),
+                        slot if due is None else due,
+                    )
+                    for each, (due, slot) in seen.items()
                 },
             )
+            if _DATES & data.keys():
+                self._dated[uid] = self.coordinator.epoch
         finally:
             for each in moved:
                 self._moved_past[each] = (
@@ -211,6 +250,18 @@ class HaCaldavTodoListEntity(HaCaldavEntity, TodoListEntity):
                         if shown is not None
                     ),
                 )
+        return moved
+
+    @callback
+    def _show_done(self, moved: set[str]) -> None:
+        """Tell the subscribers of a repeating item that it was completed.
+
+        The refresh has it open again. The frontend keeps a box ticked until the
+        status changes, and core's trigger fires on that change alone.
+        """
+        self._done = frozenset(moved)
+        self.async_update_listeners()
+        self._done = frozenset()
 
     async def async_delete_todo_items(self, uids: list[str]) -> None:
         """Delete items from the list, their subtasks with them."""

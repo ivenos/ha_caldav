@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-27
+
 ### Fixed
 
 - On SOGo, a calendar shared with you is listed once, as before 1.7.0, and its entities and settings are kept (#125). The second set of entities 1.7.0 added for it is removed, so change automations and dashboards that name one of those, usually ending in `_2`.
@@ -94,7 +96,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- SOGo is supported again (#125).
+- SOGo is supported again ([#125]).
 - When SOGo hides the reminders of a calendar, a repair notice names it and says how to show them.
 - Setup says so when the server answers but has no CalDAV at the address, instead of "Failed to connect".
 - When the server doesn't answer, the error of a failed change says that, instead of only pointing to the log.
@@ -541,7 +543,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Options for calendar selection, poll interval, days ahead, all-day events and read-only.
 - English and German translations.
 
-[Unreleased]: https://github.com/ivenos/ha_caldav/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/ivenos/ha_caldav/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/ivenos/ha_caldav/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/ivenos/ha_caldav/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/ivenos/ha_caldav/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/ivenos/ha_caldav/compare/v1.6.0...v1.6.1
@@ -557,6 +560,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 [1.1.0]: https://github.com/ivenos/ha_caldav/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/ivenos/ha_caldav/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/ivenos/ha_caldav/releases/tag/v0.1.0
+[#125]: https://github.com/ivenos/ha_caldav/issues/125
 [#97]: https://github.com/ivenos/ha_caldav/issues/97
 [#76]: https://github.com/ivenos/ha_caldav/issues/76
 [#70]: https://github.com/ivenos/ha_caldav/issues/70

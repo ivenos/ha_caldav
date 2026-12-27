@@ -727,8 +727,12 @@ def test_an_own_calendar_shared_with_the_delegator_is_not_listed_again(
             {"4ab2": ("iven", "/ns/share/2", "read-write")},
             {"team": ("boss", "/ns/share/2", "not-shared")},
         ),
+        (
+            {"4ab2": ("iven", "/ns/share/3", "read-write")},
+            {"team": ("boss", "/ns/share/3", "read-write")},
+        ),
     ],
-    ids=["nextcloud", "baikal"],
+    ids=["nextcloud", "baikal", "shared_with_both_on_baikal"],
 )
 def test_a_calendar_both_shared_and_delegated_is_listed_for_each_way(
     own: dict, theirs: dict

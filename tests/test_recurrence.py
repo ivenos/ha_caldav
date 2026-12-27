@@ -1,4 +1,4 @@
-from contextlib import suppress
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +11,7 @@ from caldav.elements import dav
 from caldav.lib.error import AuthorizationError, DAVError, NotFoundError
 from caldav.lib.url import URL
 from conftest import propfind_answer, written_through
+from dateutil.relativedelta import relativedelta
 from homeassistant.util import dt as dt_util
 from icalendar import Calendar as ICalendar, Event as ICalEvent, vRecur
 import pytest
@@ -3041,7 +3042,7 @@ def test_a_series_nudge_keeps_its_excluded_dates_on_the_clock() -> None:
 
     master = _master(calendar.event.stored())
     excluded = _exdates(master)[0]
-    assert excluded.astimezone(ny).strftime("%Y-%m-%d %H:%M") == "2026-03-15 02:30"
+    assert excluded.astimezone(ny).strftime("%Y-%m-%d %H:%M") == "2026-03-12 02:30"
 
 
 def test_splitting_at_an_hour_the_zone_skips_does_not_retime_the_tail() -> None:
@@ -3313,7 +3314,7 @@ END:VCALENDAR
 """
 
 
-def test_moving_an_all_day_series_shifts_its_dates_by_the_days_asked_for(
+def test_moving_an_all_day_series_by_a_week_keeps_its_deleted_and_changed_dates(
     berlin,
 ) -> None:
     calendar = FakeCalendar(ALL_DAY_WITH_EXTRAS)
@@ -3328,8 +3329,8 @@ def test_moving_an_all_day_series_shifts_its_dates_by_the_days_asked_for(
     master = _master(stored)
     override = next(v for v in stored.walk("VEVENT") if "RECURRENCE-ID" in v)
     assert master["DTSTART"].dt == date(2026, 7, 13)
-    assert master["EXDATE"].dts[0].dt == date(2026, 7, 27)
-    assert override["RECURRENCE-ID"].dt == date(2026, 7, 20)
+    assert master["EXDATE"].dts[0].dt == date(2026, 7, 20)
+    assert override["RECURRENCE-ID"].dt == date(2026, 7, 13)
 
 
 def test_this_and_future_at_the_first_occurrence_keeps_what_the_series_carries(
@@ -3599,6 +3600,74 @@ def test_an_empty_rule_from_an_occurrence_on_ends_the_series_there() -> None:
     tail = _master(calendar.created[0].stored())
     assert "RRULE" not in tail
     assert tail["DTSTART"].dt == datetime(2026, 7, 20, 9, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("day", ["06", "20"])
+def test_a_changed_date_the_series_ends_at_keeps_what_it_holds(day: str) -> None:
+    calendar = FakeCalendar(
+        TIMED_SERIES.replace(
+            "END:VEVENT\n",
+            "END:VEVENT\nBEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
+            f"RECURRENCE-ID:202607{day}T090000Z\nDTSTART:202607{day}T110000Z\n"
+            f"DTEND:202607{day}T120000Z\nSUMMARY:Review\n"
+            "ATTACH:https://example.com/agenda\nBEGIN:VALARM\nACTION:DISPLAY\n"
+            "DESCRIPTION:Review\nTRIGGER:-PT10M\nEND:VALARM\nEND:VEVENT\n",
+        )
+    )
+
+    update_event(
+        calendar, "timed-1", {"rrule": ""}, f"2026-07-{day}T09:00:00+00:00", True
+    )
+
+    event = _master((calendar.created or [calendar.event])[0].stored())
+    assert "RRULE" not in event
+    assert event["DTSTART"].dt == datetime(2026, 7, int(day), 11, tzinfo=UTC)
+    assert (str(event["SUMMARY"]), "ATTACH" in event) == ("Review", True)
+    [alarm] = event.walk("VALARM")
+    assert alarm["TRIGGER"].dt == timedelta(minutes=-10)
+
+
+@pytest.mark.parametrize("day", ["06", "20"])
+@pytest.mark.parametrize(
+    ("series", "date", "guests"),
+    [
+        ("", "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.com\n", ["bob"]),
+        ("ATTENDEE:mailto:bob@example.com\n", "", []),
+    ],
+)
+def test_a_changed_date_the_series_ends_at_keeps_its_own_guests(
+    day: str, series: str, date: str, guests: list[str]
+) -> None:
+    def organized(lines: str) -> str:
+        return lines and f"ORGANIZER:mailto:me@example.com\n{lines}"
+
+    calendar = FakeCalendar(
+        TIMED_SERIES.replace(
+            "END:VEVENT\n",
+            f"LOCATION:Hall\n{organized(series)}END:VEVENT\n"
+            "BEGIN:VEVENT\nUID:timed-1\nDTSTAMP:20260101T000000Z\n"
+            f"RECURRENCE-ID:202607{day}T090000Z\nDTSTART:202607{day}T090000Z\n"
+            f"DTEND:202607{day}T100000Z\nSUMMARY:Review\n{organized(date)}"
+            "END:VEVENT\n",
+        )
+    )
+
+    update_event(
+        calendar,
+        "timed-1",
+        {"rrule": ""},
+        f"2026-07-{day}T09:00:00+00:00",
+        True,
+        own_address="mailto:me@example.com",
+        addresses=["mailto:me@example.com"],
+    )
+
+    event = _master((calendar.created or [calendar.event])[0].stored())
+    listed = event.get("ATTENDEE", [])
+    listed = listed if isinstance(listed, list) else [listed]
+    assert [item.removeprefix("mailto:").split("@")[0] for item in listed] == guests
+    assert ("ORGANIZER" in event) == bool(guests)
+    assert "LOCATION" not in event
 
 
 FIRST_MOVED_SERIES = TIMED_SERIES.replace(
@@ -6228,16 +6297,24 @@ def test_another_month_or_year_leaves_a_deleted_date_where_the_rule_still_gives_
 
 @pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
 @pytest.mark.parametrize(
-    ("rule", "days"),
+    ("rule", "days", "moved"),
     [
-        ("FREQ=MONTHLY", ("20260828", "20260928", "20261028")),
-        ("FREQ=YEARLY", ("20270228", "20280228", "20290228")),
+        (
+            "FREQ=MONTHLY",
+            ("20260828", "20260928", "20261028"),
+            ("20260929", "20261029"),
+        ),
+        (
+            "FREQ=YEARLY",
+            ("20270228", "20280228", "20290228"),
+            ("20280301", "20290301"),
+        ),
     ],
 )
 def test_another_day_of_a_rule_without_days_moves_its_exceptions_along(
-    berlin, rule: str, days: tuple[str, ...], later: bool
+    berlin, rule: str, days: tuple[str, ...], moved: tuple[str, ...], later: bool
 ) -> None:
-    first, deleted, changed = (
+    first, deleted, _ = (
         datetime.strptime(f"{day}T09", "%Y%m%dT%H").replace(tzinfo=BERLIN)
         for day in days
     )
@@ -6251,21 +6328,128 @@ def test_another_day_of_a_rule_without_days_moves_its_exceptions_along(
             days[2],
         )
     )
-    step = timedelta(days=1)
 
     _moved_in_the_editor(
         calendar,
         rule,
-        (first if later else start) + step,
+        (first if later else start) + timedelta(days=1),
         recurrence_id=str(first) if later else None,
         this_and_future=later,
     )
 
     [written] = calendar.created or [calendar.event]
     master = _master(written.stored())
-    assert master["EXDATE"].dts[0].dt == deleted + step
     [override] = _overrides(written.stored())
-    assert override["RECURRENCE-ID"].dt == changed + step
+    assert moved == (
+        f"{master['EXDATE'].dts[0].dt:%Y%m%d}",
+        f"{override['RECURRENCE-ID'].dt:%Y%m%d}",
+    )
+
+
+@pytest.mark.parametrize("day", [10, 15], ids=["same day", "another day"])
+def test_every_month_instead_of_every_second_lasts_until_the_end_shown(
+    berlin, day: int
+) -> None:
+    start = date(2027, 1, day)
+    calendar = _trash(
+        date(2027, 1, 10), "FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=10;UNTIL=20271231"
+    )
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": start,
+            "dtend": start + timedelta(days=1),
+            "rrule": f"FREQ=MONTHLY;BYMONTHDAY={day};UNTIL=20271231",
+        },
+        from_editor=True,
+    )
+
+    assert _master(calendar.event.stored())["RRULE"]["UNTIL"] == [date(2027, 12, 31)]
+
+
+def test_a_monthly_series_with_a_time_moved_by_an_action_keeps_its_last_date(
+    berlin,
+) -> None:
+    calendar = _trash(
+        datetime(2026, 6, 30, 9, tzinfo=BERLIN), "FREQ=MONTHLY;UNTIL=20261030T225959Z"
+    )
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": datetime(2026, 7, 1, 9, tzinfo=BERLIN),
+            "dtend": datetime(2026, 7, 1, 10, tzinfo=BERLIN),
+        },
+    )
+
+    assert _days_of(calendar) == ["07-01", "08-01", "09-01", "10-01", "11-01"]
+
+
+def test_a_date_put_off_by_hours_follows_a_monthly_series_to_another_weekday(
+    berlin,
+) -> None:
+    calendar = _trash(
+        datetime(2026, 10, 5, 9, tzinfo=BERLIN), "FREQ=MONTHLY;BYDAY=1MO;COUNT=3"
+    )
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": datetime(2026, 11, 2, 11, tzinfo=BERLIN),
+            "dtend": datetime(2026, 11, 2, 12, tzinfo=BERLIN),
+        },
+        "2026-11-02T09:00:00+01:00",
+    )
+    calendar = FakeCalendar(calendar.event.data)
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": datetime(2026, 10, 8, 9, tzinfo=BERLIN),
+            "dtend": datetime(2026, 10, 8, 10, tzinfo=BERLIN),
+            "rrule": "FREQ=MONTHLY;BYDAY=2TH;COUNT=3",
+        },
+        from_editor=True,
+    )
+
+    [moved] = _overrides(calendar.event.stored())
+    assert moved["DTSTART"].dt == datetime(2026, 11, 12, 11, tzinfo=BERLIN)
+
+
+def test_a_second_change_within_a_second_has_a_later_stamp() -> None:
+    ics, stamps = ORGANIZED_SERIES, []
+
+    for summary in ("One", "Two"):
+        calendar = FakeCalendar(ics)
+        update_event(calendar, "invite-1", {"summary": summary}, addresses=ME)
+        ics = calendar.event.data
+        stamps.append(_master(calendar.event.stored())["DTSTAMP"].dt)
+
+    assert stamps[0] < stamps[1]
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
+def test_a_yearly_series_with_an_end_keeps_its_last_date_past_a_leap_day(
+    berlin, later: bool
+) -> None:
+    rule, moved = "FREQ=YEARLY;UNTIL=20280210", date(2027, 3, 12)
+    calendar = _trash(date(2027, 2, 10), rule)
+
+    update_event(
+        calendar,
+        "mondays",
+        {"dtstart": moved, "dtend": moved + timedelta(days=1), "rrule": rule},
+        "2027-02-10" if later else None,
+        later,
+        from_editor=True,
+    )
+
+    found = recurring_ical_events.of(calendar.event.stored()).between(_JUNE_1, (2032,))
+    assert [str(item["DTSTART"].dt) for item in found] == ["2027-03-12", "2028-03-12"]
 
 
 @pytest.mark.parametrize(
@@ -6446,6 +6630,352 @@ def test_another_day_the_monthly_rule_does_not_give_is_refused_in_any_spelling(
     assert not calendar.created
 
 
+@pytest.mark.parametrize("every", ["", ";INTERVAL=2"], ids=["moved", "and_respaced"])
+@pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
+@pytest.mark.parametrize(
+    ("stored", "sent", "day"),
+    [
+        ("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1", "FREQ=MONTHLY", "20261130"),
+        ("FREQ=YEARLY;BYMONTH=11;BYDAY=1MO", "FREQ=YEARLY", "20261102"),
+        ("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1", "FREQ=MONTHLY;BYDAY=MO", "20261102"),
+        ("FREQ=MONTHLY;BYDAY=1MO", "FREQ=MONTHLY;BYDAY=+1MO", "20261102"),
+        ("FREQ=MONTHLY;BYMONTHDAY=2", "FREQ=MONTHLY;BYMONTHDAY=2", "20261102"),
+        ("FREQ=WEEKLY;BYDAY=MO,WE", "FREQ=WEEKLY;BYDAY=MO,WE", "20261102"),
+    ],
+    ids=["last_workday", "yearly", "nextcloud", "thunderbird", "monthday", "two_days"],
+)
+def test_a_day_the_rule_does_not_give_is_refused_with_a_new_interval_too(
+    berlin, stored: str, sent: str, day: str, later: bool, every: str
+) -> None:
+    calendar = FakeCalendar(_thunderbird_series(stored, day))
+    start, part = _starts_in(calendar, BERLIN)[1 if later else 0], {}
+    if later:
+        part = {"recurrence_id": start.isoformat(), "this_and_future": True}
+
+    with pytest.raises(Refused) as caught:
+        _moved_in_the_editor(calendar, sent + every, start + timedelta(days=1), **part)
+
+    assert caught.value.key == "rrule_mismatch"
+    assert not calendar.event.saved
+    assert not calendar.created
+
+
+@pytest.mark.parametrize("extra", ["", ";WKST=MO"])
+def test_a_yearly_date_another_app_spelled_out_can_be_moved(berlin, extra: str) -> None:
+    rule = f"FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=2{extra}"
+    calendar = FakeCalendar(_thunderbird_series(rule, "20261102"))
+
+    _moved_in_the_editor(
+        calendar, "FREQ=YEARLY", datetime(2026, 11, 3, 9, tzinfo=BERLIN)
+    )
+
+    days = [start.strftime("%Y%m%d") for start in _starts_in(calendar, BERLIN)[:2]]
+    assert days == ["20261103", "20271103"]
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
+@pytest.mark.parametrize("hour", [9, 11])
+@pytest.mark.parametrize(
+    ("rule", "days"),
+    [
+        ("FREQ=DAILY", 2),
+        ("FREQ=DAILY;INTERVAL=2", 4),
+        ("FREQ=WEEKLY;BYDAY=MO", 7),
+        ("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO", 14),
+        ("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", 7),
+        ("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;COUNT=40", 7),
+    ],
+)
+def test_a_series_put_off_leaves_its_deleted_and_changed_dates_on_their_days(
+    berlin, rule: str, days: int, hour: int, later: bool
+) -> None:
+    calendar = FakeCalendar(_thunderbird_series(rule, "20261102"))
+    slots = _starts_in(calendar, BERLIN)
+    picked = slots[1 if later else 0]
+    start = (picked + timedelta(days=days)).replace(hour=hour)
+    deleted, changed = [slot for slot in slots if slot.date() > start.date()][1:3]
+    calendar = FakeCalendar(
+        _with_moved(
+            _thunderbird_series(
+                f"{rule}\nEXDATE;TZID=Europe/Berlin:{deleted:%Y%m%dT%H%M%S}", "20261102"
+            ),
+            f"{changed:%Y%m%d}",
+            f"{changed:%Y%m%d}",
+        )
+    )
+    part = {}
+    if later:
+        part = {"recurrence_id": picked.isoformat(), "this_and_future": True}
+
+    _moved_in_the_editor(calendar, rule, start, **part)
+
+    stored = (calendar.created[-1] if later else calendar.event).stored()
+    assert [value.date() for value in _exdates(_master(stored))] == [deleted.date()]
+    [override] = _overrides(stored)
+    assert override["RECURRENCE-ID"].dt == changed.replace(hour=hour)
+
+
+@pytest.mark.parametrize(
+    ("until", "sent"),
+    [("20261209T230000Z", "20261210"), ("20261216T225959Z", "20261216")],
+)
+def test_a_midnight_series_moved_from_a_whole_day_date_keeps_its_last_date(
+    berlin, until: str, sent: str
+) -> None:
+    calendar = FakeCalendar(
+        _with_moved(
+            _thunderbird_series(f"FREQ=WEEKLY;UNTIL={until}", "20261105"),
+            "20261112",
+            "20261112",
+        )
+        .replace("T090000", "T000000")
+        .replace("T100000", "T010000")
+        .replace(
+            "DTSTART;TZID=Europe/Berlin:20261112T000000", "DTSTART;VALUE=DATE:20261112"
+        )
+        .replace(
+            "DTEND;TZID=Europe/Berlin:20261112T010000", "DTEND;VALUE=DATE:20261113"
+        )
+    )
+
+    update_event(
+        calendar,
+        "tb-1",
+        {
+            "summary": "Work",
+            "dtstart": date(2026, 11, 13),
+            "dtend": date(2026, 11, 14),
+            "rrule": f"FREQ=WEEKLY;BYDAY=FR;UNTIL={sent}",
+        },
+        recurrence_id="2026-11-12T00:00:00+01:00",
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    tail = recurring_ical_events.of(calendar.created[-1].stored())
+    assert [item["DTSTART"].dt for item in tail.between(2026, 2028)] == [
+        date(2026, 11, 13) + timedelta(weeks=week) for week in range(5)
+    ]
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
+@pytest.mark.parametrize(
+    ("rule", "sent", "days"),
+    [
+        ("FREQ=WEEKLY", "FREQ=WEEKLY;BYDAY=MO", 7),
+        ("FREQ=WEEKLY;INTERVAL=2", "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO", 14),
+        ("FREQ=MONTHLY", "FREQ=MONTHLY;BYMONTHDAY=2", 0),
+        ("FREQ=MONTHLY;BYDAY=1MO", "FREQ=MONTHLY;BYDAY=1MO", 0),
+    ],
+)
+def test_a_series_leaves_its_deleted_date_when_put_off_to_its_next_one(
+    berlin, rule: str, sent: str, days: int, later: bool
+) -> None:
+    slots = _starts_in(FakeCalendar(_thunderbird_series(rule)), BERLIN)
+    picked = slots[1 if later else 0]
+    start = picked + timedelta(days=days) if days else slots[2 if later else 1]
+    calendar = FakeCalendar(
+        _thunderbird_series(
+            f"{rule}\nEXDATE;TZID=Europe/Berlin:{slots[4]:%Y%m%dT%H%M%S}"
+        )
+    )
+    part = {}
+    if later:
+        part = {"recurrence_id": picked.isoformat(), "this_and_future": True}
+
+    _moved_in_the_editor(calendar, sent, start, **part)
+
+    shown = _starts_in(calendar, BERLIN)
+    assert slots[4] not in shown
+    assert slots[5] in shown
+
+
+@pytest.mark.parametrize(("clock", "hour"), [("T233000Z", 13), ("T120000Z", 0)])
+def test_a_daily_series_in_utc_keeps_its_deleted_day_with_another_time(
+    berlin, clock: str, hour: int
+) -> None:
+    text = (
+        _thunderbird_series("FREQ=DAILY\nEXDATE:20261106T090000")
+        .replace(";TZID=Europe/Berlin", "")
+        .replace("DTEND:20261102T100000\n", "")
+        .replace("T090000", clock)
+    )
+    before = _starts_in(FakeCalendar(text), BERLIN)
+    calendar = FakeCalendar(text)
+
+    _moved_in_the_editor(calendar, "FREQ=DAILY", before[0].replace(hour=hour))
+
+    shown = _starts_in(calendar, BERLIN)
+    assert [day.date() for day in shown[:20]] == [day.date() for day in before[:20]]
+
+
+def test_a_changed_first_date_moved_onto_a_canceled_one_keeps_what_it_holds(
+    berlin,
+) -> None:
+    ics = _with_moved(_thunderbird_series("FREQ=WEEKLY"), "20261102", "20261102")
+    ics = ics.replace(
+        "SUMMARY:Work\nEND:VEVENT\nEND:VCALENDAR",
+        "ATTACH:https://example.com/a\nSUMMARY:Work\nEND:VEVENT\nEND:VCALENDAR",
+    )
+    ics = _with_moved(ics, "20261109", "20261109")
+    ics = ics.replace(
+        "SUMMARY:Work\nEND:VEVENT\nEND:VCALENDAR",
+        "STATUS:CANCELLED\nSUMMARY:Work\nEND:VEVENT\nEND:VCALENDAR",
+    )
+    calendar = FakeCalendar(ics)
+
+    _moved_in_the_editor(
+        calendar, "FREQ=WEEKLY;BYDAY=MO", datetime(2026, 11, 9, 9, tzinfo=BERLIN)
+    )
+
+    [override] = _overrides(calendar.event.stored())
+    assert override["RECURRENCE-ID"].dt == datetime(2026, 11, 9, 9, tzinfo=BERLIN)
+    assert ("ATTACH" in override, "STATUS" in override) == (True, False)
+
+
+@pytest.mark.parametrize("rule", ["FREQ=WEEKLY;BYDAY=MO", "FREQ=WEEKLY;BYDAY=MO,TU"])
+@pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
+def test_a_series_put_off_by_a_week_with_an_action_ends_a_week_later(
+    berlin, later: bool, rule: str
+) -> None:
+    calendar = FakeCalendar(
+        _thunderbird_series(f"{rule};UNTIL=20261221T080000Z", "20261102")
+    )
+    before = _starts_in(calendar, BERLIN)
+    first = before[2] if later else None
+    start = (first or before[0]) + timedelta(days=7)
+    part = {}
+    if first:
+        part = {"recurrence_id": first.isoformat(), "this_and_future": True}
+
+    update_event(
+        calendar,
+        "tb-1",
+        {"dtstart": start, "dtend": start + timedelta(hours=1)},
+        **part,
+    )
+
+    kept = [day for day in before if first and day < first]
+    assert _starts_in(calendar, BERLIN) == [
+        *kept,
+        *(day + timedelta(days=7) for day in before[len(kept) :]),
+    ]
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
+@pytest.mark.parametrize(("month", "hour"), [(-1, 11), (1, 11), (-1, 9), (1, 9)])
+def test_a_monthly_series_moved_by_a_month_with_an_action_keeps_its_last_date(
+    berlin, month: int, hour: int, later: bool
+) -> None:
+    calendar = FakeCalendar(
+        _thunderbird_series("FREQ=MONTHLY;UNTIL=20270323T080000Z", "20261123")
+    )
+    picked = _starts_in(calendar, BERLIN)[1 if later else 0]
+    start = picked.replace(hour=hour) + relativedelta(months=month)
+    part = {}
+    if later:
+        part = {"recurrence_id": picked.isoformat(), "this_and_future": True}
+
+    update_event(
+        calendar,
+        "tb-1",
+        {"dtstart": start, "dtend": start + timedelta(hours=1)},
+        **part,
+    )
+
+    assert _starts_in(calendar, BERLIN)[-1] == datetime(
+        2027, 3, 23, hour, tzinfo=BERLIN
+    )
+
+
+@pytest.mark.parametrize("day", ["20261102", "20261109"])
+def test_a_longer_date_takes_a_new_length_given_from_there_on(berlin, day: str) -> None:
+    ics = _with_moved(_thunderbird_series("FREQ=WEEKLY"), day, day)
+    calendar = FakeCalendar(
+        ics.replace(
+            f"DTEND;TZID=Europe/Berlin:{day}T100000\nSUMMARY",
+            f"DTEND;TZID=Europe/Berlin:{day}T110000\nSUMMARY",
+        )
+    )
+    start = datetime.strptime(f"{day}09", "%Y%m%d%H").replace(tzinfo=BERLIN)
+
+    update_event(
+        calendar,
+        "tb-1",
+        {"summary": "Work", "dtstart": start, "dtend": start + timedelta(hours=3)},
+        recurrence_id=start.isoformat(),
+        this_and_future=True,
+        from_editor=True,
+    )
+
+    shown = recurring_ical_events.of(
+        (calendar.created or [calendar.event])[-1].stored()
+    ).between(datetime(2026, 11, int(day[-2:]), tzinfo=UTC), date(2026, 11, 30))
+    assert {item["DTEND"].dt - item["DTSTART"].dt for item in shown} == {
+        timedelta(hours=3)
+    }
+
+
+@pytest.mark.parametrize(
+    ("clock", "hours", "excluded"),
+    [
+        ("2330", 1, "20261106 00:30"),
+        ("0030", -1, "20261104 23:30"),
+        ("1800", 11, "20261106 05:00"),
+        ("1800", 13, "20261105 07:00"),
+        ("0900", 23, "20261105 08:00"),
+        ("0900", 25, "20261105 10:00"),
+    ],
+)
+def test_a_daily_series_moved_past_midnight_takes_a_deleted_date_to_the_nearer_day(
+    berlin, clock: str, hours: int, excluded: str
+) -> None:
+    text = _thunderbird_series(
+        "FREQ=DAILY\nEXDATE;TZID=Europe/Berlin:20261105T090000", "20261102"
+    ).replace("T090000", f"T{clock}00")
+    calendar = FakeCalendar(text.replace("DTEND;TZID=Europe/Berlin", "X-END"))
+    start = datetime.strptime(f"20261102{clock}", "%Y%m%d%H%M").replace(tzinfo=BERLIN)
+
+    _moved_in_the_editor(calendar, "FREQ=DAILY", start + timedelta(hours=hours))
+
+    [value] = _exdates(_master(calendar.event.stored()))
+    assert value.astimezone(BERLIN).strftime("%Y%m%d %H:%M") == excluded
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
+@pytest.mark.parametrize(
+    ("weeks", "held"),
+    [(1, False), (1, True), (-1, False)],
+    ids=["put_off", "onto_a_changed_one", "brought_forward"],
+)
+def test_the_changed_date_a_series_is_moved_from_goes_along(
+    berlin, weeks: int, later: bool, held: bool
+) -> None:
+    rule, picked = "FREQ=WEEKLY;BYDAY=MO", "20261116" if later else "20261109"
+    first, start = (
+        datetime.strptime(f"{day}T09", "%Y%m%dT%H").replace(tzinfo=BERLIN)
+        for day in ("20261102" if later else picked, picked)
+    )
+    moved = start + timedelta(weeks=weeks)
+    onto = f"{moved:%Y%m%d}"
+    text = _with_moved(_thunderbird_series(rule, f"{first:%Y%m%d}"), picked, picked)
+    if held:
+        text = "SUMMARY:Exam".join(
+            _with_moved(text, onto, onto).rsplit("SUMMARY:Work", 1)
+        )
+    calendar = FakeCalendar(text)
+    part = {}
+    if later:
+        part = {"recurrence_id": start.isoformat(), "this_and_future": True}
+
+    _moved_in_the_editor(calendar, rule, moved, **part)
+
+    stored = (calendar.created[-1] if later else calendar.event).stored()
+    [override] = _overrides(stored)
+    assert override["RECURRENCE-ID"].dt.strftime("%Y%m%d") == onto
+    assert override["SUMMARY"] == ("Exam" if held else "Work")
+
+
 def test_moving_a_first_monday_series_of_nextcloud_by_a_week_does_not_make_it_weekly(
     berlin,
 ) -> None:
@@ -6458,6 +6988,39 @@ def test_moving_a_first_monday_series_of_nextcloud_by_a_week_does_not_make_it_we
 
     assert caught.value.key == "rrule_mismatch"
     assert not calendar.event.saved
+
+
+@pytest.mark.parametrize("ends", ["", ";COUNT=9", ";UNTIL=20280630T080000Z"])
+@pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
+@pytest.mark.parametrize(
+    ("stored", "sent", "day"),
+    [
+        ("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1", "FREQ=MONTHLY;BYDAY=MO", "20261102"),
+        ("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1", "FREQ=MONTHLY", "20261130"),
+        ("FREQ=MONTHLY;BYMONTHDAY=2,16", "FREQ=MONTHLY;BYMONTHDAY=2", "20261102"),
+        ("FREQ=YEARLY;BYMONTH=11;BYDAY=1MO", "FREQ=YEARLY", "20261102"),
+    ],
+    ids=["first_monday", "last_workday", "two_days", "yearly"],
+)
+def test_a_new_interval_from_the_editor_keeps_the_days_it_cannot_show(
+    berlin, stored: str, sent: str, day: str, later: bool, ends: str
+) -> None:
+    calendar = FakeCalendar(_thunderbird_series(stored, day))
+    start = datetime.strptime(f"{day}T09", "%Y%m%dT%H").replace(tzinfo=BERLIN)
+    kept, scope = [], {}
+    if later:
+        kept, start = [start], _starts_in(calendar, BERLIN)[1]
+        scope = {"recurrence_id": start.isoformat(), "this_and_future": True}
+    wanted = _starts_in(
+        FakeCalendar(
+            _thunderbird_series(f"{stored};INTERVAL=2{ends}", f"{start:%Y%m%d}")
+        ),
+        BERLIN,
+    )
+
+    _moved_in_the_editor(calendar, f"{sent};INTERVAL=2{ends}", start, **scope)
+
+    assert _starts_in(calendar, BERLIN) == kept + wanted
 
 
 def test_a_new_interval_from_the_editor_is_written_as_sent() -> None:
@@ -7264,6 +7827,29 @@ def test_sogo_gets_other_changes_once(
     assert len(writes) == 1
 
 
+def test_sogo_hears_of_the_attendees_of_a_series_ended_at_a_date_without_them() -> None:
+    head, exception = ORGANIZED_SERIES.split("END:VEVENT\n", 1)
+    alone = "".join(
+        line
+        for line in exception.replace("20260803T", "20260706T").splitlines(True)
+        if not line.startswith(("ORGANIZER", "ATTENDEE"))
+    )
+    calendar = FakeCalendar(f"{head}END:VEVENT\n{alone}")
+    writes = _written(calendar, SOGO)
+
+    update_event(
+        calendar,
+        "invite-1",
+        {"rrule": ""},
+        recurrence_id="2026-07-06 09:00:00+00:00",
+        this_and_future=True,
+        addresses=ME,
+    )
+
+    assert ["ATTENDEE" in _master(write) for write in writes] == [True, False]
+    assert ["RRULE" in _master(write) for write in writes] == [True, False]
+
+
 def test_an_invited_account_declines_a_changed_date_it_deletes_on_sogo() -> None:
     calendar = FakeCalendar(INVITED_WITH_EXCEPTION)
     writes = _written(calendar, SOGO)
@@ -7436,6 +8022,67 @@ def test_an_answer_to_a_series_sogo_would_not_pass_on_is_refused() -> None:
         respond_to_invitation(calendar, "invite-1", "ACCEPTED", ME)
 
     assert answers == given == {"0713": "DECLINED"}
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {},
+        {"recurrence_id": MOVED_DATE},
+        {"recurrence_id": MOVED_DATE, "this_and_future": True},
+    ],
+)
+def test_deleting_the_only_date_one_is_invited_to_declines_it_first(
+    scope: dict,
+) -> None:
+    head, exception = INVITED_WITH_EXCEPTION.split("END:VEVENT\n", 1)
+    calendar = FakeCalendar(head.split("BEGIN:VEVENT", 1)[0] + exception)
+    writes = _written(calendar, "https://dav.test/dav.php/calendars/me/c/i.ics")
+    deletes = []
+    calendar.event.client.request = lambda _url, _method, _body, headers: (
+        deletes.append(headers) or SimpleNamespace(status=204)
+    )
+
+    delete_event(calendar, "invite-1", addresses=ME, **scope)
+
+    [written] = writes
+    [date_invited_to] = written.walk("VEVENT")
+    assert "DECLINED" in {
+        line.params["PARTSTAT"]
+        for line in date_invited_to["ATTENDEE"]
+        if ME[0] in str(line)
+    }
+    assert deletes == [{"If-Match": '"1"', "Schedule-Reply": "F"}]
+
+
+def test_deleting_one_of_two_dates_one_is_invited_to_declines_it_first() -> None:
+    head, exception = INVITED_WITH_EXCEPTION.split("END:VEVENT\n", 1)
+    exception = exception.replace("END:VCALENDAR\n", "")
+    later = exception.replace("20260803T", "20260810T")
+    calendar = FakeCalendar(
+        f"{head.split('BEGIN:VEVENT', 1)[0]}{exception}{later}END:VCALENDAR\n"
+    )
+    writes = _written(calendar, "https://dav.test/dav.php/calendars/me/c/i.ics")
+    put = calendar.event.client.put = Mock(side_effect=calendar.event.client.put)
+
+    delete_event(calendar, "invite-1", MOVED_DATE, addresses=ME)
+
+    answers = [
+        {
+            f"{item['RECURRENCE-ID'].dt:%m%d}": line.params["PARTSTAT"]
+            for item in written.walk("VEVENT")
+            for line in item["ATTENDEE"]
+            if ME[0] in str(line)
+        }
+        for written in writes
+    ]
+    assert answers[0]["0803"] == "DECLINED"
+    assert answers[1] == {"0810": answers[0]["0810"]}
+    assert answers[1]["0810"] != "DECLINED"
+    assert ["Schedule-Reply" in call.args[2] for call in put.call_args_list] == [
+        False,
+        True,
+    ]
 
 
 def test_an_answer_to_a_series_elsewhere_is_written_after_one_to_a_date() -> None:
@@ -7828,7 +8475,7 @@ def test_sogo_hears_of_a_new_description_of_one_date_with_the_series(day: str) -
         for item in _overrides(writes[1])
         if str(item.get("DESCRIPTION")) == "Slides"
     ]
-    assert [int(item["SEQUENCE"]) for item in changed] == [1]
+    assert [int(item.get("SEQUENCE", 0)) for item in changed] == [0]
 
 
 def test_sogo_hears_of_new_guests_of_one_date_in_one_write() -> None:
@@ -8001,8 +8648,8 @@ def test_an_exception_at_a_time_of_day_of_a_whole_day_series_keeps_its_name() ->
 
     update_event(calendar, "days-1", {"summary": "Glass"}, "2027-06-21")
 
-    names = [item["RECURRENCE-ID"].dt for item in _overrides(calendar.event.stored())]
-    assert names == [datetime(2027, 6, 14, 8, tzinfo=UTC), date(2027, 6, 21)]
+    names = {item["RECURRENCE-ID"].dt for item in _overrides(calendar.event.stored())}
+    assert names == {datetime(2027, 6, 14, 8, tzinfo=UTC), date(2027, 6, 21)}
 
 
 @pytest.mark.parametrize(
@@ -8135,6 +8782,23 @@ def test_sogo_adds_a_new_guest_of_a_series_to_its_exceptions_itself(
     assert not any(b"ann@" in _overrides(write)[0].to_ical() for write in writes)
 
 
+@pytest.mark.parametrize(
+    ("url", "sequence"), [(SOGO, None), ("https://dav.test/cal/invite-1.ics", 1)]
+)
+def test_sogo_takes_an_answer_to_a_date_after_its_series_was_renamed(
+    url: str, sequence: int | None
+) -> None:
+    calendar = FakeCalendar(
+        ORGANIZED_SERIES.replace("SUMMARY:Planning moved", "SUMMARY:Planning")
+    )
+    writes = _written(calendar, url)
+
+    update_event(calendar, "invite-1", {"summary": "New"}, addresses=ME)
+
+    [moved] = _overrides(writes[-1])
+    assert (str(moved["SUMMARY"]), moved.get("SEQUENCE")) == ("New", sequence)
+
+
 def test_a_new_guest_of_a_split_off_series_is_on_its_exceptions_on_sogo() -> None:
     calendar = FakeCalendar(ORGANIZED_SERIES)
     _written(calendar, SOGO)
@@ -8215,11 +8879,20 @@ def test_a_guest_invited_after_a_date_was_canceled_learns_of_it_on_nextcloud(
     assert len(written) == writes
 
 
-def test_an_answer_names_its_date_in_the_zone_sabre_reads_it_in() -> None:
+@pytest.mark.parametrize(
+    ("status", "order"),
+    [
+        ("CANCELLED", ["20270316T100000", "20270309T090000Z", ""]),
+        ("TENTATIVE", ["", "20270316T100000", "20270309T090000Z"]),
+    ],
+)
+def test_an_answer_names_its_date_in_the_zone_sabre_reads_it_in(
+    status: str, order: list[str]
+) -> None:
     zoned = SOGO_WEB_SERIES.split("BEGIN:VEVENT")[0]
     for lines in (
         "RRULE:FREQ=WEEKLY;COUNT=5",
-        "RECURRENCE-ID:20270309T090000Z\nSTATUS:CANCELLED",
+        f"RECURRENCE-ID:20270309T090000Z\nSTATUS:{status}",
         "RECURRENCE-ID;TZID=Europe/Berlin:20270316T100000",
     ):
         day = {"RR": "02", "RE": "09" if "0309" in lines else "16"}[lines[:2]]
@@ -8239,7 +8912,9 @@ def test_an_answer_names_its_date_in_the_zone_sabre_reads_it_in() -> None:
         item["RECURRENCE-ID"].to_ical().decode() if "RECURRENCE-ID" in item else ""
         for item in calendar.event.stored().walk("VEVENT")
     ]
-    assert names == ["20270316T100000", "20270309T090000Z", ""]
+    assert names == order
+    has_status = "STATUS" in _master(calendar.event.stored())
+    assert has_status == (status == "CANCELLED")
 
 
 def test_a_canceled_date_of_an_own_series_leaves_the_series_alone() -> None:
@@ -8614,6 +9289,26 @@ def test_a_split_that_fails_on_sogo_keeps_the_changed_dates() -> None:
     assert not tail.deleted
 
 
+@pytest.mark.usefixtures("berlin")
+def test_a_split_that_never_reached_sogo_leaves_no_second_series() -> None:
+    calendar = FakeCalendar(SOGO_WEB_SERIES)
+    _written(calendar, SOGO)
+    calendar.event.client.put = Mock(side_effect=requests.ConnectionError("gone"))
+    fetch = calendar.event_by_uid
+
+    def fetch_anew(uid: str) -> FakeEvent:
+        calendar.event.load()
+        return fetch(uid)
+
+    calendar.event_by_uid = fetch_anew
+
+    with pytest.raises(requests.ConnectionError):
+        update_event(calendar, "days-1", {"summary": "New"}, "2027-06-14", True)
+
+    [tail] = calendar.created
+    assert tail.deleted
+
+
 @pytest.mark.parametrize(
     ("kept", "sequence"), [(0, "SEQUENCE:7\n"), (1, "SEQUENCE:7\n"), (0, "")]
 )
@@ -8640,28 +9335,37 @@ def test_a_change_to_a_date_sabre_stored_twice_leaves_it_once(
     assert (left["SUMMARY"], left["LOCATION"]) == ("Final", "Hall")
 
 
-@pytest.mark.parametrize(("granted", "made"), [("read", 0), ("write-content", 1)])
-def test_a_split_the_account_may_not_finish_on_sogo_adds_nothing(
-    granted: str, made: int
+@pytest.mark.parametrize(
+    ("change", "picked", "onward"),
+    [
+        ({"summary": "New"}, None, False),
+        ({"summary": "New"}, SECOND_OCCURRENCE, False),
+        ({"summary": "New"}, SECOND_OCCURRENCE, True),
+        (None, SECOND_OCCURRENCE, False),
+        (None, SECOND_OCCURRENCE, True),
+    ],
+    ids=["edit", "edit one", "edit onward", "delete one", "delete onward"],
+)
+@pytest.mark.parametrize("granted", ["read", "write-content", "write"])
+def test_a_change_the_account_may_not_make_on_sogo_is_refused(
+    granted: str, change: dict | None, picked: str | None, onward: bool
 ) -> None:
     calendar = FakeCalendar(ORGANIZED_SERIES)
-    _written(calendar, SOGO)
+    writes = _written(calendar, SOGO)
     answer = propfind_answer({SOGO: {CurrentUserPrivilegeSet.tag: None}})
     [rights] = answer.tree.iter(CurrentUserPrivilegeSet.tag)
     ET.SubElement(ET.SubElement(rights, "{DAV:}privilege"), f"{{DAV:}}{granted}")
     calendar.event.get_properties = Mock(return_value=answer)
+    allowed = granted == "write"
 
-    with suppress(AuthorizationError):
-        update_event(
-            calendar,
-            "invite-1",
-            {"summary": "New"},
-            SECOND_OCCURRENCE,
-            True,
-            addresses=ME,
-        )
+    with nullcontext() if allowed else pytest.raises(AuthorizationError):
+        if change is None:
+            delete_event(calendar, "invite-1", picked, onward, addresses=ME)
+        else:
+            update_event(calendar, "invite-1", change, picked, onward, addresses=ME)
 
-    assert len(calendar.created) == made
+    assert bool(writes) == allowed
+    assert bool(calendar.created) == (allowed and onward and change is not None)
 
 
 @pytest.mark.parametrize(
@@ -9004,3 +9708,298 @@ def test_a_changed_date_at_midnight_utc_keeps_its_time(berlin) -> None:
 
     [override] = _overrides(calendar.event.stored())
     assert override["RECURRENCE-ID"].dt == datetime(2026, 8, 3, tzinfo=UTC)
+
+
+def test_an_answer_to_a_date_sogo_would_not_save_is_refused() -> None:
+    calendar, answers = _sogo(INVITED_ON_SOGO)
+    answer = propfind_answer({SOGO: {CurrentUserPrivilegeSet.tag: None}})
+    [rights] = answer.tree.iter(CurrentUserPrivilegeSet.tag)
+    ET.SubElement(ET.SubElement(rights, "{DAV:}privilege"), "{DAV:}read")
+    calendar.event.get_properties = Mock(return_value=answer)
+
+    with pytest.raises(AuthorizationError):
+        respond_to_invitation(calendar, "invite-1", "DECLINED", ME, SECOND_OCCURRENCE)
+
+    assert answers == {}
+
+
+_AT_NINE = datetime(2026, 11, 26, 9, tzinfo=BERLIN)
+
+
+@pytest.mark.parametrize(
+    ("start", "rule", "sent", "until"),
+    [
+        (_AT_NINE, "FREQ=YEARLY;BYMONTH=11;BYDAY=4TH", "FREQ=YEARLY", "20301128"),
+        (
+            _AT_NINE,
+            "FREQ=YEARLY;BYMONTH=11;BYDAY=TH;BYSETPOS=4",
+            "FREQ=YEARLY",
+            "20301128",
+        ),
+        (
+            _AT_NINE.replace(day=30),
+            "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+            "FREQ=MONTHLY",
+            "20270331",
+        ),
+        (
+            _AT_NINE.replace(month=10, day=13),
+            "FREQ=MONTHLY;BYDAY=2TU,4TU",
+            "FREQ=MONTHLY",
+            "20261208",
+        ),
+    ],
+    ids=["thanksgiving", "thanksgiving_nextcloud", "last_workday", "two_tuesdays"],
+)
+@pytest.mark.parametrize("later", [False, True], ids=["whole", "later"])
+@pytest.mark.parametrize("from_editor", [True, False], ids=["editor", "action"])
+def test_a_series_moved_by_an_hour_keeps_its_last_date(
+    berlin,
+    start: datetime,
+    rule: str,
+    sent: str,
+    until: str,
+    later: bool,
+    from_editor: bool,
+) -> None:
+    calendar = _trash(start, f"{rule};UNTIL={until}T225959Z")
+    before = _starts_until_2035(calendar)
+    at = before[1] if later else start
+    data = {"dtstart": at + timedelta(hours=1), "dtend": at + timedelta(hours=2)}
+    if from_editor:
+        data["rrule"] = f"{sent};UNTIL={until}T100000"
+
+    update_event(
+        calendar,
+        "mondays",
+        data,
+        at.isoformat() if later else None,
+        later,
+        from_editor=from_editor,
+    )
+
+    assert [item.date() for item in _starts_until_2035(calendar)] == [
+        item.date() for item in before
+    ]
+
+
+def _starts_until_2035(calendar: FakeCalendar) -> list[datetime]:
+    documents = [calendar.event.stored(), *(made.stored() for made in calendar.created)]
+    return sorted(
+        item["DTSTART"].dt
+        for document in documents
+        for item in recurring_ical_events.of(document).between((2026,), (2035,))
+    )
+
+
+@pytest.mark.parametrize(
+    ("day", "rule", "sent"),
+    [
+        (_AT_NINE.replace(month=10, day=13), "FREQ=MONTHLY;BYDAY=2TU,4TU", "MONTHLY"),
+        (
+            _AT_NINE.replace(month=2, day=10),
+            "FREQ=YEARLY;BYMONTH=2,8;BYMONTHDAY=10",
+            "YEARLY",
+        ),
+        (
+            _AT_NINE.replace(month=10, day=13),
+            "FREQ=MONTHLY;BYDAY=TU;BYSETPOS=2,4",
+            "MONTHLY;BYDAY=TU",
+        ),
+    ],
+)
+def test_moving_a_series_in_the_editor_does_not_drop_the_dates_it_cannot_show(
+    berlin, day: datetime, rule: str, sent: str
+) -> None:
+    calendar = _trash(day, rule)
+    later = day + timedelta(days=1)
+
+    with pytest.raises(Refused) as caught:
+        update_event(
+            calendar,
+            "mondays",
+            {
+                "dtstart": later,
+                "dtend": later + timedelta(hours=1),
+                "rrule": f"FREQ={sent}",
+            },
+            from_editor=True,
+        )
+
+    assert caught.value.key == "rrule_mismatch"
+    assert not calendar.event.saved
+
+
+@pytest.mark.parametrize(
+    ("sent", "last"),
+    [
+        ("FREQ=WEEKLY;BYDAY=MO,WE", date(2026, 11, 2)),
+        ("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO", date(2026, 11, 2)),
+        ("FREQ=DAILY", date(2026, 11, 2)),
+    ],
+)
+def test_a_new_rule_west_of_utc_keeps_the_last_day_of_a_whole_day_series(
+    sent: str, last: date
+) -> None:
+    dt_util.set_default_time_zone(ZoneInfo("America/New_York"))
+    start = date(2026, 10, 5)
+    calendar = _trash(start, "FREQ=WEEKLY;BYDAY=MO;UNTIL=20261102")
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": start,
+            "dtend": start + timedelta(days=1),
+            "rrule": f"{sent};UNTIL=20261101",
+        },
+        from_editor=True,
+    )
+
+    assert _starts_until_2035(calendar)[-1] == last
+
+
+def test_a_yearly_series_moved_past_february_keeps_its_last_date(berlin) -> None:
+    start = datetime(2027, 2, 10, 9, tzinfo=BERLIN)
+    calendar = _trash(start, "FREQ=YEARLY;UNTIL=20320210T225959Z")
+
+    update_event(
+        calendar,
+        "mondays",
+        {"dtstart": start.replace(month=3), "dtend": start.replace(month=3, hour=10)},
+    )
+
+    assert [item.year for item in _starts_until_2035(calendar)] == [*range(2027, 2033)]
+
+
+def test_a_later_day_with_a_new_interval_keeps_the_last_month(berlin) -> None:
+    start = datetime(2026, 11, 10, 9, tzinfo=BERLIN)
+    calendar = _trash(start, "FREQ=MONTHLY;UNTIL=20270310T080000Z")
+
+    update_event(
+        calendar,
+        "mondays",
+        {
+            "dtstart": start.replace(day=17),
+            "dtend": start.replace(day=17, hour=10),
+            "rrule": "FREQ=MONTHLY;INTERVAL=2;UNTIL=20270310T090000",
+        },
+        from_editor=True,
+    )
+
+    assert [f"{item:%m-%d}" for item in _starts_until_2035(calendar)] == [
+        "11-17",
+        "01-17",
+        "03-17",
+    ]
+
+
+def _whole_day_edited(rule: str, start: date, sent: str) -> list[date]:
+    """Return the dates of a series from 5 October 2026 on after a dialog edit."""
+    calendar = _trash(date(2026, 10, 5), rule)
+    update_event(
+        calendar,
+        "mondays",
+        {"dtstart": start, "dtend": start + timedelta(days=1), "rrule": sent},
+        from_editor=True,
+    )
+    return _starts_until_2035(calendar)
+
+
+@pytest.mark.parametrize("days", [-1, 0, 1, 8, 30])
+@pytest.mark.parametrize(
+    ("zone", "until"),
+    [
+        ("Europe/Berlin", "20261101T230000Z"),
+        ("Pacific/Auckland", "20261101T110000Z"),
+        ("America/New_York", "20261102T050000Z"),
+    ],
+)
+def test_a_whole_day_series_ended_in_nextcloud_calendar_keeps_its_dates_when_moved(
+    zone: str, until: str, days: int
+) -> None:
+    dt_util.set_default_time_zone(ZoneInfo(zone))
+    rule = f"FREQ=WEEKLY;BYDAY=MO;UNTIL={until}"
+    dates = _starts_until_2035(_trash(date(2026, 10, 5), rule))
+    start = date(2026, 10, 5) + timedelta(days=days)
+    weekday = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")[start.weekday()]
+
+    moved = _whole_day_edited(
+        rule, start, f"FREQ=WEEKLY;BYDAY={weekday};UNTIL=20261102"
+    )
+
+    assert moved == [day + timedelta(days=days) for day in dates]
+
+
+@pytest.mark.parametrize("last", [8, 9, 11])
+def test_another_last_day_picked_for_a_series_ended_in_nextcloud_calendar_is_kept(
+    last: int,
+) -> None:
+    dt_util.set_default_time_zone(ZoneInfo("America/New_York"))
+
+    dates = _whole_day_edited(
+        "FREQ=DAILY;UNTIL=20261010T040000Z",
+        date(2026, 10, 5),
+        f"FREQ=DAILY;UNTIL=202610{last:02}",
+    )
+
+    assert dates[-1] == date(2026, 10, last)
+
+
+@pytest.mark.parametrize(
+    ("zone", "rule"),
+    [
+        ("Europe/Berlin", "FREQ=DAILY;UNTIL=20261009T220000Z"),
+        ("Europe/Berlin", "FREQ=WEEKLY;BYDAY=MO;UNTIL=20261102T230000Z"),
+        ("Pacific/Auckland", "FREQ=DAILY;UNTIL=20261009T110000Z"),
+        ("America/New_York", "FREQ=DAILY;UNTIL=20261010T040000Z"),
+        ("America/New_York", "FREQ=DAILY;UNTIL=20261010"),
+    ],
+)
+def test_a_whole_day_series_keeps_its_dates_with_its_rule_left_alone(
+    zone: str, rule: str
+) -> None:
+    dt_util.set_default_time_zone(ZoneInfo(zone))
+    dates = _starts_until_2035(_trash(date(2026, 10, 5), rule))
+
+    assert _whole_day_edited(rule, date(2026, 10, 5), rule) == dates
+
+
+def test_a_date_without_one_of_the_attendees_is_named_in_utc() -> None:
+    attendees = "".join(f"ATTENDEE:mailto:{name}@example.com\n" for name in "ab")
+    organizer = f"ORGANIZER:{ME[0]}\n"
+    calendar = FakeCalendar(
+        TZID_SERIES.replace("SUMMARY", f"{organizer}{attendees}SUMMARY")
+    )
+
+    update_event(
+        calendar,
+        "tz-1",
+        {"attendees": ["a@example.com"]},
+        recurrence_id="2026-07-13T07:00:00Z",
+        own_address=ME[0],
+        addresses=ME,
+    )
+
+    assert b"RECURRENCE-ID:20260713T070000Z\r\n" in calendar.event.stored().to_ical()
+
+
+@pytest.mark.parametrize("field", ["summary", "description"])
+def test_sogo_takes_an_answer_to_a_date_after_its_description_changed(
+    field: str,
+) -> None:
+    calendar = FakeCalendar(ORGANIZED_SERIES)
+    writes = _written(calendar, SOGO)
+    [held] = _overrides(calendar.event.stored())
+    before = int(held.get("SEQUENCE", 0))
+
+    update_event(
+        calendar,
+        "invite-1",
+        {field: "New"},
+        held["RECURRENCE-ID"].dt.isoformat(),
+        addresses=ME,
+    )
+
+    [changed] = _overrides(writes[-1])
+    assert int(changed.get("SEQUENCE", 0)) == before + (field == "summary")

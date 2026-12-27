@@ -195,6 +195,32 @@ def test_fetch_collections_asks_once_for_every_calendar(rights: bool) -> None:
     assert home.get_properties.call_args.kwargs["depth"] == 1
 
 
+_SHOW_ALARMS = "{urn:inverse:params:xml:ns:inverse-dav}calendar-show-alarms"
+
+
+@pytest.mark.parametrize("sogo", [True, False])
+def test_only_sogo_is_asked_whether_it_shows_the_reminders(sogo: bool) -> None:
+    client = _client({})
+    home = client.principal.return_value.calendar_home_set
+    home.get_properties.return_value = propfind_answer(
+        {
+            "/hidden/": {_SHOW_ALARMS: "false"},
+            "/shown/": {_SHOW_ALARMS: "true"},
+            "/unsaid/": {},
+        }
+    )
+
+    found = fetch_collections(client, sogo=sogo)
+
+    asked = [prop.tag for prop in home.get_properties.call_args.args[0]]
+    assert (_SHOW_ALARMS in asked) is sogo
+    assert {key: item.silenced for key, item in found.items()} == {
+        "/hidden": True,
+        "/shown": False,
+        "/unsaid": False,
+    }
+
+
 # caldav raises AssertionError on a multistatus it does not expect.
 FAILURES = [OSError("boom"), AssertionError("weird xml")]
 

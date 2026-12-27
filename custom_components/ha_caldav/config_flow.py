@@ -688,7 +688,7 @@ def _test_connection(
     ):
         return "certificate_not_found", entered, ""
     kwargs = connection_kwargs(user_input, timeout)
-    error = "cannot_connect"
+    error: str | None = None
     unexpected: Exception | None = None
     candidates = chain(
         url_candidates(entered, kwargs),
@@ -722,13 +722,19 @@ def _test_connection(
                 return None, client.session.moved_to or url, str(principal.url)
             # caldav takes any url for the principal once nothing names one.
             _LOGGER.debug("No calendar home at %s", url)
+            candidate_error = "no_caldav"
         finally:
             client.close()
         if client.session.throttled:
             error = "too_many_attempts"
             break
+        if candidate_error == "cannot_connect" and client.session.no_caldav:
+            candidate_error = "no_caldav"
         # Rejected credentials outrank a candidate that would not answer.
-        if error != "invalid_auth":
+        if error is None or (
+            error != "invalid_auth"
+            and {error, candidate_error} != {"no_caldav", "cannot_connect"}
+        ):
             error = candidate_error
         if unreachable:
             break
@@ -736,4 +742,4 @@ def _test_connection(
         _LOGGER.error(
             "Unexpected error connecting to the CalDAV server", exc_info=unexpected
         )
-    return error, entered, ""
+    return error or "cannot_connect", entered, ""

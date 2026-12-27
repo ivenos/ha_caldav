@@ -1,7 +1,7 @@
 """Closing, reopening, deleting and moving a to-do reaches the to-dos around it,
 the way Nextcloud Tasks has it."""
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import caldav
@@ -691,6 +691,207 @@ def test_a_repeating_subtask_goes_no_further_than_its_parent(first: list[str]) -
     assert {item["DUE"].dt for item in todos.held().values()} == {date(2026, 1, 10)}
 
 
+@pytest.mark.parametrize("early", [True, False], ids=["ticked before", "open"])
+@pytest.mark.parametrize(
+    ("parent", "subtask"),
+    [
+        (
+            "RRULE:FREQ=WEEKLY\nDUE;TZID=America/Los_Angeles:20260105T180000",
+            "RRULE:FREQ=WEEKLY\nDUE;TZID=America/Los_Angeles:20260105T090000",
+        ),
+        (
+            "RRULE:FREQ=WEEKLY\nDUE;TZID=America/Los_Angeles:20260105T180000",
+            "RRULE:FREQ=WEEKLY\nDUE;VALUE=DATE:20260105",
+        ),
+        (
+            "RRULE:FREQ=WEEKLY\nDUE;VALUE=DATE:20260105",
+            "RRULE:FREQ=WEEKLY\nDUE;TZID=America/Los_Angeles:20260105T090000",
+        ),
+        (
+            "RRULE:FREQ=WEEKLY\nDUE;VALUE=DATE:20260105",
+            "RRULE:FREQ=WEEKLY\nDUE;VALUE=DATE:20260102",
+        ),
+        (
+            "RRULE:FREQ=WEEKLY\nDUE;VALUE=DATE:20260105",
+            "RRULE:FREQ=WEEKLY\nDUE;VALUE=DATE:20260106",
+        ),
+        (
+            "RRULE:FREQ=WEEKLY\nDUE;VALUE=DATE:20260105",
+            "RRULE:FREQ=DAILY\nDUE;VALUE=DATE:20260105",
+        ),
+        (
+            "RRULE:FREQ=WEEKLY\nDUE;VALUE=DATE:20260105",
+            "RRULE:FREQ=WEEKLY;COUNT=2\nDUE;VALUE=DATE:20260104",
+        ),
+        (
+            "RRULE:FREQ=DAILY\nDUE;TZID=America/Los_Angeles:20260105T200000",
+            "RRULE:FREQ=DAILY\nDUE;TZID=America/Los_Angeles:20260105T070000",
+        ),
+        (
+            "RRULE:FREQ=WEEKLY\nDTSTART;VALUE=DATE:20260105",
+            "RRULE:FREQ=WEEKLY\nDTSTART;VALUE=DATE:20260103",
+        ),
+        (
+            "RRULE:FREQ=DAILY\nDUE:20260106T020000Z",
+            "RRULE:FREQ=DAILY\nDUE;VALUE=DATE:20260105",
+        ),
+        (
+            "RRULE:FREQ=WEEKLY\nDUE;VALUE=DATE:20260105",
+            "RRULE:FREQ=WEEKLY;COUNT=1\nDUE;VALUE=DATE:20260106",
+        ),
+    ],
+    ids=[
+        "earlier hour",
+        "whole day under a time",
+        "time under a whole day",
+        "days before",
+        "day after",
+        "daily under weekly",
+        "last date",
+        "daily",
+        "start only",
+        "daily in UTC",
+        "nothing left",
+    ],
+)
+def test_a_repeating_subtask_moves_on_once_whichever_is_ticked_off_first(
+    parent: str, subtask: str, early: bool
+) -> None:
+    todos = TodoList(
+        _task("cleaning", *parent.split("\n")),
+        _under("kitchen", "cleaning", *subtask.split("\n")),
+    )
+    alone = TodoList(_task("kitchen", *subtask.split("\n")))
+    update_todo(alone, "kitchen", {"status": "COMPLETED"}, as_shown=False)
+
+    for uid in ["kitchen", "cleaning"] if early else ["cleaning"]:
+        update_todo(todos, uid, {"status": "COMPLETED"}, as_shown=False)
+
+    held, once = todos.held()["kitchen"], alone.held()["kitchen"]
+    key = "DUE" if "DUE" in once else "DTSTART"
+    assert (held[key].dt, held["STATUS"]) == (once[key].dt, once["STATUS"])
+
+
+@pytest.mark.parametrize(
+    ("parent", "subtask"),
+    [
+        ("RRULE:FREQ=MONTHLY", "RRULE:FREQ=WEEKLY"),
+        ("RRULE:FREQ=MONTHLY;BYDAY=-1FR", "RRULE:FREQ=WEEKLY;INTERVAL=2"),
+        ("RRULE:FREQ=WEEKLY;INTERVAL=2", "RRULE:FREQ=WEEKLY"),
+        ("RRULE:FREQ=WEEKLY", "RRULE:FREQ=DAILY;INTERVAL=3"),
+        ("RRULE:FREQ=WEEKLY", "RRULE:FREQ=WEEKLY;BYDAY=TU,SA"),
+        ("RRULE:FREQ=WEEKLY", "RRULE:FREQ=WEEKLY;BYDAY=FR,SA"),
+    ],
+)
+def test_a_subtask_repeating_more_often_than_its_parent_misses_no_date(
+    parent: str, subtask: str
+) -> None:
+    todos = TodoList(
+        _task("report", parent, "DUE;VALUE=DATE:20260130"),
+        _under("hours", "report", subtask, "DUE;VALUE=DATE:20260106"),
+    )
+    alone = TodoList(_task("hours", subtask, "DUE;VALUE=DATE:20260106"))
+    shown: dict[str, list[date]] = {"together": [], "alone": []}
+
+    for day in (date(2026, 1, 6) + timedelta(days=n) for n in range(365)):
+        for name, held in (("together", todos), ("alone", alone)):
+            while held.held()["hours"]["DUE"].dt <= day:
+                shown[name].append(held.held()["hours"]["DUE"].dt)
+                _complete(held, "hours")
+        if todos.held()["report"]["DUE"].dt <= day:
+            _complete(todos, "report")
+
+    assert shown["together"] == shown["alone"]
+
+
+@pytest.mark.parametrize("end", ["COUNT=4", "UNTIL=20260203"])
+def test_the_last_date_of_a_subtask_repeating_more_often_stays(end: str) -> None:
+    todos = TodoList(
+        _task("report", "RRULE:FREQ=MONTHLY", "DUE;VALUE=DATE:20260130"),
+        _under(
+            "hours", "report", f"RRULE:FREQ=WEEKLY;{end}", "DUE;VALUE=DATE:20260113"
+        ),
+    )
+    for _ in range(3):
+        _complete(todos, "hours")
+
+    _complete(todos, "report")
+
+    held = todos.held()["hours"]
+    assert (held["DUE"].dt, held["STATUS"]) == (date(2026, 2, 3), "NEEDS-ACTION")
+
+
+@pytest.mark.parametrize(
+    ("due", "left_at"),
+    [("20260106", date(2026, 1, 13)), ("20260107", date(2026, 1, 7))],
+)
+def test_a_weekly_subtask_stays_from_the_middle_of_the_week_of_its_parent_on(
+    due: str, left_at: date
+) -> None:
+    todos = TodoList(
+        _task("cleaning", "RRULE:FREQ=WEEKLY", "DUE;VALUE=DATE:20260103"),
+        _under("kitchen", "cleaning", "RRULE:FREQ=WEEKLY", f"DUE;VALUE=DATE:{due}"),
+    )
+
+    _complete(todos, "cleaning")
+
+    assert todos.held()["kitchen"]["DUE"].dt == left_at
+
+
+def test_a_monthly_subtask_due_soon_after_its_parent_is_done_with_it() -> None:
+    todos = TodoList(
+        _task("bills", "RRULE:FREQ=MONTHLY;BYDAY=-1FR", "DUE;VALUE=DATE:20260424"),
+        _under("filing", "bills", "RRULE:FREQ=MONTHLY", "DUE;VALUE=DATE:20260428"),
+    )
+
+    _complete(todos, "bills")
+
+    assert todos.held()["bills"]["DUE"].dt == date(2026, 5, 29)
+    assert todos.held()["filing"]["DUE"].dt == date(2026, 5, 28)
+
+
+@pytest.mark.parametrize(
+    ("due", "left_at"),
+    [("20260110", date(2026, 1, 10)), ("20260109", date(2026, 2, 9))],
+)
+def test_a_monthly_subtask_stays_from_the_next_date_of_its_weekly_parent_on(
+    due: str, left_at: date
+) -> None:
+    todos = TodoList(
+        _task("cleaning", "RRULE:FREQ=WEEKLY", "DUE;VALUE=DATE:20260103"),
+        _under("filter", "cleaning", "RRULE:FREQ=MONTHLY", f"DUE;VALUE=DATE:{due}"),
+    )
+
+    _complete(todos, "cleaning")
+
+    assert todos.held()["filter"]["DUE"].dt == left_at
+
+
+def test_a_repeating_subtask_due_after_the_next_date_of_its_parent_stays() -> None:
+    todos = TodoList(
+        _task("cleaning", "RRULE:FREQ=WEEKLY", "DUE;VALUE=DATE:20260103"),
+        _under("filter", "cleaning", "RRULE:FREQ=MONTHLY", "DUE;VALUE=DATE:20260113"),
+    )
+
+    _complete(todos, "cleaning")
+
+    assert todos.held()["filter"]["DUE"].dt == date(2026, 1, 13)
+
+
+def test_a_subtask_once_the_same_day_moves_on_once_after_its_parent_was_put_off() -> (
+    None
+):
+    weekly = ("RRULE:FREQ=WEEKLY", "DUE;VALUE=DATE:20260103")
+    todos = TodoList(_task("cleaning", *weekly), _under("kitchen", "cleaning", *weekly))
+    update_todo(todos, "cleaning", {"due": date(2026, 1, 4)}, as_shown=False)
+
+    for _ in range(2):
+        for uid in ("kitchen", "cleaning"):
+            _complete(todos, uid)
+
+    assert todos.held()["kitchen"]["DUE"].dt == date(2026, 1, 17)
+
+
 def test_a_subtask_due_after_the_next_date_of_its_parent_is_closed_with_it() -> None:
     todos = TodoList(
         _task("cleaning", "RRULE:FREQ=WEEKLY", "DUE;VALUE=DATE:20260103"),
@@ -708,7 +909,7 @@ def test_a_repeating_subtask_moves_on_with_a_parent_that_does_not_repeat() -> No
         _task("party", due), _under("plants", "party", "RRULE:FREQ=WEEKLY", due)
     )
 
-    _complete(todos, "party")
+    update_todo(todos, "party", {"status": "COMPLETED"}, as_shown=False)
 
     assert todos.held()["plants"]["DUE"].dt == date(2026, 1, 10)
 
@@ -734,6 +935,18 @@ def test_a_sorted_subtask_is_listed_below_its_unsorted_parents() -> None:
     )
 
     assert _listed(todos) == ["trip", "pack", "clothes", "shoes", "socks", "bread"]
+
+
+def test_a_sorted_subtask_leaves_the_siblings_of_its_parent_listed() -> None:
+    todos = TodoList(
+        _task("trip", "CREATED:20260101T100000Z"),
+        _under("pack", "trip", "CREATED:20260101T110000Z"),
+        _under("book", "trip", "CREATED:20260101T120000Z"),
+        _under("shoes", "pack", "X-APPLE-SORT-ORDER:788968900"),
+        _task("bread", "CREATED:20260102T100000Z"),
+    )
+
+    assert _listed(todos) == ["trip", "pack", "shoes", "book", "bread"]
 
 
 def test_items_stored_under_each_other_are_all_listed() -> None:

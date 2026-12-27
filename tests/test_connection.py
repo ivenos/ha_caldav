@@ -175,13 +175,13 @@ def test_a_bootstrap_pointing_back_at_the_entered_url_is_not_tried_twice() -> No
     assert candidates == ["https://dav.example.com/dav"]
 
 
-def test_the_pool_holds_a_connection_for_every_calendar_and_the_colors() -> None:
+def test_the_pool_holds_a_connection_for_every_calendar_and_its_triggers() -> None:
     client = Mock(session=HostLockedSession())
 
-    size_pool(client, 14)
+    size_pool(client, 40)
 
     adapter = client.session.get_adapter("https://dav.example.com")
-    assert adapter._pool_maxsize == 15
+    assert adapter._pool_maxsize == 81
     assert isinstance(adapter, DeadlineAdapter)
 
 
@@ -930,6 +930,44 @@ def test_after_a_refused_login_no_request_of_the_account_goes_out() -> None:
 
     assert sent.call_count == 1
     assert rejected(raised.value)
+
+
+def _refused_after(status: list[int], waits: list[float]) -> tuple[list[str], int]:
+    """Return how requests of a login that worked before end, and how many went out."""
+    session = HostLockedSession()
+    session.trusted = True
+    answers = [_answer(code, "https://cloud.example.com/dav/") for code in status]
+    now, ends = 1000.0, []
+
+    with (
+        patch.object(requests.Session, "request", side_effect=answers) as sent,
+        patch("custom_components.ha_caldav.connection.time.monotonic") as clock,
+    ):
+        for wait in waits:
+            now += wait
+            clock.return_value = now
+            try:
+                reply = session.request("PROPFIND", "https://x/", auth=_login())
+            except AuthorizationError:
+                ends.append("refused")
+            except requests.exceptions.RequestException:
+                ends.append("failed")
+            else:
+                ends.append(str(reply.status_code))
+    return ends, sent.call_count
+
+
+@pytest.mark.parametrize(
+    ("status", "waits", "ends", "sent"),
+    [
+        ([401, 401], [0, 60, 500, 60, 1], ["failed"] * 3 + ["401", "refused"], 2),
+        ([401, 207, 401], [0, 601, 60, 60], ["failed", "207"] + ["failed"] * 2, 3),
+    ],
+)
+def test_a_login_that_worked_before_is_refused_only_the_second_time(
+    status: list[int], waits: list[float], ends: list[str], sent: int
+) -> None:
+    assert _refused_after(status, waits) == (ends, sent)
 
 
 def test_logins_sent_together_wait_for_the_first_answer() -> None:

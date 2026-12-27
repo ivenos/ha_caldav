@@ -31,5 +31,5 @@ To reopen a decision, describe a concrete case where it causes a problem. Prefer
 - When an event or to-do gets a new or changed rule that leaves out its start, such as weekly on Wednesday from a Monday, the start moves to the first date the rule gives instead of staying as an extra date.
 - A repeating to-do whose start and due date are on different days counts from its due date when the rule names the day of the due date, as Tasks.org and Nextcloud Tasks count it. RFC 5545 counts from the start, and so does ha_caldav once another app changed or deleted an occurrence.
 - ha_caldav stays a custom repository. The HACS default store turned it down because it overlaps with Home Assistant's own CalDAV integration.
-- A calendar that is both shared with the account and delegated to it is listed twice. Recognizing the two as one took more code than the rare setup is worth.
+- On Nextcloud and Baikal, a calendar that is both shared with the account and delegated to it is listed twice. Recognizing the two as one took more code than the rare setup is worth.
 - "This and all future" takes the occurrences of a series by their original date, so an occurrence another app moved before the picked date still goes with it.

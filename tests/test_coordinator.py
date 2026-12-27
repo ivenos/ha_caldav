@@ -650,6 +650,22 @@ async def test_a_token_ahead_of_a_restored_server_is_dropped_within_the_hour(
     assert coordinator._sync_token == "3"
 
 
+async def test_a_full_read_counts_for_an_hour_each_time(
+    hass: HomeAssistant, freezer
+) -> None:
+    coordinator = _polled(hass, minutes=15)
+    coordinator.calendar.objects_by_sync_token.side_effect = lambda token: (
+        SimpleNamespace(sync_token="3", objects=[])
+    )
+    reads = []
+    for minutes in (0, 60, 15):
+        freezer.tick(timedelta(minutes=minutes))
+        await coordinator.async_refresh()
+        reads.append(coordinator.calendar.search.call_count)
+
+    assert reads[0] < reads[1] == reads[2]
+
+
 EVERY_HOUR = ",".join(map(str, range(24)))
 
 

@@ -20,6 +20,7 @@ Supported apps, meaning the data they write to the server:
 - Thunderbird
 - DAVx⁵ with Fossify Calendar or Tasks.org
 - Synology Calendar in the browser
+- SOGo in the browser
 - Home Assistant, with ha_caldav or the built-in CalDAV integration
 
 Supported features: what CalDAV and iCalendar offer for events, to-dos and journal entries, including invitations, free/busy, sharing and delegation where the server offers them. Features beyond the data on the server, such as own tools for Assist or a sync with other integrations, are out of scope.

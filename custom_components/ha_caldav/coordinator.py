@@ -790,6 +790,7 @@ class HaCaldavColorCoordinator(DataUpdateCoordinator[dict[str, Collection]]):
         scan_interval: timedelta,
         delegations: list[Any] | None = None,
         rights: bool = False,
+        sogo: bool = False,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -802,6 +803,7 @@ class HaCaldavColorCoordinator(DataUpdateCoordinator[dict[str, Collection]]):
         self.client = client
         self.delegations = delegations or []
         self.rights = rights
+        self.sogo = sogo
 
     async def _async_update_data(self) -> dict[str, Collection]:
         """Return the color, name and rights of every calendar on the account.
@@ -811,7 +813,11 @@ class HaCaldavColorCoordinator(DataUpdateCoordinator[dict[str, Collection]]):
         """
         try:
             return await self.hass.async_add_executor_job(
-                fetch_collections, self.client, self.delegations, self.rights
+                fetch_collections,
+                self.client,
+                self.delegations,
+                self.rights,
+                self.sogo,
             )
         except Exception as err:
             if rejected(err):

@@ -78,6 +78,8 @@ _RECURRING = ("RRULE", "RDATE", "EXDATE", "EXRULE")
 
 _COMPARED = 500
 
+_BY_MONTH = frozenset({"MONTHLY", "YEARLY"})
+
 
 def update_event(
     calendar: caldav.Calendar,
@@ -118,7 +120,8 @@ def update_event(
         slot = _slot(ical, master, occurrence, data)
         data = _editor_rule(master, data, slot, occurrence)
     quiet = only_personal(data)
-    sogo = on_sogo(dav_event)
+    if sogo := on_sogo(dav_event):
+        _check_rights(dav_event)
     repeat = sogo and bool(_overrides(ical))
     save = partial(
         _save,
@@ -170,9 +173,10 @@ def update_event(
         start = master["DTSTART"].dt
         head = start if first or to_utc(occurrence) < to_utc(start) else occurrence
         split = _override(ical, occurrence)
-        revised = []
+        revised, stored = [], deepcopy(master)
         if split is not None and _rule_rewritten(master, data) and not data["rrule"]:
             data = {**_shown_span(split), **data}
+            _take_on(master, split)
         else:
             if split is not None:
                 before = _timing(split)
@@ -183,7 +187,9 @@ def update_event(
                 revised.append(split)
             shown = occurrence if split is None else split["DTSTART"].dt
             data = _rebased(master, data, head, shown)
-        _update_series(ical, master, data, own_address, save, addresses, revised, sogo)
+        _update_series(
+            ical, master, data, own_address, save, addresses, revised, sogo, stored
+        )
         return
 
     if "RRULE" not in master:
@@ -208,8 +214,6 @@ def update_event(
     )
     if not sogo:
         _put_series_last(document)
-    elif not may_change(dav_event):
-        raise caldav.error.AuthorizationError(str(dav_event.url))
     tail = save_document(calendar, document, as_todo=False, overwrite=True, quiet=quiet)
     before, dropped = deepcopy(master), []
     try:
@@ -232,6 +236,12 @@ def update_event(
         raise
 
 
+def _check_rights(dav_event: caldav.Event) -> None:
+    """Refuse a change SOGo would answer with success but not save."""
+    if not may_change(dav_event):
+        raise caldav.error.AuthorizationError(str(dav_event.url))
+
+
 def _update_series(
     ical: Any,
     master: Any,
@@ -241,6 +251,7 @@ def _update_series(
     addresses: list[str] | None = None,
     revised: Collection[Any] = (),
     sogo: bool = False,
+    stored: Any | None = None,
 ) -> None:
     """Apply an edit to every occurrence of a series and save it."""
     # As written, not as an instant: to_utc reads a bare date as local midnight.
@@ -248,7 +259,7 @@ def _update_series(
     old_timing = _timing(master)
     old_rule = master.get("RRULE")
     old_text = _rule_string(master)
-    before, revised = deepcopy(master), list(revised)
+    before, revised = stored or deepcopy(master), list(revised)
     _apply(master, data, own_address)
     recur = master.get("RRULE")
     if recur is not None and (
@@ -263,7 +274,7 @@ def _update_series(
     else:
         _share_organizer(ical, master)
     new_start = master["DTSTART"].dt
-    move, stays = _exception_mover(master, old_rule, old_start, recur)
+    move, kept, stays = _exception_mover(master, old_rule, old_start, recur)
     start_moved = move is not None or to_utc(new_start) != to_utc(old_start)
     rule_changed = _rule_string(master) != old_text and not _same_rule(
         old_rule, old_start, recur, new_start, move
@@ -272,7 +283,7 @@ def _update_series(
         # A rule left as it was ends where it did relative to the series; one
         # at the end of time stays there.
         with suppress(OverflowError):
-            recur["UNTIL"] = [_end_along(recur, old_start, new_start, move)]
+            recur["UNTIL"] = [_end_along(recur, old_start, new_start, move, stays)]
             if _frame(new_start) != _frame(old_start):
                 replace(master, "rrule", framed_rule(recur, new_start))
     if (
@@ -297,13 +308,11 @@ def _update_series(
         else:
             # Moved before the new rule is checked: the editor re-spells the
             # rule whenever the start moves.
-            if move:
-                for override in _overrides(ical):
-                    if override is not master:
-                        _shift_override(override, move, master, old_start)
-                        _ask_again(ical, override, addresses)
-                        revised.append(override)
-                _shift_dates(master, move)
+            others = [item for item in _overrides(ical) if item is not master]
+            for override in _shift_exceptions(others, master, old_start, kept, stays):
+                _ask_again(ical, override, addresses)
+                revised.append(override)
+            _shift_dates(master, kept)
             if rule_changed or stays:
                 for override in _fitted(master, _overrides(ical), stays):
                     if override is not master:
@@ -627,71 +636,139 @@ def _editor_rule(
     slot: datetime | date,
     occurrence: datetime | date | None,
 ) -> dict[str, Any]:
-    """Return the edit with the rule the Home Assistant editor meant.
+    """Return the edit with the rule the Home Assistant editor meant."""
+    sent, stored = data.get("rrule"), master.get("RRULE")
+    if not sent:
+        return data
+    new, held = parse_rule(sent), master["DTSTART"].dt
+    shown, own = _local(data.get("dtstart", held)), _in_zone_of(slot, held)
+    if left := _end_as_stored(master, new):
+        new["UNTIL"] = [left]
+    old = held if occurrence is None else occurrence
+    rule = new
+    if stored is not None:
+        rule = _rule_meant(stored, new, held, old, slot, own, shown)
+        if (
+            _day_shown(slot) != _day_shown(old)
+            and rule_parts({**rule, "INTERVAL": [1]})
+            == rule_parts({**stored, "INTERVAL": [1]})
+            and not _first_is(_endless(rule), own)
+        ):
+            raise Refused("rrule_mismatch")
+    end = _end_shown(master, new, rule, old, slot, own, shown)
+    if end is None:
+        end = _end_sent(new, held, old, slot, own, shown)
+    if end is not None:
+        if _all_day(shown) and isinstance(end, datetime):
+            end = _day_shown(end)
+        rule["UNTIL"] = [end]
+    elif rule is new and not left:
+        return data
+    return {**data, "rrule": rule.to_ical().decode("utf-8")}
+
+
+def _several_in_a_round(rule: Any) -> bool:
+    """Return whether a monthly or yearly rule names more than one date in each."""
+    named = ("BYSETPOS",) if "BYSETPOS" in rule else ("BYMONTH", "BYMONTHDAY", "BYDAY")
+    return _part(rule, "FREQ") in _BY_MONTH and any(
+        len(rule.get(key, [])) > 1 for key in named
+    )
+
+
+def _end_as_stored(master: Any, new: Any) -> datetime | date | None:
+    """Return the end sent put back on the day stored, where it was left as shown."""
+    held, ends = master["DTSTART"].dt, master.get("RRULE", {}).get("UNTIL")
+    until = new.get("UNTIL", [None])[0]
+    # A rule nobody changed comes back as stored.
+    if until is None or not ends or not _all_day(held) or until == ends[0]:
+        return None
+    end, shown = _end_days(ends[0])
+    if shown == end or _day_shown(until) != shown:
+        return None
+    return shifted(until, end - shown, dt_util.get_default_time_zone())
+
+
+def _end_days(ends: datetime | date) -> tuple[date, date]:
+    """Return the last day of a whole-day series, as stored and as the editor shows it.
+
+    rrule.js reads a value without a zone as UTC. Nextcloud Calendar ends such a
+    series at midnight of the browser's time zone, the day before in UTC.
+    """
+    moment = as_datetime(ends)
+    moment = moment.replace(tzinfo=UTC) if moment.tzinfo is None else to_utc(moment)
+    return moment.date(), _day_shown(moment)
+
+
+def _end_sent(
+    new: Any,
+    held: datetime | date,
+    old: datetime | date,
+    slot: datetime | date,
+    own: datetime | date,
+    shown: datetime | date,
+) -> datetime | date | None:
+    """Return the end picked in the editor as the series counts it, None if as sent."""
+    until = new.get("UNTIL", [None])[0]
+    if _all_day(slot) and not _all_day(held) and isinstance(until, datetime):
+        # The switch to all-day leaves the UNTIL of the times it had.
+        day = _wall_at(held, until).date()
+        return day + (_day_shown(old) - _wall_at(held, old).date())
+    if not _all_day(slot) and _on_the_day_shown(until, shown):
+        # The editor ends the last day at the time shown, which an occurrence
+        # moved off its slot or a series in another time zone doesn't have there.
+        last = shifted(own, _day_shown(until) - _day_shown(slot), own.tzinfo)
+        return last if last.tzinfo is None else to_utc(last)
+    return None
+
+
+def _rule_meant(
+    stored: Any,
+    new: Any,
+    held: datetime | date,
+    old: datetime | date,
+    slot: datetime | date,
+    own: datetime | date,
+    shown: datetime | date,
+) -> Any:
+    """Return the rule sent with the parts the editor lost, or as it is.
 
     Once the start moves, ha-recurrence-rule-editor.ts rebuilds the rule from
     the parts it shows and takes a single day from the start as the browser's
     time zone reads it, also from an occurrence moved off its slot or a start
     another app put off its rule.
     """
-    sent, stored = data.get("rrule"), master.get("RRULE")
-    if not sent:
-        return data
-    new, held = parse_rule(sent), master["DTSTART"].dt
-    start = data.get("dtstart", held)
-    shown, own = _local(start), _in_zone_of(slot, held)
-    until = new.get("UNTIL", [None])[0]
-    old = held if occurrence is None else occurrence
-    if (
-        stored is not None
-        and (
-            _another_day_of_month(stored, new)
-            or (
-                to_utc(slot) != to_utc(old)
-                and rule_parts(new)
-                in (rule_parts(stored), rule_parts(_unchanged(stored, shown)))
-            )
-        )
-        and (end := _end_moved(master, until, old, slot)) is not None
-    ):
-        if _part(stored, "FREQ") == "MONTHLY":
-            end = _end_in_month(stored, held, old, new, own) or end
-        new["UNTIL"] = [end]
-        data = {**data, "rrule": new.to_ical().decode("utf-8")}
-    elif _all_day(slot) and not _all_day(held) and isinstance(until, datetime):
-        # The switch to all-day leaves the UNTIL of the times it had.
-        day = _wall_at(held, until).date()
-        new["UNTIL"] = [day + (_day_shown(old) - _wall_at(held, old).date())]
-        data = {**data, "rrule": new.to_ical().decode("utf-8")}
-    elif not _all_day(slot) and _on_the_day_shown(until, shown):
-        # The editor ends the last day at the time shown, which an occurrence
-        # moved off its slot or a series in another time zone doesn't have there.
-        last = shifted(own, _day_shown(until) - _day_shown(slot), own.tzinfo)
-        new["UNTIL"] = [last if last.tzinfo is None else to_utc(last)]
-        data = {**data, "rrule": new.to_ical().decode("utf-8")}
-    if stored is None:
-        return data
     crossed = _days_crossed(old, slot, held)
     retimed_off_rule = (
-        to_utc(start) != to_utc(held)
+        to_utc(shown) != to_utc(held)
         and _day_shown(slot) == _day_shown(held)
         and not _first_is(stored, held)
     )
+    meant = _unchanged(stored, shown)
+    every = _part(new, "INTERVAL")
+    respaced = every != _part(stored, "INTERVAL") and _part(stored, "FREQ") != "DAILY"
+    if respaced:
+        meant["INTERVAL"] = [int(every)]
     if (retimed_off_rule or _hidden_from_editor(stored)) and (
-        rule_parts(new) == rule_parts(_unchanged(stored, shown))
+        rule_parts(new) == rule_parts(meant)
     ):
         kept = _endless(stored)
         kept.update({k: v for k, v in new.items() if k in ("COUNT", "UNTIL")})
+        if respaced:
+            kept["INTERVAL"] = meant["INTERVAL"]
         if retimed_off_rule:
-            return {**data, "rrule": kept.to_ical().decode("utf-8")}
+            return kept
         if _part(stored, "FREQ") == "WEEKLY" and len(stored.get("BYDAY", [])) == 1:
             kept["BYDAY"] = [_WEEKDAYS[own.weekday()]]
         else:
             kept = _on_days_after(kept, crossed)
-        # The editor drops the BYSETPOS of Nextcloud's "second Tuesday".
-        every_week = _part(new, "FREQ") == "MONTHLY" and "BYDAY" in new
-        if every_week or _first_is(kept, own) or not _first_is(new, own):
-            return {**data, "rrule": kept.to_ical().decode("utf-8")}
+        # Only a day of the month reads the same from the start alone.
+        if (
+            not set(stored) <= {*_EDITOR_PARTS, "WKST", "BYMONTH", "BYMONTHDAY"}
+            or _several_in_a_round(stored)
+            or _first_is(_endless(kept), own)
+            or not _first_is(_endless(new), own)
+        ):
+            return kept
     fixed = vRecur(dict(new))
     if (
         _part(new, "FREQ") == "WEEKLY"
@@ -708,8 +785,42 @@ def _editor_rule(
     elif crossed and new.get("BYDAY") == stored.get("BYDAY"):
         fixed = _on_days_after(new, crossed)
     else:
-        return data
-    return {**data, "rrule": fixed.to_ical().decode("utf-8")}
+        return new
+    return fixed
+
+
+def _end_shown(
+    master: Any,
+    new: Any,
+    meant: Any,
+    old: datetime | date,
+    slot: datetime | date,
+    own: datetime | date,
+    shown: datetime | date,
+) -> datetime | date | None:
+    """Return the end the rule meant takes with an edit that left it as shown.
+
+    None where the end sent stands.
+    """
+    stored, until = master.get("RRULE"), new.get("UNTIL", [None])[0]
+    if stored is None or until is None:
+        return None
+    if not _another_day_of_month(stored, new) and not (
+        to_utc(slot) != to_utc(old)
+        and rule_parts(new)
+        in (rule_parts(stored), rule_parts(_unchanged(stored, shown)))
+    ):
+        return None
+    end = _end_moved(master, until, old, slot)
+    if end is None:
+        return None
+    if _part(stored, "FREQ") in _BY_MONTH:
+        end = _end_in_month(stored, master["DTSTART"].dt, old, meant, own) or end
+    if _part(stored, "INTERVAL") != _part(new, "INTERVAL") and (
+        _day_shown(end) < _day_shown(until)
+    ):
+        return None
+    return end
 
 
 def _end_moved(
@@ -725,15 +836,14 @@ def _end_moved(
     held, ends = master["DTSTART"].dt, master["RRULE"].get("UNTIL")
     if not ends or until is None:
         return None
-    end, days = until_frame(held, ends[0]), _day_shown(slot) - _day_shown(old)
+    days = _day_shown(slot) - _day_shown(old)
     stays = days if len(master["RRULE"].get("BYDAY", [])) > 1 else timedelta(0)
     if _all_day(held):
-        end = end.date() if isinstance(end, datetime) else end
-        # rrule.js reads a date as midnight UTC.
-        shown = {end, _day_shown(datetime.combine(end, time.min, UTC))}
-        if _day_shown(until) not in shown:
+        end, shown = _end_days(ends[0])
+        if _day_shown(until) not in {end, shown}:
             return None
         return end + days - stays
+    end = until_frame(held, ends[0])
     shown = {_day_shown(end)}
     if isinstance(end, datetime) and end.tzinfo is None:
         # It reads a floating end as UTC too.
@@ -764,9 +874,12 @@ def _end_in_month(
     new: Any,
     start: datetime | date,
 ) -> datetime | date | None:
-    """Return the end that has a monthly rule reach the month the stored one did."""
+    """Return the end that has a monthly rule reach the month the stored one did.
+
+    None for one with several dates in a month.
+    """
     dates = list(islice(rule_from(stored, held), _MAX_OCCURRENCES))
-    if not 0 < len(dates) < _MAX_OCCURRENCES:
+    if not 0 < len({*map(_month, dates)}) == len(dates) < _MAX_OCCURRENCES:
         return None
     last, first, old = dates[-1], as_datetime(start), _wall_at(held, old)
     months = (last.year + first.year - old.year) * 12 + last.month + first.month
@@ -781,13 +894,14 @@ def _end_along(
     old_start: datetime | date,
     new_start: datetime | date,
     move: Callable[[Any], Any],
+    stays: bool,
 ) -> datetime | date:
     """Return the end of a rule that keeps its parts while its start moves.
 
     From the last date itself once the series becomes whole-day, as the UNTIL
     may be a second before the first date cut off.
     """
-    if _part(rule, "FREQ") == "MONTHLY":
+    if _part(rule, "FREQ") in _BY_MONTH and not stays:
         end = _end_in_month(rule, old_start, old_start, rule, new_start)
         if end is not None:
             return end.date() if _all_day(new_start) else end
@@ -1004,7 +1118,7 @@ def delete_event(
     tag = held_etag(dav_event, expected_etag)
 
     if recurrence_id is None:
-        delete_resource(dav_event, tag)
+        _delete_whole(dav_event, addresses, tag)
         return
 
     ical = dav_event.icalendar_instance
@@ -1012,7 +1126,9 @@ def delete_event(
     _drop_doubles(ical)
     master = _master(ical)
     occurrence = _align(master, parse_recurrence_id(recurrence_id))
-    repeat = on_sogo(dav_event) and bool(_overrides(ical))
+    if sogo := on_sogo(dav_event):
+        _check_rights(dav_event)
+    repeat = sogo and bool(_overrides(ical))
 
     if this_and_future:
         if "RECURRENCE-ID" in master and len(ical.walk("VEVENT")) > 1:
@@ -1026,7 +1142,7 @@ def delete_event(
         ):
             if _may_mean_later(ical, master, occurrence):
                 _check_kept(ical, master)
-            delete_resource(dav_event, tag)
+            _delete_whole(dav_event, addresses, tag)
             return
     _check_kept(ical, master)
     before = deepcopy(master)
@@ -1043,13 +1159,17 @@ def delete_event(
             v for v in _overrides(ical) if v is not target and not _is_canceled(v)
         ]
         if not remaining:
-            delete_resource(dav_event, tag)
+            _delete_whole(dav_event, addresses, tag)
             return
-        if repeat and organized_elsewhere(target, addresses):
+        invited = organized_elsewhere(target, addresses)
+        if repeat and invited:
             _decline(dav_event, ical, target, addresses, tag)
             return
+        if invited:
+            ical, tag = _declined_first(dav_event, [target], addresses, tag)
+            target = _override(ical, occurrence)
         ical.subcomponents.remove(target)
-        _save(dav_event, ical, None, addresses, tag)
+        _save(dav_event, ical, None, addresses, tag, quiet=invited)
         return
     else:
         if "RRULE" not in master:
@@ -1071,6 +1191,42 @@ def delete_event(
             return
 
     _save(dav_event, ical, master, addresses, tag, repeat=repeat, before=before)
+
+
+def _delete_whole(
+    dav_event: caldav.Event, addresses: list[str] | None, tag: str | None
+) -> None:
+    """Delete an event, declining it first where the account has single dates only."""
+    vevents = dav_event.icalendar_instance.walk("VEVENT")
+    declines = (
+        not on_sogo(dav_event)
+        and all("RECURRENCE-ID" in item for item in vevents)
+        and any(
+            _invited(item, addresses or []) and organized_elsewhere(item, addresses)
+            for item in vevents
+        )
+    )
+    if declines:
+        _, tag = _declined_first(dav_event, vevents, addresses, tag)
+    delete_resource(dav_event, tag, quiet=declines)
+
+
+def _declined_first(
+    dav_event: caldav.Event,
+    components: list[Any],
+    addresses: list[str] | None,
+    tag: str | None,
+) -> tuple[Any, str | None]:
+    """Decline dates about to be deleted, and return the event as stored then.
+
+    Without the series, sabre answers a DELETE with a 500 and a date left out
+    with nothing.
+    """
+    _answer(components, "DECLINED", addresses or [])
+    dav_event.icalendar_instance = as_written(dav_event.icalendar_instance)
+    put_resource(dav_event, tag)
+    dav_event.load()
+    return dav_event.icalendar_instance, held_etag(dav_event, None)
 
 
 def _decline(
@@ -1110,8 +1266,11 @@ def respond_to_invitation(
         if _ranged(instance):
             raise Refused("event_ranged_change_not_kept")
         occurrence = _align(master, parse_recurrence_id(recurrence_id))
-        if _override(instance, occurrence) is None and not _invited(master, addresses):
-            raise Refused("not_an_attendee")
+        if _override(instance, occurrence) is None:
+            if not _invited(master, addresses):
+                raise Refused("not_an_attendee")
+            if on_sogo(event):
+                _check_rights(event)
         components = [_exception(instance, master, occurrence, recurrence_id)]
     components = [item for item in components if _invited(item, addresses)]
     if not components:
@@ -1152,23 +1311,20 @@ def _put_last(ical: Any, component: Any) -> None:
 
 
 def _put_series_last(ical: Any) -> None:
-    """Put a series with a canceled date last, with a status of its own.
+    """Order the components for sabre, the series last if it has a canceled date.
 
     sabre takes the last STATUS of an object for that of the whole series.
     """
-    master = _master(ical)
-    if (
-        "RECURRENCE-ID" in master
-        or not any(_is_canceled(item) for item in _overrides(ical))
-        or not any("ATTENDEE" in item for item in ical.walk("VEVENT"))
-    ):
+    if not any("ATTENDEE" in item for item in ical.walk("VEVENT")):
         return
-    if "STATUS" not in master:
-        master.add("STATUS", "CONFIRMED")
-    others = [part for part in ical.subcomponents if part is not master]
+    master = _master(ical)
     # It also reads every RECURRENCE-ID in the zone of the first.
-    others.sort(key=_named_in_utc)
-    ical.subcomponents = [*others, master]
+    parts = sorted(ical.subcomponents, key=_named_in_utc)
+    if "RECURRENCE-ID" not in master and any(map(_is_canceled, _overrides(ical))):
+        if "STATUS" not in master:
+            master.add("STATUS", "CONFIRMED")
+        parts = [*(part for part in parts if part is not master), master]
+    ical.subcomponents = parts
 
 
 def _named_in_utc(component: Any) -> bool:
@@ -1365,6 +1521,7 @@ def _new_override(ical: Any, master: Any, occurrence: datetime | date) -> Any:
     for key in (*_RECURRING, "RECURRENCE-ID"):
         if key in override:
             del override[key]
+    # sabre puts the bare value in the EXDATE of a guest left out, without a TZID.
     override.add("RECURRENCE-ID", vDDDTypes(_align(master, occurrence)))
     _anchor_at(override, master, occurrence)
     ical.add_component(override)
@@ -1512,6 +1669,7 @@ def _tail_document(
     split = _override(source, occurrence)
     if split is not None and removed:
         data = {**_shown_span(split), **data}
+        _take_on(vevent, split)
         split = None
     baseline, own = occurrence, {}
     if split is not None:
@@ -1531,7 +1689,7 @@ def _tail_document(
     wanted = _wanted_rule(master, data, kept) if rewritten and not removed else None
     if wanted is not None and not _same_parts(kept, wanted):
         move_onto_rule(vevent, wanted, vevent["DTSTART"].dt)
-    move, stays = _exception_mover(vevent, kept, slot, wanted or kept)
+    move, moved, stays = _exception_mover(vevent, kept, slot, wanted or kept)
     replaced = removed or (
         rewritten and not _same_rule(kept, slot, wanted, vevent["DTSTART"].dt, move)
     )
@@ -1559,16 +1717,15 @@ def _tail_document(
     )
     if replaced and not removed:
         check_rule(vevent["RRULE"], start)
+    _shift_dates(vevent, moved)
+    _shift_exceptions(carried, vevent, slot, moved, stays)
     if move:
-        _shift_dates(vevent, move)
         # A rule given in the editor's spelling carries its own end.
         recur = vevent.get("RRULE")
         if wanted is None and recur is not None and recur.get("UNTIL"):
-            recur["UNTIL"] = [_end_along(recur, slot, start, move)]
+            recur["UNTIL"] = [_end_along(recur, slot, start, move, stays)]
             if _frame(start) != _frame(slot):
                 replace(vevent, "rrule", framed_rule(recur, start))
-        for override in carried:
-            _shift_override(override, move, vevent, slot)
     if not _self_anchored(vevent):
         raise Refused("rrule_mismatch")
     if stays or (replaced and not removed):
@@ -1607,6 +1764,16 @@ def _shown_span(component: Any) -> dict[str, Any]:
         for key in ("DTSTART", "DTEND")
         if key in component
     }
+
+
+def _take_on(component: Any, exception: Any) -> None:
+    """Give a component what an exception holds beyond its date."""
+    kept = _OWN - {"ORGANIZER", "ATTENDEE"}
+    for key in [key for key in component if key not in kept]:
+        del component[key]
+    for key in [key for key in exception if key not in kept]:
+        component[key] = deepcopy(exception[key])
+    component.subcomponents = deepcopy(exception.subcomponents)
 
 
 def _rebased(
@@ -1668,6 +1835,35 @@ def _shift_override(
         if "DTEND" in master:
             length = master["DTEND"].dt - master["DTSTART"].dt
             override.add("DTEND", override["DTSTART"].dt + length)
+
+
+def _shift_exceptions(
+    overrides: list[Any],
+    master: Any,
+    old_start: datetime | date,
+    move: Callable[[Any], Any] | None,
+    stays: bool,
+) -> list[Any]:
+    """Move the exceptions with their series, and return those moved.
+
+    Where they keep their days, the one at the start goes along to the new
+    start, unless that has one of its own.
+    """
+    start, along = to_utc(master["DTSTART"].dt), None
+    slots = [item["RECURRENCE-ID"].dt for item in overrides]
+    taken = {
+        to_utc(move(slot) if move else slot)
+        for item, slot in zip(overrides, slots, strict=True)
+        if not _is_canceled(item)
+    }
+    if stays and start not in taken:
+        along = _mover(master, old_start)
+    moved = []
+    for override, slot in zip(overrides, slots, strict=True):
+        if how := along if along and to_utc(slot) == to_utc(old_start) else move:
+            _shift_override(override, how, master, old_start)
+            moved.append(override)
+    return moved
 
 
 _SPLIT_OFF = re.compile(r"(-\d{8}T\d{6}Z?(-[0-9a-f]{8})?)+$")
@@ -1781,27 +1977,45 @@ def _mover(master: Any, old_start: datetime | date) -> Callable[[Any], Any] | No
 
 def _exception_mover(
     master: Any, old: Any, old_start: datetime | date, new: Any
-) -> tuple[Callable[[Any], Any] | None, bool]:
-    """Return how the exceptions follow the start, and whether they keep their days.
+) -> tuple[Callable[[Any], Any] | None, Callable[[Any], Any] | None, bool]:
+    """Return how the end and the exceptions follow the start.
 
-    A rule for several days, such as Monday to Friday, gives the same days from
-    another start on, so only the time of its exceptions moves.
+    Last, whether the exceptions keep their days. A rule for several days, such
+    as Monday to Friday, gives the same days from another start on, and so does
+    a weekly one moved by whole weeks, so only the time of its exceptions moves.
+    A daily one moved by an hour past midnight takes them along.
     """
     move, start = _mover(master, old_start), master["DTSTART"].dt
-    days = _wall_at(start, start).date() - _wall_at(old_start, old_start).date()
+    days = _day_shown(start) - _day_shown(old_start)
+    monthly = _month_mover(old, old_start, new, start, move)
     if (
         move is None
         or not days
-        or not _same_parts(old, new)
+        or old is None
+        or new is None
+        or _spelled_out(old, old_start) != _spelled_out(new, start)
         or not _first_is(new, start)
-        or _days_follow(old, old_start, new, start, move)
     ):
-        return _month_mover(old, old_start, new, start, move), False
+        return monthly, monthly, False
     zone = old_start.tzinfo if isinstance(old_start, datetime) else None
     stay = _mover(master, shifted(old_start, days, zone))
-    if _days_stay(old, old_start, new, start, stay):
-        return stay, True
-    return _month_mover(old, old_start, new, start, move), False
+    follows = _days_follow(old, old_start, new, start, move)
+    off = _wall_at(start, start) - _wall_at(old_start, old_start)
+    if not (follows and abs(off) < timedelta(hours=12)) and _days_stay(
+        old, old_start, new, start, stay
+    ):
+        return move if follows else stay, stay, True
+    return monthly, monthly, False
+
+
+def _spelled_out(rule: Any, start: datetime | date) -> dict[str, frozenset[str]]:
+    """Return a rule's parts with the day it leaves to its start."""
+    parts, day = rule_parts(rule), _wall_at(start, start)
+    if _part(rule, "FREQ") == "WEEKLY":
+        parts.setdefault("BYDAY", frozenset({_WEEKDAYS[day.weekday()]}))
+    elif _part(rule, "FREQ") == "MONTHLY" and "BYDAY" not in parts:
+        parts.setdefault("BYMONTHDAY", frozenset({str(day.day)}))
+    return parts
 
 
 def _month_mover(
@@ -1816,7 +2030,8 @@ def _month_mover(
         move is None
         or old is None
         or new is None
-        or not _part(old, "FREQ") == _part(new, "FREQ") == "MONTHLY"
+        or _part(old, "FREQ") != _part(new, "FREQ")
+        or _part(new, "FREQ") not in _BY_MONTH
         or not _first_is(new, start)
     ):
         return move
@@ -1890,6 +2105,7 @@ def _head_untouched(
         ical = object_by_uid(calendar, uid).icalendar_instance
     except NETWORK_ERRORS:
         return False
+    _name_days(ical)
     held = {_slot_key(item) for item in _overrides(ical)}
     return held.issuperset(map(_slot_key, dropped)) and _has_occurrences_from(
         _master(ical), occurrence
@@ -1920,8 +2136,8 @@ def _cap_series(master: Any, occurrence: datetime | date) -> None:
     _keep_dates(master, occurrence, before=True)
 
 
-def _shift_dates(component: Any, move: Callable[[Any], Any]) -> None:
-    if "EXDATE" not in component:
+def _shift_dates(component: Any, move: Callable[[Any], Any] | None) -> None:
+    if move is None or "EXDATE" not in component:
         return
     entries = component["EXDATE"]
     if not isinstance(entries, list):
@@ -2179,7 +2395,10 @@ def _save(
     # SOGo passes on a series with a new time stamp whatever else changed.
     if touched is not None and not (quiet and sogo):
         for item in {id(part): part for part in (*revised, touched)}.values():
-            stamp(item, addresses, quiet)
+            # SOGo drops the answer to an older SEQUENCE, and tells the guests of
+            # only one exception about a new one, of none about a description.
+            unseen = item is not touched or (repeat and "RECURRENCE-ID" in item)
+            stamp(item, addresses, quiet or (sogo and unseen))
             if not (sogo or quiet):
                 _keep_a_guest(_master(ical), item)
     if touched is not None and sogo and not quiet:

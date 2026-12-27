@@ -18,6 +18,7 @@ from custom_components.ha_caldav.const import (
     CONF_CALENDARS,
     CONF_CLIENT_CERT,
     CONF_CLIENT_KEY,
+    CONF_PRINCIPAL,
     DOMAIN,
 )
 from custom_components.ha_caldav.coordinator import (
@@ -71,7 +72,10 @@ async def test_diagnostics_redacts_secrets_and_lists_calendars(
     hass: HomeAssistant,
 ) -> None:
     entry = MockConfigEntry(
-        domain=DOMAIN, data=ENTRY_DATA, options={"days": 7}, unique_id="x"
+        domain=DOMAIN,
+        data={**ENTRY_DATA, CONF_PRINCIPAL: "https://cloud.example.com/dav/iven/"},
+        options={"days": 7},
+        unique_id="x",
     )
     entry.add_to_hass(hass)
     entry.runtime_data = _runtime(

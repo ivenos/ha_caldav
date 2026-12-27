@@ -72,6 +72,7 @@
     "error": {
       "invalid_auth": "Ungültige Authentifizierung",
       "cannot_connect": "Verbindung fehlgeschlagen",
+      "no_caldav": "Der Server hat geantwortet, unter dieser Adresse gibt es aber kein CalDAV. Gib die vollständige CalDAV-Adresse des Servers ein",
       "unknown": "Unerwarteter Fehler",
       "invalid_url": "Die URL ist keine http- oder https-Adresse",
       "certificate_not_found": "Ein Pfad unter Zertifikate führt zu keiner Datei",
@@ -149,6 +150,10 @@
     "builtin_caldav_conflict": {
       "title": "Die eingebaute CalDAV-Integration nutzt dasselbe Konto",
       "description": "Das Konto {account} ist auch in der eingebauten CalDAV-Integration eingerichtet, sodass jeder Kalender und jede To-do-Liste doppelt erscheint. Entferne eine der beiden."
+    },
+    "hidden_reminders": {
+      "title": "SOGo blendet die Erinnerungen eines Kalenders aus",
+      "description": "SOGo lässt bei diesen Kalendern des Kontos {account} die Erinnerungen weg: {calendars}. In Home Assistant werden sie nicht ausgelöst, und wer hier einen Eintrag ändert oder verschiebt, entfernt sie auch für den Besitzer des Kalenders. Öffne in SOGo die Einstellungen jedes dieser Kalender und schalte „Zeige Erinnerungen“ ein."
     }
   },
   "entity": {
@@ -325,6 +330,9 @@
     },
     "server_error": {
       "message": "Der Aufruf an den CalDAV-Server ist fehlgeschlagen ({action}). Einzelheiten stehen im Log."
+    },
+    "no_answer": {
+      "message": "Der CalDAV-Server hat nicht geantwortet ({action}). Prüfe, ob er läuft und ob Home Assistant ihn erreicht."
     },
     "forbidden": {
       "message": "Der CalDAV-Server erlaubt das nicht ({action})."

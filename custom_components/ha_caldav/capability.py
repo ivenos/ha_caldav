@@ -455,15 +455,17 @@ def _components(element: Any) -> frozenset[str]:
 def may_change(item: Any) -> bool:
     """Return whether the account may change an object on the server.
 
-    SOGo can share a calendar for adding events without letting anyone change one.
+    SOGo can share a calendar for adding events without letting anyone change one,
+    and takes a write of an account that may only respond without saving it.
     """
     response = item.get_properties(
         [CurrentUserPrivilegeSet()], depth=0, parse_response_xml=False
     )
-    return all(
-        is_writable(props.get(CurrentUserPrivilegeSet.tag))
+    granted = [
+        _privileges(props.get(CurrentUserPrivilegeSet.tag))
         for props in objects_and_props(response, item.url).values()
-    )
+    ]
+    return all(not names or names & {"write", "all"} for names in granted)
 
 
 def is_writable(element: Any) -> bool:

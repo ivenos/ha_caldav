@@ -37,7 +37,7 @@ class RemindingEntity(CoordinatorEntity[HaCaldavCoordinator]):
         super().__init__(managed.coordinator)
         self.managed = managed
         self.calendar = managed.calendar
-        self._reminded: dict[tuple[object, ...], tuple[object, ...]] = {}
+        self._reminded: dict[tuple[object, ...], tuple[Any, ...]] = {}
 
     async def async_added_to_hass(self) -> None:
         """Start telling of the alarms that come due from now on."""
@@ -76,19 +76,22 @@ class RemindingEntity(CoordinatorEntity[HaCaldavCoordinator]):
             for reminder in self.coordinator.reminders[half]
         ]
         known = {(half, *reminder.key) for half, reminder in reminders}
-        # A series split, here or in another app, goes on under a new uid.
+        # A series of events split, here or in another app, goes on under a new uid.
         gone = {mark for key, mark in self._reminded.items() if key not in known}
         for half, reminder in reminders:
             key = (half, *reminder.key)
             if reminder.at > now:
                 upcoming = min(upcoming or reminder.at, reminder.at)
             elif reminder.at > earliest and key not in self._reminded:
-                mark = (half, reminder.at, reminder.data.get("start"))
+                named = reminder.data["start" if half == "events" else "uid"]
+                mark = (half, reminder.at, named)
                 self._reminded[key] = mark
                 if mark not in gone:
                     self._async_fire(half, reminder.data)
         self._reminded = {
-            key: mark for key, mark in self._reminded.items() if key in known
+            key: mark
+            for key, mark in self._reminded.items()
+            if key in known or mark[1] > earliest
         }
         if upcoming is not None:
             self._next_reminder = async_track_point_in_utc_time(

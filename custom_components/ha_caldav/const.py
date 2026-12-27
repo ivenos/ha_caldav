@@ -140,3 +140,4 @@ SORT_ORDER_EPOCH = 978307200
 EVENT_REMINDER = "ha_caldav_reminder"
 
 ISSUE_BUILTIN_CALDAV = "builtin_caldav_conflict"
+ISSUE_HIDDEN_REMINDERS = "hidden_reminders"

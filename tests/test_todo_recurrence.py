@@ -951,6 +951,114 @@ def _due_while_ticked(todos: TodoList) -> list[Any]:
     return shown
 
 
+@pytest.mark.usefixtures("berlin")
+@pytest.mark.parametrize(
+    ("due", "rule", "moved", "shown"),
+    [
+        (
+            "20270620",
+            "RRULE:FREQ=MONTHLY;UNTIL=20270720",
+            date(2027, 7, 5),
+            ["2027-07-05", "2027-08-05"],
+        ),
+        (
+            "20270620",
+            "RRULE:FREQ=MONTHLY;UNTIL=20270819",
+            date(2027, 7, 5),
+            ["2027-07-05", "2027-08-05"],
+        ),
+        (
+            "20270420",
+            "RRULE:FREQ=MONTHLY;COUNT=4\nEXDATE;VALUE=DATE:20270520",
+            date(2027, 5, 5),
+            ["2027-05-05", "2027-07-05", "2027-08-05"],
+        ),
+        (
+            "20270210",
+            "RRULE:FREQ=YEARLY;UNTIL=20280210",
+            date(2027, 3, 12),
+            ["2027-03-12", "2028-03-12"],
+        ),
+        (
+            "20270131",
+            "RRULE:FREQ=MONTHLY;UNTIL=20270331",
+            date(2027, 2, 1),
+            ["2027-02-01", "2027-03-01", "2027-04-01"],
+        ),
+        (
+            "20270131",
+            "RRULE:FREQ=MONTHLY;UNTIL=20270310",
+            date(2027, 2, 1),
+            ["2027-02-01", "2027-03-01"],
+        ),
+        (
+            "20270120",
+            "RRULE:FREQ=MONTHLY;UNTIL=20270219",
+            date(2027, 2, 5),
+            ["2027-02-05"],
+        ),
+        (
+            "20270120",
+            "RRULE:FREQ=MONTHLY;UNTIL=20270221",
+            date(2027, 2, 5),
+            ["2027-02-05", "2027-03-05"],
+        ),
+        (
+            "20270207",
+            "RRULE:FREQ=MONTHLY;UNTIL=20270407",
+            date(2027, 3, 31),
+            ["2027-03-31", "2027-05-31"],
+        ),
+        (
+            "20270604",
+            "RRULE:FREQ=MONTHLY;UNTIL=20271004\nEXDATE;VALUE=DATE:20270704",
+            date(2027, 7, 31),
+            ["2027-07-31", "2027-10-31"],
+        ),
+    ],
+    ids=[
+        "end",
+        "end between dates",
+        "deleted",
+        "yearly",
+        "31st",
+        "end in a month without a 31st",
+        "end the day before a date",
+        "end the day after a date",
+        "end after a month without a 31st",
+        "deleted before a month without a 31st",
+    ],
+)
+def test_a_monthly_or_yearly_series_moved_to_another_month_keeps_its_dates(
+    due: str, rule: str, moved: date, shown: list[str]
+) -> None:
+    todos = TodoList(_task("t", f"DUE;VALUE=DATE:{due}", *rule.split("\n")))
+
+    update_todo(todos, "t", {"due": moved})
+
+    dates = [str(day) for day in _due_while_ticked(todos)]
+    assert list(dict.fromkeys(dates)) == shown
+
+
+@pytest.mark.usefixtures("berlin")
+def test_a_deleted_date_with_a_time_follows_a_monthly_series_to_another_month() -> None:
+    zone = ZoneInfo("Europe/Berlin")
+    todos = TodoList(
+        _task(
+            "t",
+            "DUE;TZID=Europe/Berlin:20270620T090000",
+            "RRULE:FREQ=MONTHLY",
+            "EXDATE;TZID=Europe/Berlin:20270720T090000",
+        )
+    )
+
+    update_todo(todos, "t", {"due": datetime(2027, 7, 5, 10, tzinfo=zone)})
+
+    assert todos.held()["t"]["EXDATE"].dts[0].dt == datetime(
+        2027, 8, 5, 10, tzinfo=zone
+    )
+
+
 def test_a_new_time_keeps_the_last_occurrence_of_a_series_with_an_end() -> None:
     berlin = ZoneInfo("Europe/Berlin")
     todos = TodoList(

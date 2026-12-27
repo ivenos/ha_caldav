@@ -72,6 +72,7 @@
     "error": {
       "invalid_auth": "Autenticación no válida",
       "cannot_connect": "No se pudo conectar",
+      "no_caldav": "El servidor ha respondido, pero no hay CalDAV en esta dirección. Introduce la dirección CalDAV completa del servidor",
       "unknown": "Error inesperado",
       "invalid_url": "La URL no es una dirección http o https",
       "certificate_not_found": "Una ruta en Certificados no lleva a ningún archivo",
@@ -149,6 +150,10 @@
     "builtin_caldav_conflict": {
       "title": "La integración CalDAV incorporada usa la misma cuenta",
       "description": "La cuenta {account} también está configurada en la integración CalDAV incorporada, así que cada calendario y cada lista de tareas aparece dos veces. Elimina una de las dos."
+    },
+    "hidden_reminders": {
+      "title": "SOGo oculta los recordatorios de un calendario",
+      "description": "SOGo omite los recordatorios de estos calendarios de la cuenta {account}: {calendars}. No se activan en Home Assistant, y al cambiar o mover una entrada desde aquí se eliminan también para el propietario del calendario. En SOGo, abre las propiedades de cada uno y activa «Muestra alarmas»."
     }
   },
   "entity": {
@@ -325,6 +330,9 @@
     },
     "server_error": {
       "message": "La llamada al servidor CalDAV ha fallado ({action}). El registro tiene los detalles."
+    },
+    "no_answer": {
+      "message": "El servidor CalDAV no ha respondido ({action}). Comprueba que está en marcha y que Home Assistant puede acceder a él."
     },
     "forbidden": {
       "message": "El servidor CalDAV no permite esto ({action})."

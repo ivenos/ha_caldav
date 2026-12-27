@@ -1,6 +1,6 @@
 """Tests against a real CalDAV server, skipped unless CALDAV_URL points at one."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 import os
 from typing import NoReturn
 from urllib.parse import urlparse
@@ -2640,3 +2640,100 @@ def test_a_daily_series_of_many_years_leaves_the_others_readable(calendar) -> No
     found = search_events(calendar, RANGE_START, RANGE_END)
 
     assert any("SUMMARY:Dentist" in event.data for event in found)
+
+
+@pytest.mark.parametrize("of_one_date", [False, True])
+@pytest.mark.parametrize("field", ["summary", "description"])
+def test_a_guest_of_single_dates_is_heard_after_the_organizer_changed_something(
+    calendar, field: str, of_one_date: bool
+) -> None:
+    from custom_components.ha_caldav.recurrence import respond_to_invitation
+
+    own, mail, other, theirs, them = _invitee(calendar)
+    start = datetime(2027, 1, 5, 18, 0, tzinfo=UTC)
+    create_event(
+        calendar,
+        {
+            "summary": "Live club",
+            "dtstart": start,
+            "dtend": start + timedelta(hours=1),
+            "rrule": "FREQ=WEEKLY;COUNT=6",
+        },
+        mail,
+    )
+    uid = uid_of(calendar)
+    dates = [str(start + timedelta(weeks=weeks)) for weeks in (1, 3)]
+    who = {"own_address": mail, "addresses": own}
+    try:
+        for date_ in dates:
+            update_event(calendar, uid, {"attendees": [them]}, date_, **who)
+        changed = dates[0] if of_one_date else None
+        update_event(calendar, uid, {field: "Live choir"}, changed, **who)
+        found = _copy_of(other, uid)
+        if found is None:
+            missing("delivery", "the server delivers no invitation to the attendee")
+        for date_ in dates:
+            respond_to_invitation(found[0], uid, "DECLINED", theirs, date_)
+        answered = _unfolded(str(calendar.event_by_uid(uid).data))
+    finally:
+        if (left := _copy_of(other, uid)) is not None:
+            delete_event(left[0], uid, addresses=theirs)
+
+    parts = [part for part in answered.split("BEGIN:VEVENT") if "RECURRENCE-ID" in part]
+    assert ["PARTSTAT=DECLINED" in _answer_of(part, them) for part in parts] == [
+        True,
+        True,
+    ]
+    proves("scheduling", "email", "delivery")
+
+
+def test_a_calendar_whose_reminders_sogo_hides_is_told_apart(calendar) -> None:
+    from custom_components.ha_caldav.capability import account_calendars
+    from custom_components.ha_caldav.color import fetch_collections
+    from custom_components.ha_caldav.connection import calendar_key
+
+    if "/SOGo/" not in (URL or ""):
+        pytest.skip("only SOGo hides reminders")
+    create_event(
+        calendar,
+        {
+            "summary": "Live reminded",
+            "dtstart": datetime(2026, 7, 6, 9, 0, tzinfo=UTC),
+            "dtend": datetime(2026, 7, 6, 10, 0, tzinfo=UTC),
+            "alarms": [{"minutes_before": 10}],
+        },
+    )
+    other, url, space = _other_client(), str(calendar.url), "urn:inverse:params:xml:ns:"
+
+    def send(client, method: str, body: str) -> None:
+        client.request(url, method, body, {"Content-Type": "application/xml"})
+
+    def seen() -> tuple[bool, bool]:
+        calendars, delegations = account_calendars(other)
+        key = calendar_key(url)
+        [shared] = [item for item in calendars if calendar_key(item.url) == key]
+        [event] = shared.events()
+        held = fetch_collections(other, delegations, sogo=True)[key]
+        return held.silenced, "BEGIN:VALARM" in str(event.data)
+
+    acl = f'<acl-query xmlns="{space}inverse-dav">'
+    roles = f'{acl}<set-roles user="{OTHER}"><PublicModifier/></set-roles></acl-query>'
+    send(calendar.client, "POST", roles)
+    send(other, "POST", f'<subscribe xmlns="{space}inverse-dav"/>')
+    try:
+        subscribed = seen()
+        send(
+            other,
+            "PROPPATCH",
+            '<d:propertyupdate xmlns:d="DAV:"><d:set><d:prop>'
+            f'<calendar-show-alarms xmlns="{space}inverse-dav">true'
+            "</calendar-show-alarms></d:prop></d:set></d:propertyupdate>",
+        )
+        shown = seen()
+    finally:
+        send(other, "POST", f'<unsubscribe xmlns="{space}inverse-dav"/>')
+        remove = f'{acl}<remove-user user="{OTHER}"/></acl-query>'
+        send(calendar.client, "POST", remove)
+
+    assert subscribed == (True, False)
+    assert shown == (False, True)

@@ -1,12 +1,16 @@
-from datetime import timedelta
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from time import sleep
 from typing import Any
-from unittest.mock import DEFAULT, Mock, patch
+from unittest.mock import DEFAULT, AsyncMock, Mock, patch
 import xml.etree.ElementTree as ET
 
 from caldav.davclient import requests
 from caldav.elements import cdav, dav
 from caldav.lib.error import AuthorizationError, NotFoundError
 from conftest import propfind_answer
+from homeassistant.components.blueprint import DomainBlueprints
+from homeassistant.components.calendar import CalendarEvent
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
     CONF_PASSWORD,
@@ -25,11 +29,17 @@ from homeassistant.helpers import (
     issue_registry as ir,
 )
 from homeassistant.helpers.entity_component import EntityComponent
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant.common import (
+    MockConfigEntry,
+    async_capture_events,
+    async_fire_time_changed,
+)
 
 from custom_components.ha_caldav import async_migrate_entry
+from custom_components.ha_caldav.calendar import HaCaldavCalendarEntity
 from custom_components.ha_caldav.capability import (
     CurrentUserPrivilegeSet,
     Delegation,
@@ -45,9 +55,11 @@ from custom_components.ha_caldav.const import (
     CONF_READ_ONLY,
     DOMAIN,
     ISSUE_BUILTIN_CALDAV,
+    ISSUE_HIDDEN_REMINDERS,
 )
 from custom_components.ha_caldav.coordinator import todo_unique_id
 
+K = "/remote.php/dav/"
 ENTRY_DATA = {
     CONF_URL: "https://cloud.example.com/remote.php/dav",
     CONF_USERNAME: "iven",
@@ -1174,6 +1186,63 @@ async def test_a_calendar_renamed_on_the_server_is_renamed_at_the_next_poll(
     assert principal.calendars.call_count == 2
 
 
+def _show_alarms(principal: Mock, value: str) -> None:
+    _home_set(principal)
+    answer = principal.calendar_home_set.get_properties.return_value
+    for holder in answer.tree.iter(dav.Prop.tag):
+        tag = "{urn:inverse:params:xml:ns:inverse-dav}calendar-show-alarms"
+        ET.SubElement(holder, tag).text = value
+
+
+async def test_reminders_hidden_by_sogo_are_flagged_until_it_shows_them(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    _show_alarms(principal, "true")
+    entry = await _setup_on_account(hass)
+    issues = ir.async_get(hass)
+    issue_id = f"{ISSUE_HIDDEN_REMINDERS}_{entry.entry_id}"
+    assert issues.async_get_issue(DOMAIN, issue_id) is None
+
+    _show_alarms(principal, "false")
+    await _next_poll(hass)
+
+    issue = issues.async_get_issue(DOMAIN, issue_id)
+    assert issue.translation_placeholders == {
+        "account": "iven",
+        "calendars": "Personal",
+    }
+    listings = principal.calendars.call_count
+
+    _show_alarms(principal, "true")
+    await _next_poll(hass)
+
+    assert issues.async_get_issue(DOMAIN, issue_id) is None
+    assert principal.calendars.call_count == listings + 1
+
+
+async def test_removing_the_entry_clears_the_issue_about_hidden_reminders(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    _show_alarms(principal, "false")
+    entry = await _setup_on_account(hass)
+    issues = ir.async_get(hass)
+    issue_id = f"{ISSUE_HIDDEN_REMINDERS}_{entry.entry_id}"
+    assert issues.async_get_issue(DOMAIN, issue_id)
+
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert issues.async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_a_login_is_trusted_once_the_account_is_loaded(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry = await _setup_on_account(hass)
+
+    assert entry.runtime_data.client.session.trusted
+
+
 READ, WRITE = "{DAV:}read", "{DAV:}write"
 
 
@@ -1227,56 +1296,190 @@ async def test_a_poll_leaves_the_rights_an_entity_has(
     assert {*seen, state.attributes["supported_features"]} == {features}
 
 
-@pytest.mark.parametrize(
-    "changed",
-    [{CONF_CALENDARS: ["/remote.php/dav/Personal"]}, {CONF_READ_ONLY: True}],
-    ids=["one calendar unticked", "read only"],
-)
-async def test_changed_options_reach_the_registry_while_the_entities_are_there(
-    hass: HomeAssistant, principal: Mock, changed: dict
-) -> None:
-    principal.calendars.return_value = [_calendar("Personal"), _calendar("Work")]
+def _untick(entry: MockConfigEntry, _principal: Mock) -> dict:
+    return {CONF_CALENDARS: [K + "Personal", K + "Work"]}
+
+
+def _read_only(entry: MockConfigEntry, _principal: Mock) -> dict:
+    return {CONF_READ_ONLY: True}
+
+
+def _one_read_only(entry: MockConfigEntry, _principal: Mock) -> dict:
+    return {CONF_CALENDAR_OPTIONS: {K + "Work": {CONF_READ_ONLY: True}}}
+
+
+def _rights_taken(entry: MockConfigEntry, principal: Mock) -> dict:
+    _home_set(principal, READ)
+    return dict(entry.options)
+
+
+def _deleted(entry: MockConfigEntry, principal: Mock) -> dict:
+    del principal.calendars.return_value[2]
     _home_set(principal, READ, WRITE)
+    return dict(entry.options)
+
+
+@pytest.mark.parametrize("kinds", [["VEVENT"], ["VEVENT", "VTODO"]], ids=len)
+@pytest.mark.parametrize("down", [False, True], ids=["up", "down"])
+@pytest.mark.parametrize("targets", [1, 2])
+@pytest.mark.parametrize(
+    "change", [_untick, _read_only, _one_read_only, _rights_taken, _deleted]
+)
+async def test_an_automation_on_calendars_goes_on_after_their_account_changed(
+    hass: HomeAssistant,
+    principal: Mock,
+    freezer,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[MockConfigEntry, Mock], dict],
+    targets: int,
+    down: bool,
+    kinds: list[str],
+) -> None:
+    principal.calendars.return_value = [
+        _calendar(name) for name in ("Personal", "Work", "Extra")
+    ]
+    _home_set(principal, READ, WRITE)
+    start = dt_util.utcnow().replace(microsecond=0) + timedelta(hours=2)
+    meeting = CalendarEvent(start=start, end=start + timedelta(hours=1), summary="Job")
+
+    async def slow(_self: Any, _hass: Any, low: datetime, high: datetime) -> list:
+        await hass.async_add_executor_job(sleep, 0.05)
+        return [meeting] if low <= start < high else []
+
+    only_events = Mock(return_value=frozenset({"VEVENT"}))
+    monkeypatch.setattr(
+        "custom_components.ha_caldav.capability._components", only_events
+    )
+    monkeypatch.setattr(DomainBlueprints, "async_populate", AsyncMock())
     entry = await _setup_on_account(hass)
-    found = []
+    ids = ["calendar.personal", "calendar.work"][:targets]
+    trigger = {"trigger": "calendar.event_started", "target": {"entity_id": ids}}
+    with patch.object(HaCaldavCalendarEntity, "async_get_events", slow):
+        await async_setup_component(
+            hass,
+            "automation",
+            {
+                "automation": {
+                    "alias": "meetings",
+                    "triggers": [trigger],
+                    "actions": [{"event": "told"}],
+                }
+            },
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        told = async_capture_events(hass, "told")
+        if down:
+            principal.calendars.side_effect = requests.ConnectionError("down")
+        hass.config_entries.async_update_entry(entry, options=change(entry, principal))
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        principal.calendars.side_effect = None
+        for minutes in (16, 32, 48, 64, 119, 120):
+            freezer.move_to(start - timedelta(minutes=120 - minutes))
+            async_fire_time_changed(hass)
+            await hass.async_block_till_done(wait_background_tasks=True)
+        await hass.services.async_call(
+            "automation",
+            "turn_off",
+            {"entity_id": "automation.meetings"},
+            blocking=True,
+        )
 
-    @callback
-    def note(event: Event) -> None:
-        if event.data["entity_id"].startswith("calendar."):
-            found.append(_added(hass, "calendar.personal"))
+    assert len(told) == targets
 
-    hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, note)
-    hass.config_entries.async_update_entry(entry, options=changed)
+
+async def test_an_automation_goes_on_when_one_calendar_is_unticked_and_another_deleted(
+    hass: HomeAssistant, principal: Mock, freezer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    principal.calendars.return_value = [
+        _calendar(name) for name in ("Personal", "Work", "Old", "Extra")
+    ]
+    _home_set(principal, READ, WRITE)
+    start = dt_util.utcnow().replace(microsecond=0) + timedelta(minutes=10)
+    meeting = CalendarEvent(start=start, end=start + timedelta(hours=1), summary="Job")
+
+    async def read(_self: Any, _hass: Any, low: datetime, high: datetime) -> list:
+        return [meeting] if low <= start < high else []
+
+    monkeypatch.setattr(HaCaldavCalendarEntity, "async_get_events", read)
+    monkeypatch.setattr(DomainBlueprints, "async_populate", AsyncMock())
+    entry = await _setup_on_account(hass)
+    trigger = {
+        "trigger": "calendar.event_started",
+        "target": {"entity_id": "calendar.personal"},
+    }
+    actions = [{"event": "told"}]
+    config = {"alias": "meetings", "triggers": [trigger], "actions": actions}
+    await async_setup_component(hass, "automation", {"automation": config})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    told = async_capture_events(hass, "told")
+
+    _deleted(entry, principal)
+    options = _untick(entry, principal)
+    hass.config_entries.async_update_entry(entry, options=options)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    freezer.move_to(start)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    off = {"entity_id": "automation.meetings"}
+    await hass.services.async_call("automation", "turn_off", off, blocking=True)
+
+    assert len(told) == 1
+
+
+async def test_every_reload_changes_the_registry_once(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry = await _setup_on_account(hass)
+    entities = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    updated = async_capture_events(hass, er.EVENT_ENTITY_REGISTRY_UPDATED)
+
+    for _ in range(2 * len(entities)):
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert len(updated) == 2 * len(entities)
+
+
+async def test_a_reload_leaves_disabled_entities_as_they_were(
+    hass: HomeAssistant, principal: Mock
+) -> None:
+    entry = await _setup_on_account(hass)
+    registry = er.async_get(hass)
+    for record in er.async_entries_for_config_entry(registry, entry.entry_id):
+        registry.async_update_entity(
+            record.entity_id, disabled_by=er.RegistryEntryDisabler.USER
+        )
+    updated = async_capture_events(hass, er.EVENT_ENTITY_REGISTRY_UPDATED)
+
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
 
-    assert found
-    assert all(found)
+    assert not updated
 
 
-async def test_changed_rights_reach_the_registry_while_the_entity_is_there(
+async def test_a_calendar_ticked_in_place_of_one_of_its_name_takes_over_the_entity_ids(
     hass: HomeAssistant, principal: Mock
 ) -> None:
-    _home_set(principal, READ, WRITE)
-    await _setup_on_account(hass)
-    found = []
+    old, new = _calendar("Work"), _calendar("work-2")
+    new.name = "Work"
+    principal.calendars.return_value = [old, new]
+    _home_set(principal)
+    entry = await _setup_on_account(hass, {CONF_CALENDARS: [calendar_key(old.url)]})
 
-    @callback
-    def note(event: Event) -> None:
-        entity_id = event.data["entity_id"]
-        if entity_id == "calendar.personal" and "changes" in event.data:
-            found.append(_added(hass, entity_id))
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_CALENDARS: [calendar_key(new.url)]}
+    )
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
 
-    hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, note)
-    _home_set(principal, READ)
-    await _next_poll(hass)
-
-    assert found == [True]
-
-
-def _added(hass: HomeAssistant, entity_id: str) -> bool:
-    component = hass.data["entity_components"]["calendar"]
-    return component.get_entity(entity_id) is not None
+    records = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    assert sorted(record.entity_id for record in records) == [
+        "calendar.work",
+        "event.work_reminders",
+        "todo.work",
+    ]
 
 
 async def test_the_poll_asks_for_no_rights_a_server_refused_to_tell(
@@ -2239,6 +2442,22 @@ async def test_the_older_entity_of_a_calendar_sogo_lists_twice_survives(
         if "/admin" in record.unique_id
     }
     assert found == {f"{domain}.{kept}": f"{key}{suffix}" for domain, suffix in _KINDS}
+
+
+async def test_the_entities_of_sogos_copy_go_with_the_first_setup(
+    hass: HomeAssistant, principal: Mock, freezer
+) -> None:
+    entry, listing, _ = _sogo_copy(hass, freezer, ("original", "copy"))
+    _home_set(principal)
+    with (
+        patch("custom_components.ha_caldav.fetch_capabilities", return_value={}),
+        patch("custom_components.ha_caldav.account_calendars", return_value=listing),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    registry = er.async_get(hass)
+    assert [registry.async_get(f"{domain}.copy") for domain, _ in _KINDS] == [None] * 3
 
 
 async def test_an_entity_turned_off_before_sogos_copy_came_stays_off(

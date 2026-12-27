@@ -6,6 +6,7 @@ Reading happens on vobject components, writing on icalendar ones, as in
 
 from __future__ import annotations
 
+from calendar import monthrange
 from collections.abc import Callable, Collection
 from contextlib import suppress
 from datetime import UTC, date, datetime, time, timedelta
@@ -327,6 +328,11 @@ def _move_dates(
     move = _mover(old, new)
     if move is None:
         return None
+    if _by_month(vtodo["RRULE"]):
+        zone = move.keywords["zone"]
+        move = partial(
+            _moved_in_month, old=_day(old, zone), new=_day(new, zone), **move.keywords
+        )
     values = date_values(vtodo, "EXDATE")
     if values and not any(isinstance(value, tuple) for value in values):
         vtodo.pop("EXDATE")
@@ -399,6 +405,39 @@ def _moved_by(value: Any, delta: timedelta, days: timedelta, zone: Any) -> Any:
     if not isinstance(value, datetime):
         return value + days
     return shifted(value, delta, zone)
+
+
+def _by_month(recur: Any) -> bool:
+    return str(recur["FREQ"][0]).upper() in ("MONTHLY", "YEARLY")
+
+
+def _moved_in_month(
+    value: Any, old: date, new: date, delta: timedelta, days: timedelta, zone: Any
+) -> Any:
+    """Move a date with the one it is on or follows, which keeps its month.
+
+    It stays before the next one.
+    """
+    day = _day(value, zone)
+    month = _month(day) - (day.day < old.day)
+    later = month + _month(new) - _month(old)
+    with suppress(ValueError):
+        date_moved, following = (
+            _on_month(each, new.day) for each in (later, later + 1)
+        )
+        past = min(day - _on_month(month, old.day), following - date_moved - _ONE_DAY)
+        more = date_moved + past - day - days
+        delta, days = delta + more, days + more
+    return _moved_by(value, delta, days, zone)
+
+
+def _month(day: date) -> int:
+    return day.year * 12 + day.month - 1
+
+
+def _on_month(month: int, day: int) -> date:
+    year, number = month // 12, month % 12 + 1
+    return date(year, number, min(day, monthrange(year, number)[1]))
 
 
 def _shift_exception(
@@ -527,6 +566,7 @@ _DAY_PARTS = (
     "BYYEARDAY",
 )
 _SHORTEST_MONTH = 28
+_ONE_DAY = timedelta(days=1)
 
 
 def _check_due_days(
@@ -543,7 +583,7 @@ def _check_due_days(
     if counted != last and (
         any(recur.get(part) for part in _DAY_PARTS)
         or (
-            str(recur["FREQ"][0]).upper() in ("MONTHLY", "YEARLY")
+            _by_month(recur)
             and (
                 (counted.year, counted.month) != (last.year, last.month)
                 or last.day > _SHORTEST_MONTH

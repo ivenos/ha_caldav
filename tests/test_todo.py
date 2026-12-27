@@ -1140,6 +1140,18 @@ async def test_an_occurrence_ticked_off_on_the_phone_since_the_poll_is_ticked_on
     assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
 
 
+async def test_an_item_ticked_off_on_the_phone_can_be_ticked_off_in_the_list(
+    hass: HomeAssistant,
+) -> None:
+    todos = TodoList(_task("milk", *_WEEKLY))
+    await _setup_slow_list(hass, todos)
+    update_todo(todos, "milk", {"status": "COMPLETED"}, as_shown=False)
+
+    await _update_at_once(hass, {"item": "milk", "status": "completed"})
+
+    assert todos.held()["milk"]["DUE"].dt == date(2026, 11, 17)
+
+
 @pytest.mark.parametrize("item", ["shop", "milk"])
 async def test_a_series_without_due_ticked_off_on_the_phone_is_ticked_once(
     hass: HomeAssistant, item: str

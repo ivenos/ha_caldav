@@ -732,6 +732,26 @@ def test_a_server_error_names_only_the_action() -> None:
     assert "cloud.example.com" not in str(reported.translation_placeholders)
 
 
+@pytest.mark.parametrize(
+    ("failure", "key"),
+    [
+        (requests.exceptions.ConnectionError, "no_answer"),
+        (requests.exceptions.ReadTimeout, "no_answer"),
+        (requests.exceptions.SSLError, "server_error"),
+        (requests.exceptions.RequestException, "server_error"),
+    ],
+)
+def test_a_server_out_of_reach_is_told_apart_from_an_error(
+    failure: type[Exception], key: str
+) -> None:
+    from custom_components.ha_caldav.errors import as_reported
+
+    reported = as_reported(failure("https://dav.test/cal/"), "update")
+
+    assert reported.translation_key == key
+    assert reported.translation_placeholders == {"action": "update"}
+
+
 def test_a_rejected_login_is_not_reported_as_a_missing_right() -> None:
     from custom_components.ha_caldav.errors import as_reported
 
@@ -1352,6 +1372,16 @@ def test_the_export_leaves_out_an_object_it_cannot_parse() -> None:
 
     assert document.count("BEGIN:VEVENT") == 1
     assert "good" in document
+
+
+def test_the_export_holds_the_completed_todos() -> None:
+    done = _export_item("done")
+    calendar = Mock()
+    calendar.search.side_effect = lambda **kwargs: (
+        [done] if kwargs.get("todo") and kwargs.get("include_completed") else []
+    )
+
+    assert "done" in export_ics(calendar, None)
 
 
 def test_a_folded_uid_is_read_whole() -> None:

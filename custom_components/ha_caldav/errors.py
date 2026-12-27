@@ -18,6 +18,7 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 NETWORK_ERRORS = (requests.RequestException, DAVError)
+_NO_ANSWER = (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
 
 # What OpenSSL reports when a handshake is answered in plain text.
 _PLAIN_TEXT = frozenset({"WRONG_VERSION_NUMBER", "RECORD_LAYER_FAILURE"})
@@ -99,8 +100,11 @@ def as_reported(err: Exception, action: str) -> HomeAssistantError:
             translation_placeholders={"reason": str(err)},
         )
     _LOGGER.error("CalDAV %s failed: %s", action, err)
+    unanswered = isinstance(err, _NO_ANSWER) and not isinstance(
+        err, requests.exceptions.SSLError
+    )
     return HomeAssistantError(
         translation_domain=DOMAIN,
-        translation_key="server_error",
+        translation_key="no_answer" if unanswered else "server_error",
         translation_placeholders={"action": action},
     )

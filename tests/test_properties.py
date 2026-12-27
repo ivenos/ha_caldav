@@ -575,13 +575,14 @@ def test_moving_a_series_keeps_every_wall_clock(zone, day, moment, days, local) 
         exdates=[start + timedelta(days=3)],
     )
     with local_zone(local):
-        before = occurrences(ics)
         calendar = FakeCalendar(ics)
         update_event(calendar, UID, {"dtstart": moved})
         after = occurrences(stored_of(calendar))
 
         assert [key(value) for value in after] == [
-            key(wall_shifted(value, days, anchor)) for value in before
+            key(wall_shifted(start, number, anchor))
+            for number in range(days, days + 12)
+            if number == days or number != 3
         ]
 
 
@@ -593,7 +594,7 @@ def test_moving_a_series_keeps_every_wall_clock(zone, day, moment, days, local) 
     days=st.sampled_from((1, 3, 4, 14, 40)),
     local=st.sampled_from(LOCAL_ZONES),
 )
-def test_moving_a_series_carries_its_exceptions_on_the_same_clock(
+def test_moving_a_series_leaves_an_exception_on_its_day_where_it_still_has_one(
     zone, day, moment, days, local
 ) -> None:
     anchor = ZoneInfo(zone)
@@ -613,12 +614,13 @@ def test_moving_a_series_carries_its_exceptions_on_the_same_clock(
         ical = ICalendar.from_ical(stored)
         exceptions = overrides_of(ical)
 
-        assert len(exceptions) == 1
-        carried = exceptions[0]
-        assert key(carried["RECURRENCE-ID"].dt) == key(wall_shifted(slot, days, anchor))
-        assert key(carried["DTSTART"].dt) == key(
-            wall_shifted(slot + timedelta(hours=2), days, anchor)
-        )
+        kept = [slot] if days <= 5 else []
+        assert [key(item["RECURRENCE-ID"].dt) for item in exceptions] == [
+            key(value) for value in kept
+        ]
+        assert [key(item["DTSTART"].dt) for item in exceptions] == [
+            key(value + timedelta(hours=2)) for value in kept
+        ]
         assert not orphans(ical)
 
 

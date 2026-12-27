@@ -267,6 +267,16 @@ def test_nextcloud_that_takes_no_email_address_unshares_its_account(
     assert calendar.sharees == {}
 
 
+def test_nextcloud_unshare_with_an_address_nobody_has_is_refused() -> None:
+    calendar = SharedCalendar("oc")
+    share_calendar(calendar, "ann", write=False)
+
+    with pytest.raises(Refused, match="not_shared_with"):
+        unshare_calendar(calendar, "nobody@example.com")
+
+    assert calendar.sharees == {"principal:principals/users/ann": "read"}
+
+
 def test_sabre_is_asked_to_share_with_a_principal_or_an_address() -> None:
     calendar = SharedCalendar("dav", known=("ann", "ann@example.com"))
 

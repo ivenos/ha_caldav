@@ -41,6 +41,7 @@ from .connection import (
     calendar_key,
     connection_kwargs,
     display_name,
+    on_sogo,
     size_pool,
     stored_principal,
     url_candidates,
@@ -55,6 +56,7 @@ from .const import (
     CONF_READ_ONLY,
     DOMAIN,
     ISSUE_BUILTIN_CALDAV,
+    ISSUE_HIDDEN_REMINDERS,
 )
 from .coordinator import (
     SUFFIXES,
@@ -76,6 +78,7 @@ from .services import async_register_services
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.CALENDAR, Platform.TODO, Platform.EVENT]
+_SETUP = f"{DOMAIN}.setup"
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -173,7 +176,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
 
     # caldav gives up on the whole answer when a server refuses one property.
     colors = HaCaldavColorCoordinator(
-        hass, entry, client, scan_interval, delegations, rights=bool(capabilities)
+        hass,
+        entry,
+        client,
+        scan_interval,
+        delegations,
+        rights=bool(capabilities),
+        sogo=any(on_sogo(calendar) for calendar in calendars),
     )
     await colors.async_refresh()
 
@@ -226,10 +235,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
         delegations=delegations,
     )
     _async_drop_account_device(hass, entry)
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    # Core's calendar triggers stop for good when the registry changes while an
-    # entity is away.
     _async_prune_entities(hass, entry, managed, calendars)
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    _async_wake_triggers(hass, entry)
     entry.async_on_unload(
         _async_follow_the_server(
             hass,
@@ -244,6 +252,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
         )
     )
     _async_check_builtin_conflict(hass, entry)
+    _async_check_hidden_reminders(hass, entry)
+    entry.async_on_unload(
+        colors.async_add_listener(lambda: _async_check_hidden_reminders(hass, entry))
+    )
 
     @callback
     def builtin_changed(change: ConfigEntryChange, other: ConfigEntry) -> None:
@@ -253,6 +265,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> 
     entry.async_on_unload(
         async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, builtin_changed)
     )
+    client.session.trusted = True
     return True
 
 
@@ -468,12 +481,12 @@ def _async_follow_the_server(
     """Keep the entry in step with the calendars the color poll finds.
 
     It reloads once a loaded calendar is renamed, gone or may be written no
-    longer or again, and once the poll finds a calendar the entry should load
-    that the listing left out. The entities of a calendar missing from
-    _GONE_POLLS polls in a row go, and a calendar counts as gone with its home
-    once that misses as many. The delegated homes are None when the server
-    could not tell them; until it does, the listing is asked again for a
-    calendar of a home the poll skips.
+    longer or again, once SOGo hides its reminders or shows them again, and
+    once the poll finds a calendar the entry should load that the listing left
+    out. The entities of a calendar missing from _GONE_POLLS polls in a row go,
+    and a calendar counts as gone with its home once that misses as many. The
+    delegated homes are None when the server could not tell them; until it
+    does, the listing is asked again for a calendar of a home the poll skips.
     """
     selected = entry.options.get(CONF_CALENDARS)
     previous = answer = colors.data
@@ -502,6 +515,7 @@ def _async_follow_the_server(
                 key not in calendars
                 or found[key].name != previous[key].name
                 or found[key].writable != previous[key].writable
+                or found[key].silenced != previous[key].silenced
             )
             for key in loaded - skipped
         )
@@ -663,6 +677,23 @@ def _async_prune_entities(
 
 
 @callback
+def _async_wake_triggers(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> None:
+    """Change the registry once every entity is there.
+
+    Core's calendar triggers read their calendars anew after each change of the
+    registry, and stop until the next one when a calendar is away then.
+    """
+    registry = er.async_get(hass)
+    for record in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if not record.disabled:
+            turned = not record.options.get(_SETUP, {}).get("turned")
+            registry.async_update_entity_options(
+                record.entity_id, _SETUP, {"turned": turned}
+            )
+            return
+
+
+@callback
 def _async_prune_deselected(
     hass: HomeAssistant,
     entry: HaCaldavConfigEntry,
@@ -726,6 +757,37 @@ def _async_check_builtin_conflict(
     )
 
 
+@callback
+def _async_check_hidden_reminders(
+    hass: HomeAssistant, entry: HaCaldavConfigEntry
+) -> None:
+    """Warn while SOGo leaves the reminders out of a calendar."""
+    data = entry.runtime_data
+    if (found := data.colors.data) is None:
+        return
+    names = [
+        item.name
+        for item in data.calendars
+        if (held := found.get(calendar_key(item.calendar.url))) and held.silenced
+    ]
+    issue_id = f"{ISSUE_HIDDEN_REMINDERS}_{entry.entry_id}"
+    if not names:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+        return
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key=ISSUE_HIDDEN_REMINDERS,
+        translation_placeholders={
+            "account": entry.title,
+            "calendars": ", ".join(sorted(names)),
+        },
+    )
+
+
 def _host(url: str) -> str:
     try:
         return (urlparse(url).hostname or "").lower()
@@ -735,15 +797,13 @@ def _host(url: str) -> str:
 
 async def async_unload_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> bool:
     """Unload a config entry."""
-    for item in entry.runtime_data.calendars:
-        item.read_only = calendar_settings(entry, item.calendar)[CONF_READ_ONLY]
-    entry.runtime_data.colors.async_update_listeners()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: HaCaldavConfigEntry) -> None:
-    """Drop the issue raised for this entry.
+    """Drop the issues raised for this entry.
 
     Not on unload: that would drop the record of a dismissal on every reload.
     """
-    ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_BUILTIN_CALDAV}_{entry.entry_id}")
+    for issue in (ISSUE_BUILTIN_CALDAV, ISSUE_HIDDEN_REMINDERS):
+        ir.async_delete_issue(hass, DOMAIN, f"{issue}_{entry.entry_id}")

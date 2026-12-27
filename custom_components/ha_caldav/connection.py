@@ -34,6 +34,9 @@ UNREACHABLE = requests.exceptions.ConnectTimeout
 
 _LOGIN_CLEARED_FOR = 10
 
+# SOGo refuses every login for up to 8 minutes after its database restarted.
+_REFUSED_AGAIN_AFTER = 600
+
 # caldav 3 expands every series it found to recheck it.
 UNFILTERED = (
     {"post_filter": False}
@@ -245,6 +248,12 @@ def _resolve_bootstrap(probe: str, kwargs: Mapping[str, Any]) -> str | None:
 
 _CHUNK = 10 * 1024
 
+_NOT_SERVED = (
+    HTTPStatus.NOT_FOUND,
+    HTTPStatus.METHOD_NOT_ALLOWED,
+    HTTPStatus.NOT_IMPLEMENTED,
+)
+
 
 class DeadlineAdapter(requests.adapters.HTTPAdapter):
     """An adapter that gives up on an answer that keeps coming in drips.
@@ -323,12 +332,15 @@ class HostLockedSession(requests.Session):
 
     It also holds back the account once the server refuses its login: servers
     block an address after a few refused logins, the right password included.
+    A trusted login, one that worked before, is tried once more after a while.
     """
 
     moved_to: str | None = None
     https_only = False
     refused = False
     throttled = False
+    trusted = False
+    no_caldav = False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         """Initialize the session, its login not yet confirmed."""
@@ -337,6 +349,7 @@ class HostLockedSession(requests.Session):
             self.mount(prefix, DeadlineAdapter())
         self._login = threading.Lock()
         self._cleared_at = -inf
+        self._doubted_at = -inf
 
     def request(self, method: str, url: Any, *args: Any, **kwargs: Any) -> Any:
         """Send a request, following a redirect on the same host with its method.
@@ -377,12 +390,17 @@ class HostLockedSession(requests.Session):
     def _cleared(self) -> bool:
         return time.monotonic() - self._cleared_at < _LOGIN_CLEARED_FOR
 
+    def _doubted(self) -> bool:
+        return time.monotonic() - self._doubted_at < _REFUSED_AGAIN_AFTER
+
     def _send(self, method: str, url: Any, *args: Any, **kwargs: Any) -> Any:
         if self.refused:
             raise AuthorizationError(
                 url=without_userinfo(str(url)), reason=HTTPStatus.UNAUTHORIZED.phrase
             )
         login = kwargs.get("auth") is not None
+        if login and self._doubted():
+            raise _doubt()
         try:
             if method.upper() in ("GET", "HEAD"):
                 kwargs["headers"] = {
@@ -398,6 +416,8 @@ class HostLockedSession(requests.Session):
             raise
         if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
             self.throttled = True
+        if response.status_code in _NOT_SERVED or _is_a_page(response):
+            self.no_caldav = True
         if method.upper() in ("PROPFIND", "REPORT") and _is_a_page(response):
             raise requests.exceptions.RequestException(
                 "A web page came back instead of a CalDAV answer", response=response
@@ -405,10 +425,15 @@ class HostLockedSession(requests.Session):
         if response.status_code in (401, 403):
             response.reason = HTTPStatus(response.status_code).phrase
         if login and response.status_code == HTTPStatus.UNAUTHORIZED:
+            if self.trusted and self._doubted_at == -inf:
+                self._doubted_at = time.monotonic()
+            if self._doubted():
+                raise _doubt()
             _LOGGER.debug("The server refused the login; holding the account back")
             self.refused = True
         elif login:
             self._cleared_at = time.monotonic()
+            self._doubted_at = -inf
         return response
 
     def _follow(self, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
@@ -434,6 +459,12 @@ class HostLockedSession(requests.Session):
         super().rebuild_auth(prepared_request, response)
         if self.should_strip_auth(response.request.url, prepared_request.url):
             prepared_request.hooks["response"] = []
+
+
+def _doubt() -> Exception:
+    return requests.exceptions.RequestException(
+        "The server refused a login that worked before; it is tried again later"
+    )
 
 
 def _is_a_page(response: Any) -> bool:
@@ -466,11 +497,11 @@ def build_client(
 
 
 def size_pool(client: caldav.DAVClient, calendars: int) -> None:
-    """Keep a pooled connection for every calendar and the color poll.
+    """Keep a pooled connection for every calendar, its triggers and the color poll.
 
-    They all poll in the same second, and urllib3 warns about and drops each
-    connection past its default of ten.
+    They all read in the same second, and urllib3 warns about and drops each
+    connection past the size of the pool.
     """
-    adapter = DeadlineAdapter(pool_maxsize=max(calendars + 1, 10))
+    adapter = DeadlineAdapter(pool_maxsize=max(calendars * 2 + 1, 32))
     for prefix in ("https://", "http://"):
         client.session.mount(prefix, adapter)

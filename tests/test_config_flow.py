@@ -113,6 +113,65 @@ async def test_user_flow_errors(
     assert result["errors"] == {"base": expected}
 
 
+async def test_user_flow_refuses_an_address_without_a_calendar_home(
+    hass: HomeAssistant,
+) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    with patch("custom_components.ha_caldav.config_flow.caldav.DAVClient") as client:
+        client.return_value.principal.return_value.get_property.return_value = None
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], USER_INPUT
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "no_caldav"}
+
+
+@pytest.mark.parametrize(
+    ("entered", "well_known", "expected"),
+    [
+        (404, 404, "no_caldav"),
+        (405, 404, "no_caldav"),
+        (501, None, "no_caldav"),
+        (200, 404, "no_caldav"),
+        (404, 502, "no_caldav"),
+        (502, 404, "cannot_connect"),
+        (404, 401, "invalid_auth"),
+        (502, None, "cannot_connect"),
+    ],
+)
+async def test_an_address_without_caldav_is_told_apart_from_a_failed_connection(
+    hass: HomeAssistant, entered: int, well_known: int | None, expected: str
+) -> None:
+    elsewhere = "https://cloud.example.com/elsewhere/"
+
+    def send(self, request, **kwargs):
+        reply = requests.Response()
+        reply.url, reply.request = request.url, request
+        reply.status_code = well_known if request.url == elsewhere else entered
+        reply.headers["Content-Type"] = "text/html"
+        reply._content = b"<html></html>"
+        return reply
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    with (
+        patch.object(requests.adapters.HTTPAdapter, "send", send),
+        patch(
+            "custom_components.ha_caldav.connection._resolve_bootstrap",
+            return_value=elsewhere if well_known else None,
+        ),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], USER_INPUT
+        )
+
+    assert result["errors"] == {"base": expected}
+
+
 async def test_user_flow_aborts_on_duplicate(hass: HomeAssistant) -> None:
     entry = _entry()
     entry.add_to_hass(hass)

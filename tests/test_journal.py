@@ -160,6 +160,7 @@ def test_deleting_an_entry_deletes_the_version_read() -> None:
     delete_journal(calendar, "note-1")
 
     assert calendar.client.deletes == ["https://dav.test/cal/note-1.ics"]
+    assert calendar.client.delete_headers[-1]["If-Match"] == '"1"'
     assert calendar.client.stored == {}
 
 

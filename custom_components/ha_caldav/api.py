@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import suppress
+from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 import logging
@@ -351,7 +352,7 @@ def update_todo(
         data = {"summary": "", "due": None, "description": None, **data}
     quiet = only_personal(data)
     todo = object_by_uid(calendar, uid, todo=True)
-    tag = held_etag(todo, expected_etag)
+    held_etag(todo, None)
     vtodo, shown = _shown_of(todo)
     if status_asked(data) == "COMPLETED" and (
         uid in spared or _moved_elsewhere(todo, vtodo, shown, listed.get(uid))
@@ -359,7 +360,8 @@ def update_todo(
         data = {key: value for key, value in data.items() if key not in _TICK}
         if not data:
             return
-    was_closed = closed(shown)
+    tag = held_etag(todo, expected_etag)
+    was_closed, left = closed(shown), _day_of(shown)
     # Only on the move to done: core sends the status along with every edit.
     closing = status_asked(data) == "COMPLETED" and not was_closed
     rolled = closing and _rolled(todo, vtodo, shown)
@@ -410,7 +412,7 @@ def update_todo(
                 spared,
                 moved_on,
                 listed,
-                _date_of(vtodo) if rolled else None,
+                (left, _day_of(vtodo)) if rolled else (None, None),
             )
         elif reopening and parent in tree.parents:
             above = [parent, *tree.ancestors(parent)]
@@ -585,12 +587,13 @@ def _close_below(
     spared: Collection[str] = (),
     moved_on: set[str] | None = None,
     listed: Mapping[str, tuple[str | None, Any]] | None = None,
-    onward: Any = None,
+    move: tuple[date | None, date | None] = (None, None),
 ) -> None:
     """Close the open subtasks of an item, and theirs, the deepest first.
 
     What sits below a subtask that was closed already, or spared, is left as
-    it is. So is a repeating one already on the date its parent moves onward to.
+    it is. So is a repeating one ticked off before its parent, which makes the
+    given move.
     """
     kept: set[str] = set()
     open_ones = []
@@ -602,12 +605,7 @@ def _close_below(
             or each in spared
             or closed(shown)
             or _moved_elsewhere(resource, vtodo, shown, (listed or {}).get(each))
-            or (
-                onward is not None
-                and "RRULE" in vtodo
-                and (date_shown := _date_of(shown)) is not None
-                and to_utc(date_shown) >= to_utc(onward)
-            )
+            or _ahead(resource, vtodo, shown, *move)
         ):
             kept.add(each)
         else:
@@ -624,8 +622,40 @@ def _close_below(
             moved_on.add(each)
 
 
-def _date_of(vtodo: Any) -> Any:
-    return next((vtodo[key].dt for key in ("DUE", "DTSTART") if key in vtodo), None)
+def _ahead(
+    resource: Any, vtodo: Any, shown: Any, left: date | None, onward: date | None
+) -> bool:
+    """Return whether a repeating subtask is past the date its parent leaves.
+
+    It is once its date before was the nearer one, as a subtask may be due some
+    days before or after its parent. One that repeats more often is with any
+    later date; two monthly steps differ by up to a fifth, those of SA,SU by
+    five days, so the mean of two counts too.
+    """
+    day = _day_of(shown)
+    if "RRULE" not in vtodo or None in (day, left, onward):
+        return False
+    if day >= onward:
+        return True
+    following, step = deepcopy(vtodo), onward - left
+    for part in ("COUNT", "UNTIL"):
+        following["RRULE"].pop(part, None)
+    for passed in (1, 2):
+        if not _roll_todo(following, resource.icalendar_instance):
+            break
+        mean = (_day_of(following) - _day_of(vtodo)) / passed
+        step = mean if passed == 1 else min(step, mean)
+    if step * 5 < (onward - left) * 4:
+        return day > left
+    return (day - left) * 2 >= step
+
+
+def _day_of(vtodo: Any) -> date | None:
+    """Return the local day a to-do is due, or starts without a due date."""
+    value = next((vtodo[key].dt for key in ("DUE", "DTSTART") if key in vtodo), None)
+    if not isinstance(value, datetime):
+        return value
+    return (dt_util.as_local(value) if value.tzinfo else value).date()
 
 
 def _reopen(
@@ -976,6 +1006,9 @@ def stamp(
     change is no new version for the attendees.
     """
     now = datetime.now(tz=UTC)
+    if "DTSTAMP" in component:
+        # SOGo passes on no second change within a second.
+        now = max(now, to_utc(component["DTSTAMP"].dt) + timedelta(seconds=1))
     changes: list[tuple[str, Any]] = [("DTSTAMP", now), ("LAST-MODIFIED", now)]
     if not personal and not organized_elsewhere(component, addresses):
         changes.append(("SEQUENCE", int(component.get("SEQUENCE", 0)) + 1))

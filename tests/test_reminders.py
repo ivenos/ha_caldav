@@ -45,10 +45,10 @@ def _event(body: str, uid: str = "uid-1"):
     )
 
 
-def _todo(body: str):
+def _todo(body: str, uid: str = "todo-1"):
     return stored(
         "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//test//test//EN\n"
-        "BEGIN:VTODO\nUID:todo-1\nDTSTAMP:20260101T000000Z\nSUMMARY:Bins\n"
+        f"BEGIN:VTODO\nUID:{uid}\nDTSTAMP:20260101T000000Z\nSUMMARY:Bins\n"
         f"{body}\nEND:VTODO\nEND:VCALENDAR\n"
     )
 
@@ -342,7 +342,7 @@ async def test_an_alarm_found_a_poll_late_still_fires(
     await _move_to(hass, freezer, NOW + timedelta(minutes=16))
     calendar.held["events"] = [
         _event(
-            "DTSTART:20260706T084000Z\nDTEND:20260706T090000Z\n"
+            "DTSTART:20260706T083500Z\nDTEND:20260706T090000Z\n"
             + _alarm("TRIGGER:-PT15M")
         )
     ]
@@ -918,7 +918,7 @@ async def test_an_alarm_found_late_fires_within_a_longer_poll_interval(
     calendar.held["events"] = [
         _event(
             "DTSTART:20260706T090000Z\nDTEND:20260706T100000Z\n"
-            + _alarm("TRIGGER:-PT45M")
+            + _alarm("TRIGGER:-PT55M")
         )
     ]
     calendar.objects_by_sync_token.return_value.sync_token = "added"
@@ -1039,3 +1039,52 @@ async def test_another_refused_search_is_not_asked_again(hass: HomeAssistant) ->
         for call in calendar.search.call_args_list
         if call.kwargs.get("event")
     )
+
+
+@pytest.mark.parametrize("wait", [1, 14, 16])
+async def test_a_todo_ticked_by_mistake_and_opened_again_reminds_once(
+    hass: HomeAssistant, freezer, wait: int
+) -> None:
+    body = "DUE:20260706T090000Z\n" + _alarm("TRIGGER;RELATED=END:-PT30M")
+    calendar = _calendar(todos=[_todo(body)])
+    fired = await _setup(hass, calendar)
+    due = NOW + timedelta(minutes=30)
+    await _move_to(hass, freezer, due)
+
+    for status, after in (("STATUS:COMPLETED\n", 0.5), ("", wait)):
+        calendar.held["todos"] = [_todo(status + body)]
+        calendar.objects_by_sync_token.return_value.sync_token = f"after {after}"
+        await _move_to(hass, freezer, due + timedelta(minutes=after))
+        await _poll(hass)
+
+    assert len(fired) == 1
+
+
+async def test_a_new_todo_reminds_at_the_time_of_one_just_ticked_off(
+    hass: HomeAssistant, freezer
+) -> None:
+    body = "DUE:20260706T090000Z\n" + _alarm("TRIGGER;RELATED=END:-PT30M")
+    calendar = _calendar(todos=[_todo(body)])
+    fired = await _setup(hass, calendar)
+    await _move_to(hass, freezer, NOW + timedelta(minutes=30))
+
+    calendar.held["todos"] = [_todo("STATUS:COMPLETED\n" + body), _todo(body, "new")]
+    calendar.objects_by_sync_token.return_value.sync_token = "ticked"
+    await _poll(hass)
+
+    assert len(fired) == 2
+
+
+async def test_a_todo_ticked_before_its_reminder_does_not_remind(
+    hass: HomeAssistant, freezer
+) -> None:
+    body = "DUE:20260706T090000Z\n" + _alarm("TRIGGER;RELATED=END:-PT30M")
+    calendar = _calendar(todos=[_todo(body)])
+    fired = await _setup(hass, calendar)
+
+    calendar.held["todos"] = [_todo("STATUS:COMPLETED\n" + body)]
+    calendar.objects_by_sync_token.return_value.sync_token = "ticked"
+    await _poll(hass)
+    await _move_to(hass, freezer, NOW + timedelta(minutes=30))
+
+    assert fired == []

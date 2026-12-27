@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 import caldav
 from caldav.elements import cdav, dav, ical
+from caldav.elements.base import BaseElement
 from homeassistant.util.color import color_name_to_rgb
 
 from .capability import (
@@ -15,6 +16,13 @@ from .capability import (
     is_writable,
     objects_and_props,
 )
+
+
+class _ShowAlarms(BaseElement):
+    """Whether SOGo hands this user the reminders of a calendar."""
+
+    tag: ClassVar[str] = "{urn:inverse:params:xml:ns:inverse-dav}calendar-show-alarms"
+
 
 _HEX = re.compile(r"[0-9a-fA-F]+")
 _EXPANDABLE = (3, 4)
@@ -47,16 +55,21 @@ class Collection(NamedTuple):
     """The color, display name, kind and rights the server reports for one collection.
 
     A kind the server did not say is None, as are rights it was not asked for.
+    Silenced is one SOGo leaves the reminders out of.
     """
 
     color: str | None
     name: str | None
     calendar: bool | None = None
     writable: bool | None = None
+    silenced: bool = False
 
 
 def fetch_collections(
-    client: caldav.DAVClient, delegations: Any = (), rights: bool = False
+    client: caldav.DAVClient,
+    delegations: Any = (),
+    rights: bool = False,
+    sogo: bool = False,
 ) -> dict[str, Collection]:
     """Return calendar key -> color, name and kind for everything the home sets hold.
 
@@ -72,6 +85,8 @@ def fetch_collections(
         for key in (*delegation.own, *delegation.copies)
     }
     asked = [ical.CalendarColor(), dav.DisplayName(), dav.ResourceType()]
+    if sogo:
+        asked.append(_ShowAlarms())
     if rights:
         asked.append(CurrentUserPrivilegeSet())
     for home, response in home_properties(client, delegations, asked):
@@ -81,6 +96,7 @@ def fetch_collections(
             color = props.get(ical.CalendarColor.tag)
             name = props.get(dav.DisplayName.tag)
             kind = props.get(dav.ResourceType.tag)
+            alarms = props.get(_ShowAlarms.tag)
             collections[key] = Collection(
                 None if color is None else normalize_color(color.text),
                 None if name is None else name.text or None,
@@ -88,5 +104,6 @@ def fetch_collections(
                 if kind is None
                 else any(item.tag == cdav.Calendar.tag for item in kind),
                 is_writable(props.get(CurrentUserPrivilegeSet.tag)) if rights else None,
+                alarms is not None and alarms.text == "false",
             )
     return collections

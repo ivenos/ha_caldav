@@ -6,9 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-30
+
 ### Fixed
 
-- Events and to-dos whose time zone lists its clock changes on one line, as some sync tools write it, are shown again. They were missing since 1.7.0 (#128).
+- Events and to-dos whose time zone lists its clock changes on one line, as some sync tools write it, are shown again. They were missing since 1.7.0 ([#128]).
 
 ## [1.8.0] - 2026-12-27
 
@@ -547,7 +549,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Options for calendar selection, poll interval, days ahead, all-day events and read-only.
 - English and German translations.
 
-[Unreleased]: https://github.com/ivenos/ha_caldav/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/ivenos/ha_caldav/compare/v1.8.1...HEAD
+[1.8.1]: https://github.com/ivenos/ha_caldav/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/ivenos/ha_caldav/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/ivenos/ha_caldav/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/ivenos/ha_caldav/compare/v1.6.1...v1.6.2
@@ -564,6 +567,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 [1.1.0]: https://github.com/ivenos/ha_caldav/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/ivenos/ha_caldav/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/ivenos/ha_caldav/releases/tag/v0.1.0
+[#128]: https://github.com/ivenos/ha_caldav/issues/128
 [#125]: https://github.com/ivenos/ha_caldav/issues/125
 [#97]: https://github.com/ivenos/ha_caldav/issues/97
 [#76]: https://github.com/ivenos/ha_caldav/issues/76

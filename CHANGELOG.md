@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-30
+
 ### Fixed
 
 - With Home Assistant 2027.1, which reads calendars with a newer icalendar, events with an end, duration, repeat rule or excluded date that can't be read are still shown and can be edited.
@@ -553,7 +555,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Options for calendar selection, poll interval, days ahead, all-day events and read-only.
 - English and German translations.
 
-[Unreleased]: https://github.com/ivenos/ha_caldav/compare/v1.8.1...HEAD
+[Unreleased]: https://github.com/ivenos/ha_caldav/compare/v1.8.2...HEAD
+[1.8.2]: https://github.com/ivenos/ha_caldav/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/ivenos/ha_caldav/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/ivenos/ha_caldav/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/ivenos/ha_caldav/compare/v1.6.2...v1.7.0

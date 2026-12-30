@@ -6,6 +6,7 @@ from caldav.davclient import requests
 from icalendar import Calendar as ICalCalendar, vText
 from icalendar.parser import Contentline
 import pytest
+import recurring_ical_events
 import vobject
 
 from custom_components.ha_caldav.patches import apply
@@ -213,3 +214,32 @@ def test_an_escaped_colon_reads_as_a_colon_in_both_libraries() -> None:
     read = str(ICalCalendar.from_ical(ics).walk("VEVENT")[0]["DESCRIPTION"])
 
     assert shown == read == r"Call a:b at 10\:30"
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["DTEND:", "DTEND;VALUE=TEXT:later", "DURATION:", "EXDATE:", "EXDATE;VALUE=TEXT:x"],
+)
+def test_an_unreadable_time_does_not_cost_a_series_its_dates(line: str) -> None:
+    apply()
+    document = ICalCalendar.from_ical(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\n"
+        "UID:e-1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\n"
+        f"RRULE:FREQ=DAILY;COUNT=3\r\n{line}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+
+    found = recurring_ical_events.of(document).between((2026, 1, 1), (2026, 2, 1))
+
+    assert len(found) == 3
+
+
+def test_a_readable_exception_date_beside_an_unreadable_one_is_kept() -> None:
+    apply()
+    vevent = ICalCalendar.from_ical(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\n"
+        "UID:e-1\r\nDTSTART:20260105T090000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\n"
+        "EXDATE:20260106T090000Z\r\nEXDATE:\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    ).walk("VEVENT")[0]
+
+    assert vevent["EXDATE"].dts[0].dt == datetime(2026, 1, 6, 9, tzinfo=UTC)
+    assert "EXDATE" in {name for name, _ in vevent.errors}

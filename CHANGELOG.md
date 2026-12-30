@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- With Home Assistant 2027.1, which reads calendars with a newer icalendar, events with an end, duration, repeat rule or excluded date that can't be read are still shown and can be edited.
+
 ## [1.8.1] - 2026-12-30
 
 ### Fixed

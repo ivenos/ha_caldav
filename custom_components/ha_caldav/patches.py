@@ -16,12 +16,21 @@ from icalendar.prop import vCategory, vDatetime
 from vobject import icalendar as vobject_icalendar
 from vobject.base import ContentLine, backslashEscape
 
+try:
+    from icalendar.parser.ical.component import ComponentIcalParser
+except ImportError:  # icalendar before 7
+    ComponentIcalParser = None
+
 _LOOSE_COMPLETED = re.compile(r"(?<=[^\n])COMPL(?=ETED(?:;VALUE=DATE)?:\d+\s)")
 _SET_COOKIE = re.compile(
     r"""('set-cookie':\s*)('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")""", re.IGNORECASE
 )
 # The first colon neither quoted nor escaped, where icalendar 6 starts the value.
 _VALUE_START = re.compile(r'(?:\\:|"[^"]*"|[^":])*+:')
+_TIMING = (
+    *("DTSTART", "DTEND", "DUE", "DURATION", "COMPLETED", "TRIGGER"),
+    *("RECURRENCE-ID", "RRULE", "RDATE", "EXDATE", "EXRULE"),
+)
 # RFC 5545 has no escape for a colon; icalendar reads one as the colon, vobject doesn't.
 _ESCAPED_COLON = re.compile(r"(?<!\\)((?:\\\\)*)\\:")
 
@@ -60,6 +69,9 @@ def apply() -> None:
         vText.to_ical = _escaped_once
     if not getattr(vDatetime.from_ical, "ha_caldav", False):
         vDatetime.from_ical = _utc_as_written(vDatetime.from_ical)
+    parser = ComponentIcalParser
+    if parser is not None and not getattr(parser.parse, "ha_caldav", False):
+        parser.parse = _unreadable_times_left_out(parser.parse)
     logger = logging.getLogger("caldav")
     if not any(isinstance(item, _NoSessionCookies) for item in logger.filters):
         logger.addFilter(_NoSessionCookies())
@@ -248,3 +260,35 @@ def _utc_as_written(original: Any) -> Any:
 
     from_ical.ha_caldav = True  # type: ignore[attr-defined]
     return staticmethod(from_ical)
+
+
+def _unreadable_times_left_out(original: Any) -> Any:
+    """Return icalendar's parser leaving out times it could not read.
+
+    icalendar 7 keeps them as text, and a series with one no longer expands.
+    """
+
+    def parse(self: Any) -> Any:
+        components = original(self)
+        for root in components:
+            for component in root.walk():
+                _leave_out_text(component)
+        return components
+
+    parse.ha_caldav = True  # type: ignore[attr-defined]
+    return parse
+
+
+def _leave_out_text(component: Any) -> None:
+    for name in _TIMING:
+        held = component.get(name)
+        values = held if isinstance(held, list) else [held]
+        read = [value for value in values if not isinstance(value, str)]
+        if len(read) == len(values):
+            continue
+        if name not in {broken for broken, _ in component.errors}:
+            component.errors.append((name, "Not a time or rule"))
+        if read:
+            component[name] = read if len(read) > 1 else read[0]
+        else:
+            del component[name]

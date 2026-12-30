@@ -521,7 +521,7 @@ def test_an_event_in_another_time_zone_keeps_attachments_and_alarms(
     assert link == "https://example.com/agenda.pdf"
     assert note.params["FMTTYPE"] == "text/plain"
     assert note.params["FILENAME"] == "note.txt"
-    assert note == "aGVsbG8gd29ybGQK"
+    assert note.to_ical() == b"aGVsbG8gd29ybGQK"
     assert sorted(
         str(alarm["TRIGGER"].to_ical(), "ascii") for alarm in stored.walk("VALARM")
     ) == [

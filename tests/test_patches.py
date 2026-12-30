@@ -55,6 +55,35 @@ def test_one_object_with_a_broken_zone_does_not_move_the_next_one() -> None:
     assert start.astimezone(UTC) == datetime(2026, 7, 6, 7, 0, tzinfo=UTC)
 
 
+def _listed_transitions(tzid: str) -> str:
+    return (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n"
+        f"BEGIN:VTIMEZONE\r\nTZID:{tzid}\r\n"
+        "BEGIN:STANDARD\r\nDTSTART:20241027T030000\r\n"
+        "RDATE:20251026T030000,20261025T030000,20271031T030000\r\n"
+        "TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n"
+        "BEGIN:DAYLIGHT\r\nDTSTART:20240331T020000\r\n"
+        "RDATE:20250330T020000,20260329T020000,20270328T020000\r\n"
+        "TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\n"
+        "END:VTIMEZONE\r\n"
+        "BEGIN:VEVENT\r\nUID:listed\r\nDTSTAMP:20260101T000000Z\r\n"
+        f"DTSTART;TZID={tzid}:20260706T090000\r\nSUMMARY:x\r\nEND:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+
+
+@pytest.mark.parametrize("tzid", ["Europe/Berlin", "Listed transitions"])
+def test_a_zone_listing_its_transitions_on_one_line_is_read(tzid: str) -> None:
+    apply()
+
+    read = vobject.readOne(_listed_transitions(tzid))
+    again = vobject.readOne(read.serialize())
+
+    for calendar in (read, again):
+        start = calendar.vevent.dtstart.value
+        assert start.astimezone(UTC) == datetime(2026, 7, 6, 7, 0, tzinfo=UTC)
+
+
 def test_the_session_cookies_a_server_sets_stay_out_of_the_debug_log(
     caplog,
 ) -> None:

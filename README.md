@@ -2,9 +2,9 @@
 
 <img alt="CalDAV Complete" src="https://raw.githubusercontent.com/ivenos/ha_caldav/main/.github/assets/ha_caldav-logo-auto.svg" width="50%">
 
-<a href="#installation"><img alt="Home Assistant compatibility" src="https://shieldcn.dev/badge/Home_Assistant-2026.3%2B.svg?variant=outline&amp;mode=dark&amp;logo=homeassistant&amp;logoColor=18BCF2"></a>
-<a href="https://github.com/ivenos/ha_caldav/releases"><img alt="Downloads" src="https://shieldcn.dev/github/downloads/ivenos/ha_caldav.svg?variant=outline&amp;mode=dark&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMjEgMTV2NGEyIDIgMCAwIDEtMiAySDVhMiAyIDAgMCAxLTItMnYtNCIvPjxwYXRoIGQ9Im03IDEwIDUgNSA1LTUiLz48cGF0aCBkPSJNMTIgMTVWMyIvPjwvc3ZnPg%3D%3D&amp;logoColor=3FB950"></a>
-<a href="https://github.com/sponsors/ivenos"><img alt="Sponsor" src="https://shieldcn.dev/badge/Sponsor.svg?variant=outline&amp;mode=dark&amp;logo=githubsponsors&amp;logoColor=DB61A2"></a>
+<a href="#installation"><img alt="Home Assistant compatibility" src="https://shieldcn.dev/badge/Home_Assistant-2026.3%2B.svg?variant=outline&amp;size=sm&amp;mode=dark&amp;logo=homeassistant&amp;logoColor=18BCF2"></a>
+<a href="https://github.com/ivenos/ha_caldav/releases"><img alt="Downloads" src="https://shieldcn.dev/github/downloads/ivenos/ha_caldav.svg?variant=outline&amp;size=sm&amp;mode=dark&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMjEgMTV2NGEyIDIgMCAwIDEtMiAySDVhMiAyIDAgMCAxLTItMnYtNCIvPjxwYXRoIGQ9Im03IDEwIDUgNSA1LTUiLz48cGF0aCBkPSJNMTIgMTVWMyIvPjwvc3ZnPg%3D%3D&amp;logoColor=3FB950"></a>
+<a href="https://github.com/sponsors/ivenos"><img alt="Sponsor" src="https://shieldcn.dev/badge/Sponsor.svg?variant=outline&amp;size=sm&amp;mode=dark&amp;logo=githubsponsors&amp;logoColor=DB61A2"></a>
 
 CalDAV Complete is a [Home Assistant](https://www.home-assistant.io/) integration that connects calendars and to-do lists on CalDAV servers, including editing and deleting events and changing recurring series, which the built-in [CalDAV integration](https://www.home-assistant.io/integrations/caldav/) cannot do.
 
@@ -96,7 +96,7 @@ The goal is to bring these features into the built-in CalDAV integration of Home
 
 Copyright © Iven Schlösser. CalDAV Complete is free software, licensed under the [GNU General Public License v3.0 only](LICENSE). You may use, modify and redistribute it. Anyone distributing a modified version must release it under the same license and make its source code available.
 
-The CalDAV Complete logo is not covered by this license. All rights reserved.
+The CalDAV Complete logo is not covered by this license. You may pass it on with unmodified copies of CalDAV Complete. If you release a modified version, give it its own logo.
 
 CalDAV Complete builds on [caldav](https://github.com/python-caldav/caldav), licensed under the GNU General Public License v3.0 or later or the Apache License 2.0, [icalendar](https://github.com/PyCalendar/icalendar), licensed under the BSD 2-Clause License, [vobject](https://github.com/py-vobject/vobject), licensed under the Apache License 2.0, [recurring-ical-events](https://github.com/PyCalendar/recurring-ical-events), licensed under the GNU Lesser General Public License v3.0 or later, and [python-dateutil](https://github.com/dateutil/dateutil), licensed under the Apache License 2.0 and the BSD 3-Clause License.
 

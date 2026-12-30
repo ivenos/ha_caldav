@@ -45,6 +45,9 @@ def apply() -> None:
     zones = vobject_icalendar.TimezoneComponent
     if not getattr(zones.pickTzid, "ha_caldav", False):
         zones.pickTzid = staticmethod(_zone_keys_first(zones.pickTzid))
+    # vobject before 0.9.12 reads the dates as text and escapes their commas.
+    observance = vobject_icalendar.DaylightOrStandard
+    observance.knownChildren.setdefault("RDATE", (0, None, None))
     text = vobject_icalendar.TextBehavior
     if not getattr(text.decode, "ha_caldav", False) and _cuts_at_commas(text):
         text.decode = _read_whole(text.decode)

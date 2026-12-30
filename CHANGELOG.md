@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Events and to-dos whose time zone lists its clock changes on one line, as some sync tools write it, are shown again. They were missing since 1.7.0 (#128).
+
 ## [1.8.0] - 2026-12-27
 
 ### Fixed

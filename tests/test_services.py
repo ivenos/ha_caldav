@@ -790,7 +790,7 @@ async def test_an_account_of_another_integration_is_rejected(
     hass: HomeAssistant,
 ) -> None:
     await _setup(hass)
-    other = MockConfigEntry(domain="local_calendar", state=ConfigEntryState.LOADED)
+    other = MockConfigEntry(domain="caldav", state=ConfigEntryState.LOADED)
     other.add_to_hass(hass)
 
     with (

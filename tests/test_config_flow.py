@@ -61,6 +61,7 @@ def _entry() -> MockConfigEntry:
         domain=DOMAIN,
         data=USER_INPUT,
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
 
 
@@ -230,6 +231,7 @@ async def _setup_entry(hass: HomeAssistant, options: dict | None = None):
         data=USER_INPUT,
         options=options or {},
         unique_id="x",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
     with patch("custom_components.ha_caldav.caldav.DAVClient") as client:
@@ -515,6 +517,7 @@ async def _reconfigure_onto(
         data=USER_INPUT,
         options=options,
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
     result = await entry.start_reconfigure_flow(hass)
@@ -620,6 +623,7 @@ async def test_reconfigure_refuses_a_url_another_entry_already_holds(
         domain=DOMAIN,
         data={**USER_INPUT, CONF_URL: "https://other.example.com/dav"},
         unique_id=f"https://other.example.com/dav#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
     other.add_to_hass(hass)
 
@@ -662,6 +666,7 @@ async def test_reconfigure_can_clear_a_client_certificate(
         domain=DOMAIN,
         data={**USER_INPUT, CONF_CLIENT_CERT: "/etc/client.pem"},
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 
@@ -776,7 +781,12 @@ async def test_two_calendars_of_one_name_stay_apart_in_the_picker(
 ) -> None:
     """A shared calendar keeps its owner's name."""
     entry = MockConfigEntry(
-        domain=DOMAIN, title="iven", data=USER_INPUT, options={}, unique_id="x"
+        domain=DOMAIN,
+        title="iven",
+        data=USER_INPUT,
+        options={},
+        unique_id="x",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
     mine = _dav_calendar("Personal")
@@ -1529,7 +1539,12 @@ async def test_the_options_of_an_entry_that_never_loaded_still_open(
 ) -> None:
     """An entry that never loaded has no runtime_data."""
     entry = MockConfigEntry(
-        domain=DOMAIN, title="iven", data=USER_INPUT, options={}, unique_id="x"
+        domain=DOMAIN,
+        title="iven",
+        data=USER_INPUT,
+        options={},
+        unique_id="x",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
     assert not hasattr(entry, "runtime_data")
@@ -1558,6 +1573,7 @@ async def test_reauth_asks_with_the_timeout_the_account_was_given(
         data=USER_INPUT,
         options={CONF_TIMEOUT: 90},
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 
@@ -1583,6 +1599,7 @@ async def test_reconfigure_asks_with_the_timeout_the_account_was_given(
         data=USER_INPUT,
         options={CONF_TIMEOUT: 90},
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 
@@ -1705,6 +1722,7 @@ async def test_reconfigure_follows_the_host_in_an_untouched_title(
         title="iven@cloud.example.com",
         data=USER_INPUT,
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 
@@ -1728,6 +1746,7 @@ async def test_reconfigure_keeps_a_title_the_user_chose(hass: HomeAssistant) -> 
         title="Work",
         data=USER_INPUT,
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 
@@ -2003,6 +2022,7 @@ async def test_an_account_entered_by_another_of_its_urls_is_not_set_up_twice(
             "/remote.php/dav/principals/users/iven",
         },
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     ).add_to_hass(hass)
 
     result = await hass.config_entries.flow.async_init(
@@ -2030,6 +2050,7 @@ async def test_a_second_user_on_a_server_without_a_principal_is_not_a_duplicate(
         domain=DOMAIN,
         data={**USER_INPUT, CONF_USERNAME: "anna", CONF_PRINCIPAL: url},
         unique_id=f"{url}#anna",
+        minor_version=2,
     ).add_to_hass(hass)
 
     result = await hass.config_entries.flow.async_init(
@@ -2055,6 +2076,7 @@ async def test_reconfiguring_an_entry_that_stores_its_principal_is_not_refused(
         domain=DOMAIN,
         data={**USER_INPUT, CONF_PRINCIPAL: PRINCIPAL},
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 
@@ -2080,12 +2102,14 @@ async def test_reconfigure_refuses_to_point_an_entry_at_another_entrys_account(
         domain=DOMAIN,
         data={**USER_INPUT, CONF_URL: "https://old.example.com/dav"},
         unique_id=f"https://old.example.com/dav#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     )
     entry.add_to_hass(hass)
     MockConfigEntry(
         domain=DOMAIN,
         data={**USER_INPUT, CONF_PRINCIPAL: PRINCIPAL},
         unique_id=f"{USER_INPUT[CONF_URL]}#{USER_INPUT[CONF_USERNAME]}",
+        minor_version=2,
     ).add_to_hass(hass)
 
     result = await entry.start_reconfigure_flow(hass)
